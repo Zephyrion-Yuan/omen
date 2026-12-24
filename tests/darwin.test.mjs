@@ -52,6 +52,7 @@ const { profileHome } = await import('../dist/profiles.js')
 const { flockSync, flockAsync } = await import('../dist/flock.js')
 const { kernelLock } = await import('../dist/work.js')
 const { resolveProjectTools } = await import('../dist/toolchain.js')
+const { parseDarwinScutilProxy } = await import('../dist/network.js')
 const { privateDir, resolveSocketDir, state } = await import('../dist/paths.js')
 privateDir(state)
 
@@ -68,6 +69,7 @@ test('buildSeatbeltProfile: generates strict fail-closed write/read/literal/netw
   assert.match(offlineReader, /\(literal "\/Users\/alice\/\.local\/bin"\)/)
   assert.match(offlineReader, /\(literal "\/Users\/alice\/\.local\/bin\/uv"\)/)
   assert.match(offlineReader, /\(deny network\*\)/)
+  assert.match(offlineReader, /\(deny mach-lookup \(global-name "com\.apple\.SystemConfiguration\.configd"\)\)/)
   assert.equal(offlineReader.includes('network-outbound'), false)
   // Reader workdir must NOT appear in file-write* allow rule
   const writeLine = offlineReader.split('\n').find((l) => l.startsWith('(allow file-write*'))
@@ -126,6 +128,25 @@ test('resolveSocketDir & paths.js init: no TDZ ReferenceError when hashing long 
   )
   assert.equal(probe.status, 0, 'stderr: ' + probe.stderr)
   assert.ok(Buffer.byteLength(join(probe.stdout.trim(), 'h-' + '0'.repeat(36) + '.sock')) <= 100)
+})
+
+test('parseDarwinScutilProxy: parses macOS scutil --proxy HTTP/HTTPS settings safely', () => {
+  const sample = `<dictionary> {
+  HTTPEnable : 1
+  HTTPPort : 8080
+  HTTPProxy : 127.0.0.1
+  HTTPSEnable : 1
+  HTTPSPort : 8443
+  HTTPSProxy : 127.0.0.1
+}
+`
+  const parsed = parseDarwinScutilProxy(sample)
+  assert.equal(parsed.HTTP_PROXY, 'http://127.0.0.1:8080')
+  assert.equal(parsed.HTTPS_PROXY, 'http://127.0.0.1:8443')
+  assert.equal(parsed.NO_PROXY, '127.0.0.1,localhost,::1')
+
+  const disabled = parseDarwinScutilProxy('<dictionary> {\n  HTTPEnable : 0\n  HTTPSEnable : 0\n}\n')
+  assert.deepEqual(disabled, {})
 })
 
 test('readBootId: returns cross-platform boot identifier without throwing', () => {

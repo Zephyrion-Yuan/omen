@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { status, refreshCodex } from './auth.js'
 import { importProfile } from './auth-import.js'
-import { childEnv, environmentFileDirective, proxies, proxyFile } from './network.js'
+import { childEnv, darwinSystemProxies, environmentFileDirective, proxies, proxyFile } from './network.js'
 import { execFileSync } from 'node:child_process'
 import { mkdirSync, readFileSync, realpathSync, existsSync } from 'node:fs'
 import { homedir } from 'node:os'
@@ -76,7 +76,7 @@ function xmlEsc(s: string) {
     .replaceAll('"', '&quot;')
     .replaceAll("'", '&apos;')
 }
-function installDarwin() {
+async function installDarwin() {
   const daemon = fileURLToPath(new URL('./daemon.js', import.meta.url))
   const agentsDir = join(homedir(), 'Library/LaunchAgents')
   mkdirSync(agentsDir, { recursive: true })
@@ -86,8 +86,10 @@ function installDarwin() {
     !existsSync(plist) || readFileSync(plist, 'utf8').includes(marker),
     'Refusing to overwrite unmanaged LaunchAgent plist',
   )
+  const envProxies = proxies()
+  const resolvedProxies = Object.keys(envProxies).length ? envProxies : darwinSystemProxies()
   const env: Record<string, string> = {
-    ...proxies(),
+    ...resolvedProxies,
   }
   for (const k of ['PATH', 'XDG_CONFIG_HOME', 'XDG_STATE_HOME']) {
     if (process.env[k]) env[k] = process.env[k]!
@@ -133,6 +135,17 @@ ${envEntries}
   try {
     execFileSync('launchctl', ['bootout', serviceTarget], { stdio: 'ignore' })
   } catch {}
+  // `launchctl bootout` tears down services asynchronously; wait for launchd to finish
+  // unloading before calling `bootstrap` so upgrades/restarts do not hit EIO (exit 5).
+  const deadline = Date.now() + 5000
+  while (Date.now() < deadline) {
+    try {
+      execFileSync('launchctl', ['print', serviceTarget], { stdio: 'ignore' })
+      await sleep(100)
+    } catch {
+      break
+    }
+  }
   let bootstrapErr: unknown
   try {
     execFileSync('launchctl', ['bootstrap', domainTarget, plist], { stdio: 'inherit' })
@@ -193,7 +206,7 @@ async function main() {
       process.env.OMEN_SUPERVISION !== 'process'
     ) {
       if (process.platform === 'linux') install()
-      else if (process.platform === 'darwin') installDarwin()
+      else if (process.platform === 'darwin') await installDarwin()
     }
     print({ configPath, state, sources: Object.keys(cfg.sources).length, warnings: d.warnings })
   } else if (op === 'auto') {

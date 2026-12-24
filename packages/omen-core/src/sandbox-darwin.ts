@@ -131,8 +131,12 @@ export function buildSeatbeltProfile(spec: SeatbeltSpec): string {
   }
 
   // Network confinement: deny all network unless explicitly permitted.
+  // Also deny SystemConfiguration configd lookup so macOS HTTP clients (e.g. Rust reqwest)
+  // do not read host system proxies (scutil --proxy) and instead route cleanly through
+  // Omen's Seatbelt-permitted EgressProxy TCP listener (HTTP_PROXY/HTTPS_PROXY).
   if (!spec.allowFullNetwork) {
     lines.push('(deny network*)')
+    lines.push('(deny mach-lookup (global-name "com.apple.SystemConfiguration.configd"))')
     for (const port of spec.outboundLoopbackPorts ?? []) {
       check(Number.isInteger(port) && port >= 1024 && port <= 65535, 'Invalid outbound port')
       lines.push(`(allow network-outbound (remote ip "localhost:${port}"))`)

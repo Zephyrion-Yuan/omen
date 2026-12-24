@@ -1,4 +1,5 @@
 // No proxy values in process arguments, job records, logs or the systemd unit.
+import { execFileSync } from 'node:child_process'
 import { isIP } from 'node:net'
 import { isAbsolute } from 'node:path'
 import { check } from './paths.js'
@@ -37,6 +38,39 @@ export function proxies(env: NodeJS.ProcessEnv = process.env) {
 }
 export function childEnv(online: boolean, env = process.env) {
   return { PATH: env.PATH, ...(online ? proxies(env) : {}) }
+}
+export function parseDarwinScutilProxy(raw: string): Record<string, string> {
+  const field = (name: string) => {
+    const m = new RegExp(`^\\s*${name}\\s*:\\s*(.+?)\\s*$`, 'm').exec(raw)
+    return m ? m[1].trim() : ''
+  }
+  const cand: Record<string, string> = {}
+  const buildUrl = (host: string, portStr: string) => {
+    const port = Number(portStr)
+    if (!host || !Number.isInteger(port) || port < 1 || port > 65535) return ''
+    if (/[\s/@\\]/.test(host)) return ''
+    const authority = host.includes(':') && !host.startsWith('[') ? `[${host}]:${port}` : `${host}:${port}`
+    return `http://${authority}`
+  }
+  if (field('HTTPEnable') === '1') {
+    const url = buildUrl(field('HTTPProxy'), field('HTTPPort'))
+    if (url) cand.HTTP_PROXY = url
+  }
+  if (field('HTTPSEnable') === '1') {
+    const url = buildUrl(field('HTTPSProxy'), field('HTTPSPort'))
+    if (url) cand.HTTPS_PROXY = url
+  }
+  if (!Object.keys(cand).length) return {}
+  return proxies(cand)
+}
+export function darwinSystemProxies(): Record<string, string> {
+  if (process.platform !== 'darwin') return {}
+  try {
+    const raw = execFileSync('/usr/sbin/scutil', ['--proxy'], { encoding: 'utf8', timeout: 2000 })
+    return parseDarwinScutilProxy(raw)
+  } catch {
+    return {}
+  }
 }
 export function supervisorEnv(online: boolean) {
   const env = { ...process.env }
