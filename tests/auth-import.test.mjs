@@ -21,11 +21,12 @@ process.env.XDG_CONFIG_HOME = join(root, 'conf')
 process.env.XDG_STATE_HOME = join(root, 'state')
 process.on('exit', () => rmSync(root, { recursive: true, force: true }))
 
-const { importProfile } = await import('../dist/auth-import.js')
-const { profileHome, projectProfile, generation } = await import('../dist/profiles.js')
+const { importProfile, decodeDarwinKeychainSecret } = await import('../dist/auth-import.js')
+const { proxies, withDarwinSystemProxies } = await import('../dist/network.js')
+const { IMPORT_STAGE_PREFIX, profileHome, profileKey, projectProfile, generation } = await import('../dist/profiles.js')
 const { inspectProviderEgress } = await import('../dist/egress-proxy.js')
 const { accountArgs } = await import('../dist/sandbox.js')
-const { privateDir, state } = await import('../dist/paths.js')
+const { atomic, hash, privateDir, state } = await import('../dist/paths.js')
 privateDir(state)
 
 const sharedScope = { accountScope: 'shared', path: '' }
@@ -213,7 +214,14 @@ test('auth import: Codex & Agy enforce strict allowlist (never copy brain, conve
   writeFileSync(join(srcHome, '.codex/sessions/private.jsonl'), 'PRIVATE_SESSION')
   writeFileSync(join(srcHome, '.codex/shell_snapshots/snap.sh'), 'PRIVATE_SNAP')
 
-  writeFileSync(join(srcHome, '.gemini/antigravity-cli/antigravity-oauth-token-unified'), 'unified-token-bytes')
+  writeFileSync(
+    join(srcHome, '.gemini/antigravity-cli/antigravity-oauth-token-unified'),
+    JSON.stringify({
+      token: { access_token: 'tok-agy', refresh_token: 'ref-agy' },
+      auth_method: 'oauth',
+      unified: true,
+    }),
+  )
   writeFileSync(join(srcHome, '.gemini/antigravity-cli/antigravity-oauth-token-unified-session'), '')
   writeFileSync(join(srcHome, '.gemini/antigravity-cli/history.jsonl'), 'PRIVATE_HISTORY')
   writeFileSync(join(srcHome, '.gemini/antigravity-cli/brain/conv-1/note.md'), 'PRIVATE_BRAIN')
@@ -423,7 +431,10 @@ test('auth import Astra R2 regressions: baseURL-only guard, first-import schema 
   // 5. Serialized JSON that expands past 8 MiB MUST fail closed before committing
   const expandSrc = join(root, 'astra-r2-expand-8m')
   mkdirSync(join(expandSrc, '.local/share/opencode'), { recursive: true })
-  const exact8m = '{"a":"' + 'x'.repeat(8 * 1024 * 1024 - 8) + '"}'
+  const expandPrefix = '{"a":{"type":"api","key":"'
+  const expandSuffix = '"}}'
+  const exact8m =
+    expandPrefix + 'x'.repeat(8 * 1024 * 1024 - expandPrefix.length - expandSuffix.length) + expandSuffix
   assert.equal(Buffer.byteLength(exact8m), 8 * 1024 * 1024)
   writeFileSync(join(expandSrc, '.local/share/opencode/auth.json'), exact8m)
   await assert.rejects(
@@ -539,6 +550,191 @@ test('auth import Astra R2 regressions: baseURL-only guard, first-import schema 
     egressAfterDual.injections.get('127.0.0.1:19001')?.value,
     'Bearer sk-alpha-dual-v2',
     'egress-proxy MUST select rotated options.apiKey despite empty settings.apiKey and dual containers',
+  )
+  // Full import (without provider filter) on the same dual-container fixture MUST also drop the
+  // shadowing keyless `providers` entry so `egress-proxy` selects the keyed `provider` entry!
+  const dualFullId = { engine: 'opencode', account: 'astra-r9-dual-full' }
+  await importProfile(sharedScope, dualFullId, { from: dualSrc })
+  const egressAfterDualFull = inspectProviderEgress(
+    { path: root, accountScope: 'shared', network: true, write: false, web: false, egressHosts: [] },
+    { engine: 'opencode', account: dualFullId.account, provider: 'provider-a', model: 'm1', pool: 'flash', tier: 1, caps: ['read'], groups: [], enabled: true, limit: 1, priority: 0, cost: 1, quota: 'passive', egressHosts: [] },
+  )
+  assert.equal(
+    egressAfterDualFull.injections.get('127.0.0.1:19001')?.value,
+    'Bearer sk-alpha-dual-v2',
+    'full import MUST resolve dual-container shadowing so egress-proxy selects the keyed entry',
+  )
+  // Full import where keyless `providers` holds the ONLY baseURL and `provider` holds ONLY apiKey
+  // MUST preserve that baseURL on the surviving keyed entry (and reject conflicting baseURLs)!
+  const splitEndpointSrc = join(root, 'astra-r10-split-endpoint')
+  mkdirSync(join(splitEndpointSrc, '.config/opencode'), { recursive: true })
+  writeFileSync(
+    join(splitEndpointSrc, '.config/opencode/opencode.json'),
+    JSON.stringify({
+      providers: { 'provider-a': { settings: { baseURL: 'http://127.0.0.1:19001/v1' } } },
+      provider: { 'provider-a': { options: { apiKey: 'sk-alpha-split-v3' } } },
+    }),
+  )
+  const splitId = { engine: 'opencode', account: 'astra-r10-split' }
+  await importProfile(sharedScope, splitId, { from: splitEndpointSrc })
+  const egressSplit = inspectProviderEgress(
+    { path: root, accountScope: 'shared', network: true, write: false, web: false, egressHosts: [] },
+    { engine: 'opencode', account: splitId.account, provider: 'provider-a', model: 'm1', pool: 'flash', tier: 1, caps: ['read'], groups: [], enabled: true, limit: 1, priority: 0, cost: 1, quota: 'passive', egressHosts: [] },
+  )
+  assert.equal(
+    egressSplit.injections.get('127.0.0.1:19001')?.value,
+    'Bearer sk-alpha-split-v3',
+    'full import must preserve the only baseURL from keyless sibling onto surviving keyed entry',
+  )
+  // Same split-endpoint fixture with scoped provider import MUST ALSO preserve the sole baseURL!
+  const splitScopedId = { engine: 'opencode', account: 'astra-r11-split-scoped' }
+  await importProfile(sharedScope, splitScopedId, { from: splitEndpointSrc, provider: 'provider-a' })
+  const egressSplitScoped = inspectProviderEgress(
+    { path: root, accountScope: 'shared', network: true, write: false, web: false, egressHosts: [] },
+    { engine: 'opencode', account: splitScopedId.account, provider: 'provider-a', model: 'm1', pool: 'flash', tier: 1, caps: ['read'], groups: [], enabled: true, limit: 1, priority: 0, cost: 1, quota: 'passive', egressHosts: [] },
+  )
+  assert.equal(
+    egressSplitScoped.injections.get('127.0.0.1:19001')?.value,
+    'Bearer sk-alpha-split-v3',
+    'scoped provider import must also preserve the sole baseURL from keyless source sibling',
+  )
+  const conflictEndpointSrc = join(root, 'astra-r10-conflict-endpoint')
+  mkdirSync(join(conflictEndpointSrc, '.config/opencode'), { recursive: true })
+  writeFileSync(
+    join(conflictEndpointSrc, '.config/opencode/opencode.json'),
+    JSON.stringify({
+      providers: { 'provider-a': { settings: { baseURL: 'http://127.0.0.1:19001/v1' } } },
+      provider: { 'provider-a': { options: { baseURL: 'http://127.0.0.1:19999/v1', apiKey: 'sk-conflict' } } },
+    }),
+  )
+  await assert.rejects(
+    importProfile(sharedScope, { engine: 'opencode', account: 'astra-r10-conflict' }, { from: conflictEndpointSrc }),
+    /Ambiguous duplicate OpenCode provider baseURL/,
+  )
+  await assert.rejects(
+    importProfile(sharedScope, { engine: 'opencode', account: 'astra-r11-conflict-scoped' }, { from: conflictEndpointSrc, provider: 'provider-a' }),
+    /Ambiguous duplicate OpenCode provider baseURL/,
+  )
+  // Conflicting settings.baseURL vs options.baseURL inside a SINGLE container MUST fail closed in both modes,
+  // and empty `settings.baseURL: ""` MUST be stripped so it never shadows `options.baseURL` in egress-proxy!
+  const intraConflictSrc = join(root, 'astra-r11-intra-conflict')
+  mkdirSync(join(intraConflictSrc, '.config/opencode'), { recursive: true })
+  writeFileSync(
+    join(intraConflictSrc, '.config/opencode/opencode.json'),
+    JSON.stringify({
+      provider: {
+        'provider-a': {
+          settings: { baseURL: 'http://127.0.0.1:19999/v1' },
+          options: { baseURL: 'http://127.0.0.1:19001/v1', apiKey: 'sk-intra' },
+        },
+      },
+    }),
+  )
+  await assert.rejects(
+    importProfile(sharedScope, { engine: 'opencode', account: 'astra-r11-intra' }, { from: intraConflictSrc }),
+    /Ambiguous duplicate OpenCode provider baseURL/,
+  )
+  await assert.rejects(
+    importProfile(sharedScope, { engine: 'opencode', account: 'astra-r11-intra-scoped' }, { from: intraConflictSrc, provider: 'provider-a' }),
+    /Ambiguous duplicate OpenCode provider baseURL/,
+  )
+  const emptyBaseUrlSrc = join(root, 'astra-r12-empty-baseurl')
+  mkdirSync(join(emptyBaseUrlSrc, '.config/opencode'), { recursive: true })
+  writeFileSync(
+    join(emptyBaseUrlSrc, '.config/opencode/opencode.json'),
+    JSON.stringify({
+      provider: {
+        'provider-a': {
+          settings: { baseURL: '' },
+          options: { baseURL: 'http://127.0.0.1:19001/v1', apiKey: 'sk-empty-baseurl-ok' },
+        },
+      },
+    }),
+  )
+  const emptyBaseId = { engine: 'opencode', account: 'astra-r12-empty-url' }
+  await importProfile(sharedScope, emptyBaseId, { from: emptyBaseUrlSrc })
+  const egressEmptyBase = inspectProviderEgress(
+    { path: root, accountScope: 'shared', network: true, write: false, web: false, egressHosts: [] },
+    { engine: 'opencode', account: emptyBaseId.account, provider: 'provider-a', model: 'm1', pool: 'flash', tier: 1, caps: ['read'], groups: [], enabled: true, limit: 1, priority: 0, cost: 1, quota: 'passive', egressHosts: [] },
+  )
+  assert.equal(
+    egressEmptyBase.injections.get('127.0.0.1:19001')?.value,
+    'Bearer sk-empty-baseurl-ok',
+    'empty settings.baseURL must be stripped so egress-proxy registers options.baseURL',
+  )
+  // Both containers having the SAME inline key with baseURL only in `provider` MUST preserve baseURL
+  // in both full and scoped imports (and conflicting keys across duplicate containers MUST fail closed)!
+  const bothKeyedSplitSrc = join(root, 'astra-r13-both-keyed-split')
+  mkdirSync(join(bothKeyedSplitSrc, '.config/opencode'), { recursive: true })
+  writeFileSync(
+    join(bothKeyedSplitSrc, '.config/opencode/opencode.json'),
+    JSON.stringify({
+      providers: { 'provider-a': { settings: { apiKey: 'sk-shared-key' } } },
+      provider: { 'provider-a': { options: { baseURL: 'http://127.0.0.1:19001/v1', apiKey: 'sk-shared-key' } } },
+    }),
+  )
+  for (const [acct, prov] of [
+    ['astra-r13-both-full', undefined],
+    ['astra-r13-both-scoped', 'provider-a'],
+  ]) {
+    const idR13 = { engine: 'opencode', account: acct }
+    await importProfile(sharedScope, idR13, { from: bothKeyedSplitSrc, ...(prov ? { provider: prov } : {}) })
+    const eg = inspectProviderEgress(
+      { path: root, accountScope: 'shared', network: true, write: false, web: false, egressHosts: [] },
+      { engine: 'opencode', account: acct, provider: 'provider-a', model: 'm1', pool: 'flash', tier: 1, caps: ['read'], groups: [], enabled: true, limit: 1, priority: 0, cost: 1, quota: 'passive', egressHosts: [] },
+    )
+    assert.equal(eg.injections.get('127.0.0.1:19001')?.value, 'Bearer sk-shared-key')
+  }
+  const conflictKeysSrc = join(root, 'astra-r13-conflict-keys')
+  mkdirSync(join(conflictKeysSrc, '.config/opencode'), { recursive: true })
+  writeFileSync(
+    join(conflictKeysSrc, '.config/opencode/opencode.json'),
+    JSON.stringify({
+      providers: { 'provider-a': { settings: { baseURL: 'http://127.0.0.1:19001/v1', apiKey: 'sk-one' } } },
+      provider: { 'provider-a': { options: { baseURL: 'http://127.0.0.1:19001/v1', apiKey: 'sk-two' } } },
+    }),
+  )
+  await assert.rejects(
+    importProfile(sharedScope, { engine: 'opencode', account: 'astra-r13-conflict-k' }, { from: conflictKeysSrc }),
+    /Ambiguous duplicate OpenCode provider apiKey/,
+  )
+  // Duplicate reconciliation preserves custom provider metadata (`package`, `models`) AND rejects
+  // malformed `null` provider entries cleanly!
+  const metaSplitSrc = join(root, 'astra-r14-meta-split')
+  mkdirSync(join(metaSplitSrc, '.config/opencode'), { recursive: true })
+  writeFileSync(
+    join(metaSplitSrc, '.config/opencode/opencode.json'),
+    JSON.stringify({
+      providers: {
+        'provider-a': {
+          package: '@ai-sdk/openai-compatible',
+          models: { m1: { name: 'M1' } },
+          settings: { baseURL: 'http://127.0.0.1:19001/v1' },
+        },
+      },
+      provider: { 'provider-a': { options: { apiKey: 'sk-meta-ok' } } },
+    }),
+  )
+  const metaSplitId = { engine: 'opencode', account: 'astra-r14-meta' }
+  await importProfile(sharedScope, metaSplitId, { from: metaSplitSrc })
+  const metaCfg = JSON.parse(
+    readFileSync(join(profileHome(sharedScope, metaSplitId), '.config/opencode/opencode.json'), 'utf8'),
+  )
+  assert.equal(metaCfg.provider['provider-a'].package, '@ai-sdk/openai-compatible')
+  assert.deepEqual(metaCfg.provider['provider-a'].models, { m1: { name: 'M1' } })
+  assert.equal(metaCfg.provider['provider-a'].options.baseURL, 'http://127.0.0.1:19001/v1')
+  const nullDupSrc = join(root, 'astra-r14-null-dup')
+  mkdirSync(join(nullDupSrc, '.config/opencode'), { recursive: true })
+  writeFileSync(
+    join(nullDupSrc, '.config/opencode/opencode.json'),
+    JSON.stringify({
+      providers: { 'provider-a': null },
+      provider: { 'provider-a': { options: { baseURL: 'http://127.0.0.1:19001/v1', apiKey: 'sk-ok' } } },
+    }),
+  )
+  await assert.rejects(
+    importProfile(sharedScope, { engine: 'opencode', account: 'astra-r14-null' }, { from: nullDupSrc }),
+    /Expected OpenCode provider object/,
   )
 
   // (e) Empty credential table missing `active` and 4-column table missing `id` MUST both reject
@@ -658,5 +854,377 @@ test('sandbox engineMounts: mounts executable codex-code-mode-host and fails clo
     )
   } finally {
     process.env.PATH = origPath
+  }
+})
+
+test('auth import macOS Keychain (agy): decodes raw JSON, go-keyring-base64, hex-encoded output, and fails closed on locked/invalid Keychain', async () => {
+  const sampleObj = {
+    token: { access_token: 'ya29.test-access', refresh_token: '1//test-refresh' },
+    auth_method: 'oauth',
+    unified: true,
+    id_token_email: 'user@example.com',
+  }
+  const rawJson = JSON.stringify(sampleObj)
+  const b64Payload = 'go-keyring-base64:' + Buffer.from(rawJson, 'utf8').toString('base64')
+  const hexRawJson = Buffer.from(rawJson + '\n', 'utf8').toString('hex')
+  const hexB64 = Buffer.from(b64Payload, 'utf8').toString('hex')
+
+  // 1. Decoder handles all 4 Keychain representations cleanly
+  assert.deepEqual(JSON.parse(decodeDarwinKeychainSecret(rawJson + '\n').toString('utf8')), sampleObj)
+  assert.deepEqual(JSON.parse(decodeDarwinKeychainSecret(b64Payload + '\n').toString('utf8')), sampleObj)
+  assert.deepEqual(JSON.parse(decodeDarwinKeychainSecret(hexRawJson).toString('utf8')), sampleObj)
+  assert.deepEqual(JSON.parse(decodeDarwinKeychainSecret(hexB64).toString('utf8')), sampleObj)
+
+  // 2. Decoder rejects empty, malformed, unusable token objects, malformed base64, and invalid UTF-8
+  assert.throws(() => decodeDarwinKeychainSecret(''), /Empty macOS Keychain credential/)
+  assert.throws(() => decodeDarwinKeychainSecret('not-json'), /Malformed JSON/)
+  assert.throws(() => decodeDarwinKeychainSecret('{"auth_method":"oauth"}'), /does not contain an OAuth token/)
+  assert.throws(
+    () => decodeDarwinKeychainSecret('{"token":{"refresh_token":""}}'),
+    /does not contain an OAuth token/,
+  )
+  assert.throws(
+    () => decodeDarwinKeychainSecret('{"token":{"expiry":"2030-01-01T00:00:00Z"}}'),
+    /does not contain an OAuth token/,
+  )
+  assert.throws(() => decodeDarwinKeychainSecret('go-keyring-base64:!!!bad!!!'), /Malformed go-keyring-base64/)
+  assert.throws(
+    () => decodeDarwinKeychainSecret('go-keyring-base64:e30=EXTRA'),
+    /Malformed go-keyring-base64/,
+  )
+  assert.throws(
+    () => decodeDarwinKeychainSecret('go-keyring-base64:e30=='),
+    /Malformed go-keyring-base64/,
+  )
+  // Invalid UTF-8 bytes inside hex-encoded JSON MUST be rejected (no U+FFFD silent substitution)
+  const invalidUtf8Hex = Buffer.concat([
+    Buffer.from('{"refresh_token":"', 'utf8'),
+    Buffer.from([0xff, 0xfe]),
+    Buffer.from('"}', 'utf8'),
+  ]).toString('hex')
+  assert.throws(() => decodeDarwinKeychainSecret(invalidUtf8Hex), /Invalid UTF-8/)
+
+  // Hex-encoded JSON > 4 MiB AND 8 MiB base64 / wrapped-hex MUST succeed (no regex stack overflow)
+  const bigObj = { refresh_token: '1//big', pad: 'x'.repeat(4.5 * 1024 * 1024) }
+  const bigJson = JSON.stringify(bigObj)
+  const bigHex = Buffer.from(bigJson, 'utf8').toString('hex')
+  const bigB64 = 'go-keyring-base64:' + Buffer.from(bigJson, 'utf8').toString('base64')
+  const bigWrappedHex = Buffer.from(bigB64, 'utf8').toString('hex')
+  assert.ok(bigHex.length > 8 * 1024 * 1024)
+  assert.equal(JSON.parse(decodeDarwinKeychainSecret(bigHex).toString('utf8')).refresh_token, '1//big')
+  assert.equal(JSON.parse(decodeDarwinKeychainSecret(bigB64).toString('utf8')).refresh_token, '1//big')
+  assert.equal(JSON.parse(decodeDarwinKeychainSecret(bigWrappedHex).toString('utf8')).refresh_token, '1//big')
+  // Exact 8 MiB decoded boundary succeeds, 8 MiB + 1 byte fails closed across raw/base64/hex
+  const exactPrefix = '{"access_token":"t","p":"'
+  const exactSuffix = '"}'
+  const exact8mJson = exactPrefix + 'x'.repeat(8 * 1024 * 1024 - exactPrefix.length - exactSuffix.length) + exactSuffix
+  assert.equal(Buffer.byteLength(exact8mJson, 'utf8'), 8 * 1024 * 1024)
+  assert.equal(decodeDarwinKeychainSecret(exact8mJson).length, 8 * 1024 * 1024)
+  assert.equal(
+    decodeDarwinKeychainSecret('go-keyring-base64:' + Buffer.from(exact8mJson, 'utf8').toString('base64')).length,
+    8 * 1024 * 1024,
+  )
+  assert.equal(
+    decodeDarwinKeychainSecret(
+      Buffer.from('go-keyring-base64:' + Buffer.from(exact8mJson, 'utf8').toString('base64'), 'utf8').toString('hex'),
+    ).length,
+    8 * 1024 * 1024,
+  )
+  const over8mJson = exactPrefix + 'x'.repeat(8 * 1024 * 1024 + 1 - exactPrefix.length - exactSuffix.length) + exactSuffix
+  assert.throws(() => decodeDarwinKeychainSecret(over8mJson), /exceeds 8 MiB/)
+  assert.throws(
+    () => decodeDarwinKeychainSecret('go-keyring-base64:' + Buffer.from(over8mJson, 'utf8').toString('base64')),
+    /exceeds 8 MiB/,
+  )
+  assert.throws(
+    () => decodeDarwinKeychainSecret(Buffer.from(over8mJson, 'utf8').toString('hex')),
+    /exceeds 8 MiB/,
+  )
+
+  const origHome = process.env.HOME
+  const fakeHome = join(root, 'darwin-kc-home')
+  mkdirSync(join(fakeHome, '.gemini/antigravity-cli'), { recursive: true })
+  writeFileSync(join(fakeHome, '.gemini/antigravity-cli/settings.json'), '{"model":"default"}\n')
+  process.env.HOME = fakeHome
+  try {
+    const kcId = { engine: 'agy', account: 'darwin-kc-ok' }
+
+    // 3. Successful Keychain import writes 0600 unified token file and passes projectProfile
+    //    Even when a 0-byte placeholder unified file exists on disk, Keychain lookup STILL runs!
+    writeFileSync(join(fakeHome, '.gemini/antigravity-cli/antigravity-oauth-token-unified'), '')
+    const res = await importProfile(sharedScope, kcId, {
+      readDarwinKeychain: () => ({ ok: true, data: decodeDarwinKeychainSecret(b64Payload) }),
+    })
+    assert.equal(res.importedFromKeychain, true)
+    assert.ok(res.importedFiles.includes('.gemini/antigravity-cli/antigravity-oauth-token-unified'))
+    assert.equal(res.skippedMissing.includes('.gemini/antigravity-cli/antigravity-oauth-token-unified'), false)
+    const destRoot = profileHome(sharedScope, kcId)
+    const tokenDest = join(destRoot, '.gemini/antigravity-cli/antigravity-oauth-token-unified')
+    assert.equal(lstatSync(tokenDest).mode & 0o777, 0o600)
+    assert.deepEqual(JSON.parse(readFileSync(tokenDest, 'utf8')), sampleObj)
+    const proj = await projectProfile(sharedScope, kcId)
+    try {
+      assert.ok(proj.files.some((f) => f.relative === '.gemini/antigravity-cli/antigravity-oauth-token-unified'))
+    } finally {
+      proj.close()
+    }
+    rmSync(join(fakeHome, '.gemini/antigravity-cli/antigravity-oauth-token-unified'))
+
+    // 4. Explicit `--from` backup MUST NEVER consult host Keychain
+    let kcCalledOnFrom = false
+    await assert.rejects(
+      importProfile(sharedScope, { engine: 'agy', account: 'darwin-kc-from' }, {
+        from: fakeHome,
+        readDarwinKeychain: () => {
+          kcCalledOnFrom = true
+          return { ok: true, data: decodeDarwinKeychainSecret(rawJson) }
+        },
+      }),
+      /No credential files found for agy/,
+    )
+    assert.equal(kcCalledOnFrom, false, '--from must never touch host Keychain')
+
+    // 5. Empty legacy `{}` oauth_creds.json MUST NOT erase existing unified token on locked/missing Keychain
+    writeFileSync(join(fakeHome, '.gemini/oauth_creds.json'), '{}\n')
+    const prevGen = generation(sharedScope, kcId)
+    await assert.rejects(
+      importProfile(sharedScope, kcId, {
+        readDarwinKeychain: () => ({
+          ok: false,
+          kind: 'locked',
+          message: 'macOS Keychain for agy is locked or requires GUI interaction (exit 36).',
+        }),
+      }),
+      /macOS Keychain for agy is locked/,
+    )
+    await assert.rejects(
+      importProfile(sharedScope, kcId, {
+        readDarwinKeychain: () => ({ ok: false, kind: 'not_found' }),
+      }),
+      /No credential files found for agy/,
+    )
+    assert.equal(generation(sharedScope, kcId), prevGen)
+    assert.deepEqual(JSON.parse(readFileSync(tokenDest, 'utf8')), sampleObj)
+
+    // 6. Real legacy oauth_creds.json STILL fails closed if dest already has a working unified token
+    //    and Keychain is locked (never wipes working unified token!)
+    writeFileSync(join(fakeHome, '.gemini/oauth_creds.json'), '{"refresh_token":"1//legacy"}\n')
+    await assert.rejects(
+      importProfile(sharedScope, kcId, {
+        readDarwinKeychain: () => ({
+          ok: false,
+          kind: 'locked',
+          message: 'macOS Keychain for agy is locked or requires GUI interaction (exit 36).',
+        }),
+      }),
+      /macOS Keychain for agy is locked/,
+    )
+    assert.equal(generation(sharedScope, kcId), prevGen)
+    assert.deepEqual(JSON.parse(readFileSync(tokenDest, 'utf8')), sampleObj)
+
+    // 7. On a fresh dest (no unified token), real legacy oauth_creds.json + locked Keychain warns
+    const warnId = { engine: 'agy', account: 'darwin-kc-warn' }
+    const warnRes = await importProfile(sharedScope, warnId, {
+      readDarwinKeychain: () => ({
+        ok: false,
+        kind: 'locked',
+        message: 'macOS Keychain for agy is locked or requires GUI interaction (exit 36).',
+      }),
+    })
+    assert.equal(warnRes.importedFromKeychain, undefined)
+    assert.ok(warnRes.warnings?.some((w) => w.includes('macOS Keychain for agy is locked')))
+
+    // 8. atomic() cleans up its temporary secret file on rename failure (target is a directory)
+    const atomicDir = join(root, 'atomic-cleanup-test')
+    mkdirSync(join(atomicDir, 'target-is-dir'), { recursive: true })
+    assert.throws(() => atomic(join(atomicDir, 'target-is-dir'), 'secret-data'))
+    const { readdirSync } = await import('node:fs')
+    assert.deepEqual(readdirSync(atomicDir), ['target-is-dir'])
+
+    // 9. withDarwinSystemProxies ignores NO_PROXY-only env, strips empty/whitespace HTTPS_PROXY,
+    //    and merges BOTH uppercase NO_PROXY and lowercase no_proxy consistently
+    const mergedProxy = proxies(
+      withDarwinSystemProxies(
+        { NO_PROXY: 'corp.local', no_proxy: 'internal.test', HTTPS_PROXY: '   ' },
+        { HTTP_PROXY: 'http://127.0.0.1:8080', HTTPS_PROXY: 'http://127.0.0.1:8080', NO_PROXY: '127.0.0.1,localhost,::1' },
+      ),
+    )
+    assert.equal(mergedProxy.HTTPS_PROXY, 'http://127.0.0.1:8080')
+    assert.equal(mergedProxy.HTTP_PROXY, 'http://127.0.0.1:8080')
+    assert.ok(
+      mergedProxy.NO_PROXY.includes('corp.local') &&
+        mergedProxy.NO_PROXY.includes('internal.test') &&
+        mergedProxy.NO_PROXY.includes('127.0.0.1'),
+    )
+    assert.equal(mergedProxy.no_proxy, mergedProxy.NO_PROXY)
+
+    // 10. If invalidate() fails during discardProjection(), the generation marker is NEVER written
+    //     at all (same inode + exact value, zero spurious scheduler observation) and destination
+    //     credentials roll back cleanly!
+    const rbId = { engine: 'agy', account: 'darwin-kc-rb-gen' }
+    await importProfile(sharedScope, rbId, {
+      readDarwinKeychain: () => ({ ok: true, data: decodeDarwinKeychainSecret(rawJson) }),
+    })
+    const rbDestToken = join(profileHome(sharedScope, rbId), '.gemini/antigravity-cli/antigravity-oauth-token-unified')
+    const rbPrevGen = generation(sharedScope, rbId)
+    const rbGenPath = join(state, 'account-' + hash(profileKey(sharedScope, rbId)) + '.generation')
+    const rbGenInoBefore = lstatSync(rbGenPath).ino
+    const projCacheEntry = join(state, 'projection-cache', hash(profileKey(sharedScope, rbId)))
+    mkdirSync(join(state, 'projection-cache'), { recursive: true })
+    rmSync(projCacheEntry, { recursive: true, force: true })
+    writeFileSync(projCacheEntry, 'blocker-file-forces-discardProjection-failure')
+    try {
+      const rotatedObj = {
+        ...sampleObj,
+        token: { access_token: 'ya29.rotated-new', refresh_token: '1//rotated-new' },
+      }
+      await assert.rejects(
+        importProfile(sharedScope, rbId, {
+          readDarwinKeychain: () => ({
+            ok: true,
+            data: decodeDarwinKeychainSecret(JSON.stringify(rotatedObj)),
+          }),
+        }),
+      )
+      assert.equal(generation(sharedScope, rbId), rbPrevGen, 'generation marker must stay unchanged on invalidate() failure')
+      assert.equal(
+        lstatSync(rbGenPath).ino,
+        rbGenInoBefore,
+        'generation marker inode must NEVER be replaced before discardProjection() succeeds',
+      )
+      assert.deepEqual(
+        JSON.parse(readFileSync(rbDestToken, 'utf8')),
+        sampleObj,
+        'destination token must roll back on invalidate() failure',
+      )
+    } finally {
+      rmSync(projCacheEntry, { force: true })
+    }
+
+    // 11. Stranded `.omen-import-stage-*` recovery directory fails closed in projectProfile()
+    //     (zero writes needed even on EROFS), NEVER deletes unrelated `.import-notes` files,
+    //     and heals automatically after a subsequent recovery import — including isolated OpenCode!
+    const unrelatedNote = join(profileHome(sharedScope, rbId), '.import-notes')
+    writeFileSync(unrelatedNote, 'user-note-must-survive')
+    const strandedDir = join(profileHome(sharedScope, rbId), IMPORT_STAGE_PREFIX + 'incomplete-rollback')
+    mkdirSync(strandedDir, { mode: 0o700 })
+    await assert.rejects(projectProfile(sharedScope, rbId), /Profile requires recovery after incomplete credential import/)
+    await importProfile(sharedScope, rbId, {
+      readDarwinKeychain: () => ({ ok: true, data: decodeDarwinKeychainSecret(rawJson) }),
+    })
+    assert.equal(existsSync(strandedDir), false, 'full re-import must clean up stranded recovery dir')
+    assert.equal(readFileSync(unrelatedNote, 'utf8'), 'user-note-must-survive', 'unrelated .import-* file must never be deleted')
+    const healedProj = await projectProfile(sharedScope, rbId)
+    healedProj.close()
+
+    // 11b. Isolated OpenCode profile rejects empty/null auth entries AND empty SQLite credential rows
+    //      during recovery (never deletes existing state), and recovers cleanly with a valid credential!
+    const isoScope = { accountScope: 'isolated', path: join(root, 'iso-repo') }
+    const isoOcId = { engine: 'opencode', account: 'default' }
+    const isoSrc = join(root, 'iso-oc-src')
+    buildOpenCodeFixture(isoSrc)
+    await importProfile(isoScope, isoOcId, { from: isoSrc, provider: 'provider-a' })
+    // Also verify legacy `.import-XXXXXX/backup` staging dirs from previous versions are recognized
+    // and projectProfile() emits the exact isolated recovery command hint!
+    const isoStranded = join(profileHome(isoScope, isoOcId), '.import-Ab12Cd')
+    mkdirSync(join(isoStranded, 'backup'), { recursive: true, mode: 0o700 })
+    await assert.rejects(
+      projectProfile(isoScope, isoOcId),
+      /omen auth import <repo> <source>/,
+    )
+    const emptyAuthSrc = join(root, 'iso-oc-empty-auth')
+    mkdirSync(join(emptyAuthSrc, '.local/share/opencode'), { recursive: true })
+    writeFileSync(
+      join(emptyAuthSrc, '.local/share/opencode/auth.json'),
+      JSON.stringify({ 'provider-a': { key: 'sk-untyped-ignored' }, '': { type: 'api', key: 'sk-empty-prov' } }),
+    )
+    const emptySqlDb = new DatabaseSync(join(emptyAuthSrc, '.local/share/opencode/opencode.db'))
+    emptySqlDb.exec(
+      'CREATE TABLE credential (id TEXT PRIMARY KEY, integration_id TEXT, value TEXT, active INTEGER, time_updated INTEGER) WITHOUT ROWID;',
+    )
+    emptySqlDb.prepare('INSERT INTO credential VALUES (?, ?, ?, ?, ?)').run('c1', 'provider-a', '{}', 1, 1000)
+    emptySqlDb.prepare('INSERT INTO credential VALUES (?, ?, ?, ?, ?)').run('c2', 'provider-a', '{"type":"api","key":""}', 1, 1000)
+    emptySqlDb.prepare('INSERT INTO credential VALUES (?, ?, ?, ?, ?)').run('c3', 'provider-a', '{"type":"oauth","key":"placeholder"}', 1, 1000)
+    emptySqlDb.prepare('INSERT INTO credential VALUES (?, ?, ?, ?, ?)').run('c4', 'provider-a', '{"type":"api","key":"sk-inactive-2"}', 2, 1000)
+    emptySqlDb.prepare('INSERT INTO credential VALUES (?, ?, ?, ?, ?)').run('c5', 'provider-a', '{"type":"api","key":"sk-inactive-null"}', null, 1000)
+    emptySqlDb.prepare('INSERT INTO credential VALUES (?, ?, ?, ?, ?)').run('c6', null, '{"type":"api","key":"sk-null-int"}', 1, 1000)
+    emptySqlDb.prepare('INSERT INTO credential VALUES (?, ?, ?, ?, ?)').run('c7', '\t', '{"type":"api","key":"sk-tab-int"}', 1, 1000)
+    emptySqlDb.prepare('INSERT INTO credential VALUES (?, ?, ?, ?, ?)').run('c8', 'provider-a', '{"key":"sk-untyped"}', 1, 1000)
+    emptySqlDb.close()
+    await assert.rejects(
+      importProfile(isoScope, isoOcId, { from: emptyAuthSrc, provider: 'provider-a' }),
+      /Provider credential not found/,
+    )
+    // Also verify full import rejects empty/tab provider names & null-ID SQLite rows
+    const nullIdSrc = join(root, 'oc-null-id-src')
+    mkdirSync(join(nullIdSrc, '.local/share/opencode'), { recursive: true })
+    const nullIdDb = new DatabaseSync(join(nullIdSrc, '.local/share/opencode/opencode.db'))
+    nullIdDb.exec(
+      'CREATE TABLE credential (id TEXT PRIMARY KEY, integration_id TEXT, value TEXT, active INTEGER, time_updated INTEGER);',
+    )
+    nullIdDb.prepare('INSERT INTO credential VALUES (?, ?, ?, ?, ?)').run(null, 'provider-a', '{"type":"api","key":"sk-null-id"}', 1, 1000)
+    nullIdDb.close()
+    await assert.rejects(
+      importProfile(sharedScope, { engine: 'opencode', account: 'null-id-reject' }, { from: nullIdSrc }),
+      /No credential files found/,
+    )
+    assert.equal(existsSync(isoStranded), true, 'empty/inactive/malformed credentials must not clear stranded recovery dir')
+    // Also verify dangling CODEX_HOME never blocks an unrelated Agy Keychain import
+    const origCodexHome = process.env.CODEX_HOME
+    const danglingCodex = join(root, 'dangling-codex-home')
+    symlinkSync(join(root, 'nonexistent-codex-target'), danglingCodex)
+    process.env.CODEX_HOME = danglingCodex
+    try {
+      await importProfile(sharedScope, { engine: 'agy', account: 'dangling-codex-ok' }, {
+        readDarwinKeychain: () => ({ ok: true, data: decodeDarwinKeychainSecret(rawJson) }),
+      })
+    } finally {
+      if (origCodexHome === undefined) delete process.env.CODEX_HOME
+      else process.env.CODEX_HOME = origCodexHome
+    }
+    await importProfile(isoScope, isoOcId, { from: isoSrc, provider: 'provider-a' })
+    assert.equal(existsSync(isoStranded), false, 'isolated OpenCode single-provider import must recover legacy stranded dir')
+    const isoProj = await projectProfile(isoScope, isoOcId, undefined, { activeProvider: 'provider-a', scrubProviders: ['provider-a'] })
+    isoProj.close()
+
+    // 11c. Shared named OpenCode recovery error (both importProfile and projectProfile) includes `--account <name>`,
+    //      and full OpenCode import strips malformed `{"type":"api"}` entries so worker projection never breaks!
+    const namedOcId = { engine: 'opencode', account: 'work' }
+    const mixedSrc = join(root, 'mixed-malformed-auth')
+    buildOpenCodeFixture(mixedSrc)
+    writeFileSync(
+      join(mixedSrc, '.local/share/opencode/auth.json'),
+      JSON.stringify({
+        'provider-a': { type: 'api', key: 'sk-alpha-live' },
+        'broken-prov': { type: 'api' },
+      }),
+    )
+    await importProfile(sharedScope, namedOcId, { from: mixedSrc })
+    const namedAuth = JSON.parse(
+      readFileSync(join(profileHome(sharedScope, namedOcId), '.local/share/opencode/auth.json'), 'utf8'),
+    )
+    assert.equal('broken-prov' in namedAuth, false, 'malformed {"type":"api"} entry must be stripped on full import')
+    assert.equal(namedAuth['provider-a'].key, 'sk-alpha-live')
+    const namedStranded = join(profileHome(sharedScope, namedOcId), IMPORT_STAGE_PREFIX + 'work')
+    mkdirSync(namedStranded, { mode: 0o700 })
+    await assert.rejects(
+      projectProfile(sharedScope, namedOcId),
+      /omen auth import opencode --account work/,
+    )
+    await assert.rejects(
+      importProfile(sharedScope, namedOcId, { from: isoSrc, provider: 'provider-a' }),
+      /omen auth import opencode --account work/,
+    )
+    await importProfile(sharedScope, namedOcId, { from: isoSrc })
+    assert.equal(existsSync(namedStranded), false)
+
+    // 12. atomic() invokes onRenamed immediately after renameSync()
+    let renamedFired = false
+    atomic(join(atomicDir, 'commit-point-test'), 'ok', () => {
+      renamedFired = existsSync(join(atomicDir, 'commit-point-test'))
+    })
+    assert.equal(renamedFired, true)
+  } finally {
+    process.env.HOME = origHome
   }
 })

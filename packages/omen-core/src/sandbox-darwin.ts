@@ -23,7 +23,7 @@ import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { parse as parseJsonc } from 'jsonc-parser'
 import { check, dir, privateDir, state } from './paths.js'
-import { childEnv, terminal } from './network.js'
+import { childEnv, terminal, withDarwinSystemProxies } from './network.js'
 import {
   profileHome,
   projectProfile,
@@ -666,6 +666,32 @@ function engineReadRoots(engineBin: string): string[] {
   return roots
 }
 
+function darwinAccountEnv(
+  targetHome: string,
+  tmpDir: string,
+  online: boolean,
+  engine: Identity['engine'],
+  interactive: boolean,
+): NodeJS.ProcessEnv {
+  const baseEnv = online ? withDarwinSystemProxies(childEnv(true)) : childEnv(false)
+  return {
+    ...baseEnv,
+    HOME: targetHome,
+    TMPDIR: join(tmpDir, 'omen-cache/tmp'),
+    PATH: '/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin',
+    LANG: 'C.UTF-8',
+    TERM: interactive ? terminal() : 'dumb',
+    // Force file-based token storage for Agy inside Seatbelt so isolated/multi-account
+    // logins and status checks NEVER read or overwrite the host macOS Keychain.
+    ...(engine === 'agy'
+      ? {
+          SSH_CONNECTION: '127.0.0.1 0 127.0.0.1 0',
+          ...(interactive ? {} : { BROWSER: '' }),
+        }
+      : {}),
+  }
+}
+
 export function darwinAccountSync(
   scope: Scope,
   e: Identity,
@@ -692,14 +718,7 @@ export function darwinAccountSync(
       interactive,
       allowFullNetwork: online,
     })
-    const env: NodeJS.ProcessEnv = {
-      ...childEnv(online),
-      HOME: targetHome,
-      TMPDIR: join(dirs.tmpDir, 'omen-cache/tmp'),
-      PATH: '/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin',
-      LANG: 'C.UTF-8',
-      TERM: interactive ? terminal() : 'dumb',
-    }
+    const env = darwinAccountEnv(targetHome, dirs.tmpDir, online, e.engine, interactive)
     return spawnSync(SANDBOX_EXEC, ['-p', profile, engineBin, ...argv], {
       cwd: dirs.tmpDir,
       env,
@@ -732,14 +751,7 @@ export function darwinAccountSpawn(
       writeRoots: [targetHome, dirs.tmpDir],
       allowFullNetwork: online,
     })
-    const env: NodeJS.ProcessEnv = {
-      ...childEnv(online),
-      HOME: targetHome,
-      TMPDIR: join(dirs.tmpDir, 'omen-cache/tmp'),
-      PATH: '/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin',
-      LANG: 'C.UTF-8',
-      TERM: 'dumb',
-    }
+    const env = darwinAccountEnv(targetHome, dirs.tmpDir, online, e.engine, false)
     const child = spawn(SANDBOX_EXEC, ['-p', profile, engineBin, ...argv], {
       cwd: dirs.tmpDir,
       env,
@@ -1072,6 +1084,9 @@ export async function startDarwinBox(
       OMEN_DARWIN_SEATBELT: '1',
       OMEN_WORK_DIR: effectiveWork,
       OMEN_CACHE_BASE: cacheBase,
+      ...(!test && e.engine === 'agy'
+        ? { SSH_CONNECTION: '127.0.0.1 0 127.0.0.1 0', BROWSER: '' }
+        : {}),
       ...(engineBin ? { OMEN_ENGINE_BIN: engineBin } : {}),
       ...(openCodePort ? { OMEN_OPENCODE_PORT: String(openCodePort) } : {}),
       ...(stagedArchivePath ? { OMEN_ARCHIVE_PATH: stagedArchivePath } : {}),

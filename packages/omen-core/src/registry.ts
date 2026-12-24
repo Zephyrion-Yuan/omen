@@ -12,11 +12,13 @@ import {
   config,
   endpoint,
   name,
+  sourceId,
   type Config,
   type Engine,
   type Roster,
   type Submit,
 } from './types.js'
+import { withDarwinSystemProxies } from './network.js'
 import { configPath, conf, atomic, hash, privateDir, check, err, stable } from './paths.js'
 const exec = promisify(execFile)
 export function initial(): Config {
@@ -198,7 +200,7 @@ export async function discover() {
       effort,
       groups: [provider],
     })
-    if (ep.success) {
+    if (sourceId.safeParse(key).success && ep.success) {
       if (
         tier > 0 &&
         !Object.values(sources).some(
@@ -211,7 +213,9 @@ export async function discover() {
       )
         ep.data.enabled = true
       sources[key] = ep.data
+      return true
     }
+    return false
   }
   const headlessEnv: NodeJS.ProcessEnv = { ...process.env, BROWSER: '' }
   delete headlessEnv.DISPLAY
@@ -275,10 +279,86 @@ export async function discover() {
             )
       },
       async () => {
-        for (const row of (await run('agy', 'models')).split('\n')) {
-          const model = row.trim().split(/\s+/)[0]
-          if (model.includes('-')) add('agy', 'agy', model)
+        const parseAgyModels = (raw: string) => {
+          let count = 0
+          for (const row of raw.split('\n')) {
+            const model = row.trim().split(/\s+/)[0]
+            if (
+              model &&
+              /^[A-Za-z0-9][A-Za-z0-9._:/-]*-[A-Za-z0-9._:/-]+$/.test(model) &&
+              add('agy', 'agy', model)
+            ) {
+              count++
+            }
+          }
+          return count
         }
+        const collectStdout = (child: import('node:child_process').ChildProcessWithoutNullStreams) =>
+          new Promise<string>((resolve, reject) => {
+            let out = ''
+            child.stdout.on('data', (d) => {
+              if (out.length < 4 * 1024 * 1024) out += d.toString('utf8')
+            })
+            child.stderr.resume()
+            child.stdin.end()
+            child.once('error', reject)
+            child.once('close', (code) => {
+              if (code === 0) resolve(out)
+              else reject(Error('agy models exited ' + String(code)))
+            })
+          })
+
+        let discovered = 0
+        // 1. Acquire Omen's shared/default Agy profile snapshot UNDER the kernel profile read lock.
+        //    This atomically checks for stranded incomplete imports and profile files (preventing
+        //    TOCTOU races during concurrent credential rotation or EACCES/EIO host-Keychain leaks).
+        //    Only when `seed.files.length === 0` is confirmed under lock do we fall back to host `agy`.
+        const { projectProfile } = await import('./profiles.js')
+        const scope = { accountScope: 'shared' as const, path: '' }
+        const ident = { engine: 'agy' as const, account: 'default' }
+        const seed = await projectProfile(scope, ident, AbortSignal.timeout(5000))
+        let useHostFallback = false
+        try {
+          if (seed.files.length > 0) {
+            const child =
+              process.platform === 'darwin'
+                ? (await import('./sandbox-darwin.js')).darwinAccountSpawn(
+                    scope,
+                    ident,
+                    ['models'],
+                    { seed, online: true, timeout: 15000 },
+                  )
+                : await (async () => {
+                    const sb = await import('./sandbox.js')
+                    return sb.spawnBox(
+                      sb.accountArgs(scope, ident, ['models'], { seed, online: true }),
+                      true,
+                      seed,
+                      15000,
+                    )
+                  })()
+            discovered = parseAgyModels(await collectStdout(child))
+          } else {
+            useHostFallback = true
+          }
+        } finally {
+          seed.close()
+        }
+        if (useHostFallback) {
+          // 2. Fallback to host `agy models` ONLY when Omen Agy profile absence is confirmed
+          //    under the profile read lock (e.g. fresh `omen init` before `omen auth import agy`).
+          const agyHostEnv = withDarwinSystemProxies(headlessEnv)
+          const out = (
+            await exec('agy', ['models'], {
+              cwd: homedir(),
+              env: agyHostEnv,
+              timeout: 15000,
+              maxBuffer: 8e6,
+            })
+          ).stdout
+          discovered = parseAgyModels(out)
+        }
+        check(discovered > 0, 'No agy models discovered')
       },
     ].map(async (f, i) => {
       try {

@@ -16,12 +16,14 @@ export const proxyKeys = [
 export function proxies(env: NodeJS.ProcessEnv = process.env) {
   const result: Record<string, string> = {}
   for (const key of proxyKeys) {
-    const value = env[key]
-    if (!value) continue
+    const raw = env[key]
+    if (!raw) continue
     check(
-      !/[\p{Cc}\u2028\u2029]/u.test(value) && value.length <= 16384,
+      !/[\p{Cc}\u2028\u2029]/u.test(raw) && raw.length <= 16384,
       'Unsafe proxy value for ' + key,
     )
+    const value = raw.trim()
+    if (!value) continue
     result[key] = value
   }
   if (Object.keys(result).length) {
@@ -36,6 +38,46 @@ export function proxies(env: NodeJS.ProcessEnv = process.env) {
   }
   return result
 }
+const UPSTREAM_PROXY_KEYS = [
+  'http_proxy',
+  'https_proxy',
+  'all_proxy',
+  'HTTP_PROXY',
+  'HTTPS_PROXY',
+  'ALL_PROXY',
+] as const
+
+export function hasUpstreamProxy(env: NodeJS.ProcessEnv = process.env): boolean {
+  return UPSTREAM_PROXY_KEYS.some((k) => Boolean(env[k]?.trim()))
+}
+
+export function withDarwinSystemProxies(
+  env: NodeJS.ProcessEnv,
+  fallback?: Record<string, string>,
+): NodeJS.ProcessEnv {
+  if (hasUpstreamProxy(env)) return env
+  const sys = fallback ?? darwinSystemProxies()
+  if (!Object.keys(sys).length) return env
+  const out: NodeJS.ProcessEnv = { ...env }
+  // Remove empty upstream proxy strings (e.g. HTTPS_PROXY="") so they do not shadow fallback values.
+  for (const k of UPSTREAM_PROXY_KEYS) {
+    if (k in out && !out[k]?.trim()) delete out[k]
+  }
+  const existingNoProxy = [out.NO_PROXY, out.no_proxy].filter(Boolean)
+  Object.assign(out, sys)
+  if (existingNoProxy.length) {
+    const merged = new Set(
+      [...existingNoProxy, sys.NO_PROXY, sys.no_proxy]
+        .filter(Boolean)
+        .flatMap((t) => t!.split(','))
+        .map((s) => s.trim())
+        .filter(Boolean),
+    )
+    out.NO_PROXY = out.no_proxy = [...merged].join(',')
+  }
+  return out
+}
+
 export function childEnv(online: boolean, env = process.env) {
   return { PATH: env.PATH, ...(online ? proxies(env) : {}) }
 }

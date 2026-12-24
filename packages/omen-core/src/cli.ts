@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { status, refreshCodex } from './auth.js'
 import { importProfile } from './auth-import.js'
-import { childEnv, darwinSystemProxies, environmentFileDirective, proxies, proxyFile } from './network.js'
+import { childEnv, environmentFileDirective, proxies, proxyFile, withDarwinSystemProxies } from './network.js'
 import { execFileSync } from 'node:child_process'
 import { mkdirSync, readFileSync, realpathSync, existsSync } from 'node:fs'
 import { homedir } from 'node:os'
@@ -86,8 +86,7 @@ async function installDarwin() {
     !existsSync(plist) || readFileSync(plist, 'utf8').includes(marker),
     'Refusing to overwrite unmanaged LaunchAgent plist',
   )
-  const envProxies = proxies()
-  const resolvedProxies = Object.keys(envProxies).length ? envProxies : darwinSystemProxies()
+  const resolvedProxies = proxies(withDarwinSystemProxies(process.env))
   const env: Record<string, string> = {
     ...resolvedProxies,
   }
@@ -335,7 +334,10 @@ async function main() {
           results.push(await finalizeImport(scope, identity))
         } catch (e) {
           const msg = err(e)
-          if (msg.startsWith('No credential files found for ')) {
+          if (
+            msg.startsWith('No credential files found for ') ||
+            msg.startsWith('macOS Keychain for agy is locked')
+          ) {
             results.push({
               import: 'skipped',
               engine: key,

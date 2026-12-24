@@ -1,5 +1,5 @@
 import { discardProjection, projectCached, type ProjectionPolicy } from './projection-cache.js'
-import { closeSync, openSync, readFileSync, existsSync } from 'node:fs'
+import { closeSync, lstatSync, openSync, readdirSync, readFileSync } from 'node:fs'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { join } from 'node:path'
 import { check, hash, privateDir, state, atomic, id } from './paths.js'
@@ -62,9 +62,15 @@ export function generation(repo: Scope, e: Identity) {
     return 'initial'
   }
 }
-export function invalidate(repo: Scope, e: Identity) {
-  atomic(marker(repo, e), id())
+export function bumpGeneration(repo: Scope, e: Identity, onCommitted?: () => void) {
+  atomic(marker(repo, e), id(), onCommitted)
+}
+// Discard cached projections BEFORE advancing the generation marker so a failed
+// cache invalidation never publishes a spurious generation bump to the scheduler
+// (which reads the generation marker without taking the profile lock).
+export function invalidate(repo: Scope, e: Identity, onCommitted?: () => void) {
   discardProjection(profileKey(repo, e))
+  bumpGeneration(repo, e, onCommitted)
 }
 export interface Projection {
   generation: string
@@ -94,8 +100,24 @@ export function allowedProfileFiles(eng: Identity['engine']): readonly string[] 
           '.gemini/antigravity-cli/credentials.json',
         ]
 }
+export const IMPORT_STAGE_PREFIX = '.omen-import-stage-'
+export function findStrandedImports(root: string): string[] {
+  return readdirSync(root).filter((entry) => {
+    const isCurrent = entry.startsWith(IMPORT_STAGE_PREFIX)
+    const isLegacy = /^\.import-[A-Za-z0-9._-]{6}$/.test(entry)
+    if (!isCurrent && !isLegacy) return false
+    const entryPath = join(root, entry)
+    const st = lstatSync(entryPath, { throwIfNoEntry: false })
+    if (!st || !st.isDirectory() || st.isSymbolicLink()) return false
+    if (isCurrent) return true
+    const backupSt = lstatSync(join(entryPath, 'backup'), { throwIfNoEntry: false })
+    return Boolean(backupSt && backupSt.isDirectory() && !backupSt.isSymbolicLink())
+  })
+}
 function selected(root: string, e: Identity) {
-  return allowedProfileFiles(e.engine).filter((file) => existsSync(join(root, file)))
+  return allowedProfileFiles(e.engine).filter((file) =>
+    Boolean(lstatSync(join(root, file), { throwIfNoEntry: false })),
+  )
 }
 // A burst in the same Node process holds just one shared kernel lock. Every
 // caller still receives an independent set of file descriptions.
@@ -141,6 +163,19 @@ export async function projectProfile(
   }
   try {
     const root = profileHome(repo, e)
+    const stranded = findStrandedImports(root)[0]
+    if (stranded) {
+      const hint =
+        repo.accountScope === 'isolated'
+          ? 're-run `omen auth import <repo> <source>` for this isolated profile'
+          : 're-run `omen auth import ' +
+            e.engine +
+            (e.account !== 'default' ? ' --account ' + e.account : '') +
+            '`'
+      throw Error(
+        'Profile requires recovery after incomplete credential import (' + stranded + '); ' + hint,
+      )
+    }
     const gen = generation(repo, e)
     await projectCached(
       profileKey(repo, e),

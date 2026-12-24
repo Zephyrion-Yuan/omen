@@ -262,6 +262,7 @@ omen auth import opencode --from /path/to/backup-home --offline
 
 `omen auth import` 内置严格的 **Fail-Closed 安全与清洗机制**（切勿用 `cp` 直接拷贝宿主文件）：
 - **严格白名单**：只导入引擎运行必需的凭据与配置文件，**绝不拷贝** `brain/`、`conversations/`、`history.jsonl`、`sessions/`、`shell_snapshots/` 等私人聊天记录或任意其他目录；
+- **macOS 钥匙串自动导入（Agy）**：在 macOS 上，`agy` 默认将 OAuth 凭据写入登录钥匙串（`gemini / antigravity-unified`）。在 **Mac 本地终端**（钥匙串已解锁状态，非 SSH）运行 `omen auth import agy` 时，Omen 会自动通过 `/usr/bin/security` 读取并解码（兼容直出 JSON、`go-keyring-base64:` 与十六进制编码）后写入 Omen 隔离目录 `0600` 文件；此后后台 `launchd`、Apple Seatbelt 沙箱以及 SSH 会话下的 `omen models sync` 均走该隔离文件，不再触碰宿主钥匙串（显式 `--from` 备份目录导入绝不读取宿主钥匙串）；
 - **OpenCode 深度清洗**：自动剔除宿主 `opencode.json` 中的 `mcp`/`plugin`/`instructions` 等非认证区块；对 `opencode.db` 执行 SQLite 一致性备份，清空全部历史会话表、Blob 表、`env_secret` 与已停用（`active=0`）历史密钥，执行 `VACUUM` 彻底清除空闲页字节残留，并校验完整表结构兼容性；
 - **增量轮换无残留**：按单个 Provider 轮换密钥时，自动清理被更高优先级容器或旧 `auth.json` 遮蔽的陈旧密钥，防止出口代理继续命中旧 Key；
 - **防误擦与原子回滚**：仅含配置文件（如只有 `config.toml` 或只有 `baseURL`、无实际凭据）的目录会被拒绝而不会擦除既有登录态；拒绝符号链接、硬链接、非本用户属主、超 8 MiB 文件及自导入；提交前对所有受影响目标做同文件系统原子备份，中途遇任何 I/O 或磁盘满错误均可零新空间回滚且绝不误清已有认证冷却。

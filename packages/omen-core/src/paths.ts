@@ -8,6 +8,7 @@ import {
   readFileSync,
   statSync,
   realpathSync,
+  unlinkSync,
 } from 'node:fs'
 import { createHash, randomUUID } from 'node:crypto'
 import { homedir } from 'node:os'
@@ -90,10 +91,18 @@ export function privateDir(path: string) {
   return path
 }
 export const dir = (attempt: string) => join(state, 'runs', attempt)
-export function atomic(path: string, body: string | Buffer) {
+export function atomic(path: string, body: string | Buffer, onRenamed?: () => void) {
   const tmp = path + '.' + id()
-  writeFileSync(tmp, body, { mode: 0o600, flag: 'wx', flush: true })
-  renameSync(tmp, path)
+  try {
+    writeFileSync(tmp, body, { mode: 0o600, flag: 'wx', flush: true })
+    renameSync(tmp, path)
+  } catch (e) {
+    try {
+      unlinkSync(tmp)
+    } catch {}
+    throw e
+  }
+  onRenamed?.()
   const f = openSync(dirname(path), 'r')
   try {
     fsyncSync(f)
@@ -104,8 +113,15 @@ export function atomic(path: string, body: string | Buffer) {
 // Atomic rename without per-file fsync for artifacts already fenced by SQLite WAL or result/claimed.
 export function atomicFast(path: string, body: string | Buffer) {
   const tmp = path + '.' + id()
-  writeFileSync(tmp, body, { mode: 0o600, flag: 'wx' })
-  renameSync(tmp, path)
+  try {
+    writeFileSync(tmp, body, { mode: 0o600, flag: 'wx' })
+    renameSync(tmp, path)
+  } catch (e) {
+    try {
+      unlinkSync(tmp)
+    } catch {}
+    throw e
+  }
 }
 // Exclusive durable fence: creates the file with wx+flush and fsyncs its parent directory entry.
 export function writeExclusiveDurable(path: string, body: string | Buffer) {
