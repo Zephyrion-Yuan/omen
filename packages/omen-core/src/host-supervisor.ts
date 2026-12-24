@@ -13,6 +13,8 @@ import {
   json,
   err,
   prepareFailure,
+  privateDir,
+  socketDir,
   state,
 } from './paths.js'
 import { domain, eligible, socketPath, unit } from './pool.js'
@@ -340,6 +342,7 @@ process.once('SIGTERM', () => {
   for (const c of active.values()) c.abort()
   lifetime.abort()
 })
+privateDir(socketDir)
 server.listen(socketPath(id), () => {
   chmodSync(socketPath(id), 0o600)
   event('listening')

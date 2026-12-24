@@ -11,6 +11,7 @@ import {
 } from 'node:fs'
 import { rename, unlink } from 'node:fs/promises'
 import { dirname, join, resolve, sep } from 'node:path'
+import { createRequire } from 'node:module'
 import { fileURLToPath } from 'node:url'
 import { spawn, spawnSync } from 'node:child_process'
 import { createInterface } from 'node:readline'
@@ -51,8 +52,32 @@ import { computeEnvFingerprint, detectDeps, detectToolDirs, resolveFacts } from 
 import { homedir } from 'node:os'
 import { once } from 'node:events'
 import { finished } from 'node:stream/promises'
+import { startDarwinBox } from './sandbox-darwin.js'
 import type { Engine, Job, Outcome } from './types.js'
 const dist = dirname(fileURLToPath(import.meta.url))
+export function resolveCodexNativeBinary(
+  jsEntryPath: string,
+  nodePlatform: NodeJS.Platform = process.platform,
+  nodeArch: string = process.arch,
+): string | undefined {
+  const arch = nodeArch === 'arm64' ? 'aarch64' : 'x86_64'
+  const isDarwin = nodePlatform === 'darwin'
+  const triple = isDarwin ? arch + '-apple-darwin' : arch + '-unknown-linux-musl'
+  const pkgPlatform = isDarwin ? 'darwin' : 'linux'
+  const pkgName = `@openai/codex-${pkgPlatform}-${nodeArch}`
+  const base = resolve(dirname(jsEntryPath), '..')
+  const candidates = [
+    join(base, 'node_modules', pkgName, 'vendor', triple, 'bin/codex'),
+    join(base, 'vendor', triple, 'bin/codex'),
+  ]
+  try {
+    const req = createRequire(jsEntryPath)
+    const pkgJson = req.resolve(pkgName + '/package.json')
+    candidates.unshift(join(dirname(pkgJson), 'vendor', triple, 'bin/codex'))
+  } catch {}
+  return candidates.find(existsSync)
+}
+
 export function binary(engine: Engine) {
   const found = process.env.PATH?.split(':')
     .filter((x) => x.startsWith('/'))
@@ -61,13 +86,7 @@ export function binary(engine: Engine) {
   check(found, 'Engine missing: ' + engine)
   const path = realpathSync(found)
   if (engine !== 'codex' || !path.endsWith('.js')) return path
-  const arch = process.arch === 'arm64' ? 'aarch64' : 'x86_64'
-  const platform = arch + '-unknown-linux-musl'
-  const base = resolve(dirname(path), '..')
-  const native = [
-    join(base, 'node_modules/@openai/codex-linux-' + process.arch, 'vendor', platform, 'bin/codex'),
-    join(base, 'vendor', platform, 'bin/codex'),
-  ].find(existsSync)
+  const native = resolveCodexNativeBinary(path)
   check(native, 'Native codex binary unavailable')
   return native
 }
@@ -209,8 +228,10 @@ export type StartedBox = {
   process: import('node:child_process').ChildProcessWithoutNullStreams
   generation: string
   egress?: EgressProxy
+  cleanup?: () => void
 }
 export async function startBox(job: Job, test: boolean, signal: AbortSignal): Promise<StartedBox> {
+  if (process.platform === 'darwin') return startDarwinBox(job, test, signal)
   const online = job.repo.network && !test
   let egress: EgressProxy | undefined
   let seed: Projection | undefined
@@ -572,58 +593,24 @@ function buildMergedDepOverlayArgs(
   return { args: out, remountRoTarget: roOverlay ? '/work/' + depRoot : undefined }
 }
 
-export function sandbox(job: Job, test = false, seed?: Projection, egress?: EgressMount) {
-  const { workspace: w, endpoint: e } = job
-  const effectiveToolDirs =
-    job.facts?.toolDirs ?? [...new Set([...(job.repo.toolDirs ?? []), ...detectToolDirs(job.repo.path)])]
-  const effectiveDeps =
-    job.facts?.deps ?? [...new Set([...(job.repo.deps ?? []), ...detectDeps(job.repo.path)])]
-  const paths: string[] = []
-  const tools: string[] = []
-  const add = (root: string) => {
-    if (root.startsWith('/usr/')) return
-    check(toolRoot(root) === root, 'Toolchain identity changed')
-    check(
-      !inside(job.repo.path, root) && !inside(root, job.repo.path),
-      'Toolchain cannot contain repository or alias its files',
-    )
-    tools.push('--ro-bind', root, root)
-    paths.push(existsSync(join(root, 'bin')) ? join(root, 'bin') : root)
-    if (existsSync(join(root, 'conda-meta'))) tools.push('--setenv', 'CONDA_PREFIX', root)
-    if (existsSync(join(root, 'pyvenv.cfg'))) tools.push('--setenv', 'VIRTUAL_ENV', root)
-    if (root.endsWith('/.cargo/bin')) {
-      const rust = join(homedir(), '.rustup', 'toolchains')
-      if (existsSync(rust)) {
-        const toolchain =
-          process.env.RUSTUP_TOOLCHAIN ||
-          'stable-' + (process.arch === 'arm64' ? 'aarch64' : 'x86_64') + '-unknown-linux-gnu'
-        if (existsSync(join(rust, toolchain))) {
-          add(realpathSync(join(rust, toolchain)))
-          paths.unshift(paths.pop()!)
-        }
-      }
-    }
-  }
-  for (const tool of effectiveToolDirs) add(tool)
+export type PlannedDepMount = { src: string; target: string; venvRoot?: string }
 
-  // Every task sandbox runs --unshare-all (kernel --unshare-net) and --clearenv.
-  const args = namespace(false)
-  args.push(...tools, ...projectTools(job.repo.path))
-  const isolatedVerifyWork = test && job.verifyWorkDir ? job.verifyWorkDir : undefined
-  const frozenGit = test && job.verifyFrozenGit ? job.verifyFrozenGit : undefined
-  if (isolatedVerifyWork) {
-    const vSt = lstatSync(isolatedVerifyWork, { throwIfNoEntry: false })
-    check(
-      Boolean(vSt && vSt.isDirectory() && !vSt.isSymbolicLink() && realpathSync(isolatedVerifyWork) === isolatedVerifyWork),
-      'Invalid isolated verification workdir',
-    )
-  }
-  const mountWork = isolatedVerifyWork ?? w.path
-  const meta = frozenGit ? undefined : lstatSync(join(w.path, '.git'), { throwIfNoEntry: false })
-  const git = frozenGit ? 'VALID' : gitState(w.path)
-  if (w.writer && !frozenGit)
-    check(git === (w.kind === 'copy' ? 'NONE' : 'VALID'), 'Writer Git state changed')
+export type PlannedDepMountResult = {
+  plannedDepMounts: PlannedDepMount[]
+  depCacheOverlays: Record<string, boolean> | undefined
+  useOverlayForMergedDeps: boolean
+  directVenvRoots: { dep: string; src: string }[]
+}
 
+export function planDepMounts(
+  job: Job,
+  test: boolean,
+  mountWork: string,
+  effectiveDeps: string[],
+  git: ReturnType<typeof gitState>,
+  frozenGit: boolean,
+): PlannedDepMountResult {
+  const w = job.workspace
   const isCopyWorkspace =
     (w.writer && w.kind === 'copy') ||
     (!w.writer &&
@@ -635,12 +622,10 @@ export function sandbox(job: Job, test = false, seed?: Projection, egress?: Egre
     git === 'VALID' &&
     ((w.writer && w.kind === 'git') || (!w.writer && mountWork !== job.repo.path))
 
-  // P0-01, P0-02, P1-01, P1-02 & P1-05: Plan dependency mounts BEFORE mounting `/work` so Readers
-  // never hit `EROFS` trying to create mount-points inside `--ro-bind /work`, Copy Readers never
-  // fall back to host deps, and ordinary Writer verification NEVER leaves 0-byte stubs in `w.path`!
-  let plannedDepMounts: { src: string; target: string; venvRoot?: string }[] = []
+  let plannedDepMounts: PlannedDepMount[] = []
   let depCacheOverlays: Record<string, boolean> | undefined
   let useOverlayForMergedDeps = false
+  const directVenvRoots: { dep: string; src: string }[] = []
 
   if (test && job.verifyDepMounts) {
     plannedDepMounts = job.verifyDepMounts
@@ -871,10 +856,74 @@ export function sandbox(job: Job, test = false, seed?: Projection, egress?: Egre
           ...(venvRoot ? { venvRoot } : {}),
         })
       } else if (venvRoot) {
-        args.push('--setenv', 'VIRTUAL_ENV', '/work/' + clean)
-        if (!inside('/usr', src)) args.push('--ro-bind', src, src)
+        directVenvRoots.push({ dep: clean, src })
       }
     }
+  }
+
+  return { plannedDepMounts, depCacheOverlays, useOverlayForMergedDeps, directVenvRoots }
+}
+
+export function sandbox(job: Job, test = false, seed?: Projection, egress?: EgressMount) {
+  const { workspace: w, endpoint: e } = job
+  const effectiveToolDirs =
+    job.facts?.toolDirs ?? [...new Set([...(job.repo.toolDirs ?? []), ...detectToolDirs(job.repo.path)])]
+  const effectiveDeps =
+    job.facts?.deps ?? [...new Set([...(job.repo.deps ?? []), ...detectDeps(job.repo.path)])]
+  const paths: string[] = []
+  const tools: string[] = []
+  const add = (root: string) => {
+    if (root.startsWith('/usr/')) return
+    check(toolRoot(root) === root, 'Toolchain identity changed')
+    check(
+      !inside(job.repo.path, root) && !inside(root, job.repo.path),
+      'Toolchain cannot contain repository or alias its files',
+    )
+    tools.push('--ro-bind', root, root)
+    paths.push(existsSync(join(root, 'bin')) ? join(root, 'bin') : root)
+    if (existsSync(join(root, 'conda-meta'))) tools.push('--setenv', 'CONDA_PREFIX', root)
+    if (existsSync(join(root, 'pyvenv.cfg'))) tools.push('--setenv', 'VIRTUAL_ENV', root)
+    if (root.endsWith('/.cargo/bin')) {
+      const rust = join(homedir(), '.rustup', 'toolchains')
+      if (existsSync(rust)) {
+        const toolchain =
+          process.env.RUSTUP_TOOLCHAIN ||
+          'stable-' + (process.arch === 'arm64' ? 'aarch64' : 'x86_64') + '-unknown-linux-gnu'
+        if (existsSync(join(rust, toolchain))) {
+          add(realpathSync(join(rust, toolchain)))
+          paths.unshift(paths.pop()!)
+        }
+      }
+    }
+  }
+  for (const tool of effectiveToolDirs) add(tool)
+
+  // Every task sandbox runs --unshare-all (kernel --unshare-net) and --clearenv.
+  const args = namespace(false)
+  args.push(...tools, ...projectTools(job.repo.path))
+  const isolatedVerifyWork = test && job.verifyWorkDir ? job.verifyWorkDir : undefined
+  const frozenGit = test && job.verifyFrozenGit ? job.verifyFrozenGit : undefined
+  if (isolatedVerifyWork) {
+    const vSt = lstatSync(isolatedVerifyWork, { throwIfNoEntry: false })
+    check(
+      Boolean(vSt && vSt.isDirectory() && !vSt.isSymbolicLink() && realpathSync(isolatedVerifyWork) === isolatedVerifyWork),
+      'Invalid isolated verification workdir',
+    )
+  }
+  const mountWork = isolatedVerifyWork ?? w.path
+  const meta = frozenGit ? undefined : lstatSync(join(w.path, '.git'), { throwIfNoEntry: false })
+  const git = frozenGit ? 'VALID' : gitState(w.path)
+  if (w.writer && !frozenGit)
+    check(git === (w.kind === 'copy' ? 'NONE' : 'VALID'), 'Writer Git state changed')
+
+  // P0-01, P0-02, P1-01, P1-02 & P1-05: Plan dependency mounts BEFORE mounting `/work` so Readers
+  // never hit `EROFS` trying to create mount-points inside `--ro-bind /work`, Copy Readers never
+  // fall back to host deps, and ordinary Writer verification NEVER leaves 0-byte stubs in `w.path`!
+  const { plannedDepMounts, depCacheOverlays, useOverlayForMergedDeps, directVenvRoots } =
+    planDepMounts(job, test, mountWork, effectiveDeps, git, Boolean(frozenGit))
+  for (const v of directVenvRoots) {
+    args.push('--setenv', 'VIRTUAL_ENV', '/work/' + v.dep)
+    if (!inside('/usr', v.src)) args.push('--ro-bind', v.src, v.src)
   }
 
   // Group planned dependency mounts into whole-dep-dir binds vs merged-sibling overlays!
@@ -1329,6 +1378,7 @@ export async function execute(
     await finished(log).catch(() => {})
     stderr.end()
     await box.egress?.close()
+    box.cleanup?.()
   }
 }
 

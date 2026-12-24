@@ -17,7 +17,7 @@ import {
 import { rm } from 'node:fs/promises'
 import { randomUUID } from 'node:crypto'
 import { basename, dirname, join, relative, sep } from 'node:path'
-import { spawn, spawnSync } from 'node:child_process'
+import { execFile, spawn, spawnSync } from 'node:child_process'
 import {
   deleteBranchRefAtomic,
   git,
@@ -64,7 +64,7 @@ import {
   checkOpenInodeHandles,
   checkOpenInodeHandlesAsync,
 } from './proc-handles.js'
-import { dir, hash, id, stable, state } from './paths.js'
+import { dir, hash, id, socketDir, stable, state } from './paths.js'
 import { activeFrozenVerifyDirs } from './supervisor.js'
 import { gcOptions, type Config, type GcOptions } from './types.js'
 import type { Store, Task } from './storage/store.js'
@@ -119,6 +119,24 @@ let activeCasPrune = false
 
 function readUnixListeningPaths(): Set<string> | null {
   const paths = new Set<string>()
+  if (process.platform === 'darwin') {
+    try {
+      const res = spawnSync('/usr/sbin/lsof', ['-U', '-F', 'n', '-n', '-P'], {
+        encoding: 'utf8',
+        timeout: 5000,
+        maxBuffer: 8 * 1024 * 1024,
+      })
+      if (res.error) return null
+      const errOut = typeof res.stderr === 'string' ? res.stderr.trim() : ''
+      if (res.status !== 0 && !(res.status === 1 && !res.stdout.trim() && !errOut)) return null
+      for (const line of res.stdout.split('\n')) {
+        if (line.startsWith('n/')) paths.add(line.slice(1).trim())
+      }
+      return paths
+    } catch {
+      return null
+    }
+  }
   try {
     const raw = readFileSync('/proc/net/unix', 'utf8')
     for (const line of raw.split('\n').slice(1)) {
@@ -131,10 +149,71 @@ function readUnixListeningPaths(): Set<string> | null {
   }
 }
 
+function readUnixListeningPathsAsync(): Promise<Set<string> | null> {
+  if (process.platform !== 'darwin') return Promise.resolve(readUnixListeningPaths())
+  return new Promise((resolve) => {
+    execFile(
+      '/usr/sbin/lsof',
+      ['-U', '-F', 'n', '-n', '-P'],
+      { encoding: 'utf8', timeout: 5000, maxBuffer: 8 * 1024 * 1024 },
+      (error, stdout, stderr) => {
+        const out = typeof stdout === 'string' ? stdout : ''
+        const errOut = typeof stderr === 'string' ? stderr.trim() : ''
+        if (error) {
+          const code = (error as any).code
+          const killed = (error as any).killed
+          if (killed || code !== 1 || out.trim() || errOut) return resolve(null)
+        }
+        const paths = new Set<string>()
+        for (const line of out.split('\n')) {
+          if (line.startsWith('n/')) paths.add(line.slice(1).trim())
+        }
+        resolve(paths)
+      },
+    )
+  })
+}
+
+function isDeadSocketCandidateSync(
+  db: Store,
+  full: string,
+  sockId: string,
+  now: number,
+  cutoff: number,
+  graceMs: number,
+): { dev: bigint; ino: bigint } | null {
+  const st = lstatSync(full, { throwIfNoEntry: false, bigint: true })
+  if (!st || st.isSymbolicLink() || !st.isSocket()) return null
+
+  const hostRow = db.row('SELECT id, state FROM hosts WHERE id=?', sockId) as
+    | { id: string; state: string }
+    | undefined
+  if (hostRow && hostRow.state !== 'dead') return null
+  if (db.row('SELECT 1 FROM attempts WHERE id=? AND closed=0', sockId)) return null
+  if (db.row('SELECT 1 FROM host_attempts WHERE (host=? OR attempt=?) AND closed=0', sockId, sockId))
+    return null
+  if (db.row("SELECT 1 FROM dispatch_outbox WHERE attempt_id=? AND state!='closed'", sockId))
+    return null
+
+  const hasDeadHost = hostRow?.state === 'dead'
+  const hasClosedAttempt =
+    !hostRow && Boolean(db.row('SELECT 1 FROM attempts WHERE id=? AND closed=1', sockId))
+  const mtimeMs = Number(st.mtimeMs)
+  if (hasDeadHost || hasClosedAttempt) {
+    const sockGrace = Math.min(graceMs, 60_000)
+    if (now - mtimeMs < sockGrace) return null
+  } else {
+    // Completely unrecorded orphan socket: only prune once older than full TTL!
+    if (mtimeMs >= cutoff) return null
+  }
+  return { dev: st.dev, ino: st.ino }
+}
+
 // P1-03 & F9: Per-socket fresh DB + strict `st.isSocket()` + fail-closed `/proc/net/unix` verification
 // with ZERO async yields between authorization check and synchronous `unlinkSync`!
 function trySweepDeadSocketSync(
   db: Store,
+  sockDir: string,
   entry: string,
   sockId: string,
   now: number,
@@ -142,34 +221,45 @@ function trySweepDeadSocketSync(
   graceMs: number,
   dryRun: boolean,
 ): boolean {
-  const full = join(state, entry)
-  const st = lstatSync(full, { throwIfNoEntry: false })
-  if (!st || st.isSymbolicLink() || !st.isSocket()) return false
-
-  const hostRow = db.row('SELECT id, state FROM hosts WHERE id=?', sockId) as
-    | { id: string; state: string }
-    | undefined
-  if (hostRow && hostRow.state !== 'dead') return false
-  if (db.row('SELECT 1 FROM attempts WHERE id=? AND closed=0', sockId)) return false
-  if (db.row('SELECT 1 FROM host_attempts WHERE (host=? OR attempt=?) AND closed=0', sockId, sockId))
-    return false
-  if (db.row("SELECT 1 FROM dispatch_outbox WHERE attempt_id=? AND state!='closed'", sockId))
-    return false
-
-  const hasDeadHost = hostRow?.state === 'dead'
-  const hasClosedAttempt =
-    !hostRow && Boolean(db.row('SELECT 1 FROM attempts WHERE id=? AND closed=1', sockId))
-  if (hasDeadHost || hasClosedAttempt) {
-    const sockGrace = Math.min(graceMs, 60_000)
-    if (now - st.mtimeMs < sockGrace) return false
-  } else {
-    // Completely unrecorded orphan socket: only prune once older than full TTL!
-    if (st.mtimeMs >= cutoff) return false
-  }
+  const full = join(sockDir, entry)
+  if (!isDeadSocketCandidateSync(db, full, sockId, now, cutoff, graceMs)) return false
   // P1-03 & F9: Re-read `/proc/net/unix` fresh for this specific candidate immediately before unlinking;
   // fail closed (skip deletion) if procfs cannot be read!
   const listeningPaths = readUnixListeningPaths()
   if (!listeningPaths || listeningPaths.has(full)) return false
+  if (!dryRun) {
+    try {
+      unlinkSync(full)
+    } catch {
+      return false
+    }
+  }
+  return true
+}
+
+// Non-blocking Darwin async socket sweep: runs `lsof` asynchronously, then re-validates inode +
+// fresh SQLite rows synchronously with zero async yields before `unlinkSync`.
+async function trySweepDeadSocketAsync(
+  db: Store,
+  sockDir: string,
+  entry: string,
+  sockId: string,
+  now: number,
+  cutoff: number,
+  graceMs: number,
+  dryRun: boolean,
+): Promise<boolean> {
+  if (process.platform !== 'darwin') {
+    return trySweepDeadSocketSync(db, sockDir, entry, sockId, now, cutoff, graceMs, dryRun)
+  }
+  const full = join(sockDir, entry)
+  const pre = isDeadSocketCandidateSync(db, full, sockId, now, cutoff, graceMs)
+  if (!pre) return false
+  const listeningPaths = await readUnixListeningPathsAsync()
+  if (!listeningPaths || listeningPaths.has(full)) return false
+  // Re-verify fresh SQLite state and identical socket inode with ZERO yields before unlinking.
+  const post = isDeadSocketCandidateSync(db, full, sockId, Date.now(), cutoff, graceMs)
+  if (!post || post.dev !== pre.dev || post.ino !== pre.ino) return false
   if (!dryRun) {
     try {
       unlinkSync(full)
@@ -4615,7 +4705,7 @@ export async function runGcAsync(
         try {
           renameSync(full, claim)
           const cSt = lstatSync(claim, { throwIfNoEntry: false })
-          const postHandles = checkOpenHandlesUnder(claim)
+          const postHandles = await checkOpenHandlesUnderAsync(claim)
           if (
             cSt &&
             !cSt.isSymbolicLink() &&
@@ -4636,13 +4726,14 @@ export async function runGcAsync(
 
   // Step 3 (P1-03 & F9): Sweep dead host/egress Unix sockets (`h-<id>.sock`, `e-<id>.sock`) using
   // FRESH per-socket SQLite + fresh per-candidate `/proc/net/unix` checks with ZERO async yields before `unlinkSync`!
-  if (existsSync(state)) {
-    let sockN = 0
-    for (const entry of readdirSync(state)) {
+  let sockN = 0
+  for (const sDir of new Set([state, socketDir])) {
+    if (!existsSync(sDir)) continue
+    for (const entry of readdirSync(sDir)) {
       if (++sockN % 32 === 0) await yieldGc()
       const m = /^[he]-([0-9a-f-]{36})\.sock$/.exec(entry)
       if (!m) continue
-      if (trySweepDeadSocketSync(db, entry, m[1], Date.now(), cutoff, graceMs, dryRun)) {
+      if (await trySweepDeadSocketAsync(db, sDir, entry, m[1], Date.now(), cutoff, graceMs, dryRun)) {
         report.socketsRemoved++
       }
     }
@@ -5780,11 +5871,12 @@ export function runGc(
 
   // Step 3 (P1-03 & F9): Sweep dead host/egress Unix sockets (`h-<id>.sock`, `e-<id>.sock`) using
   // FRESH per-socket SQLite + fresh per-candidate `/proc/net/unix` checks!
-  if (existsSync(state)) {
-    for (const entry of readdirSync(state)) {
+  for (const sDir of new Set([state, socketDir])) {
+    if (!existsSync(sDir)) continue
+    for (const entry of readdirSync(sDir)) {
       const m = /^[he]-([0-9a-f-]{36})\.sock$/.exec(entry)
       if (!m) continue
-      if (trySweepDeadSocketSync(db, entry, m[1], Date.now(), cutoff, graceMs, dryRun)) {
+      if (trySweepDeadSocketSync(db, sDir, entry, m[1], Date.now(), cutoff, graceMs, dryRun)) {
         report.socketsRemoved++
       }
     }

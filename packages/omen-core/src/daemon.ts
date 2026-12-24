@@ -3,11 +3,12 @@ import { createServer, type Socket } from 'node:net'
 import { Worker } from 'node:worker_threads'
 import { unlinkSync, existsSync, chmodSync } from 'node:fs'
 import { join } from 'node:path'
-import { id, socket, adminSocket, privateDir, state } from './paths.js'
+import { id, socket, adminSocket, privateDir, socketDir, state } from './paths.js'
 import { kernelLock } from './work.js'
 import { load } from './registry.js'
 process.umask(0o077)
 privateDir(state)
+if (socketDir !== state) privateDir(socketDir)
 load()
 kernelLock(join(state, 'daemon.lock'))
 for (const path of [socket, adminSocket]) if (existsSync(path)) unlinkSync(path)

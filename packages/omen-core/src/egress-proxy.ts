@@ -1,6 +1,6 @@
 import { createServer as createHttpServer, request as httpRequest, type Server } from 'node:http'
 import { request as httpsRequest } from 'node:https'
-import { connect as netConnect, isIP, type Socket } from 'node:net'
+import { connect as netConnect, createServer as createTcpServer, isIP, type Server as TcpServer, type Socket } from 'node:net'
 import { connect as tlsConnect } from 'node:tls'
 import { lookup } from 'node:dns/promises'
 import {
@@ -14,7 +14,7 @@ import { join } from 'node:path'
 import { createRequire } from 'node:module'
 import type { DatabaseSync as DatabaseSyncType } from 'node:sqlite'
 import { parse as parseJsonc } from 'jsonc-parser'
-import { check, state } from './paths.js'
+import { check, privateDir, socketDir } from './paths.js'
 import { profileHome } from './profiles.js'
 import { isLoopbackHost, isPrivateIp, upstreamProxyFor } from './network.js'
 import type { Endpoint, Repo } from './types.js'
@@ -31,16 +31,24 @@ export type CredentialInjection = {
   header: string
   value: string
 }
+export type LocalLoopbackTarget = {
+  family: 'v4' | 'v6'
+  protocol: 'http:' | 'https:'
+  port: number
+}
 export type EgressSpec = {
   patterns: HostPattern[]
   localPorts: number[]
+  localTlsPorts?: number[]
+  localPortHosts?: Record<number, '127.0.0.1' | '::1'>
+  localTargets?: LocalLoopbackTarget[]
   injections: Map<string, CredentialInjection>
   scrubProviders: string[]
   activeProvider?: string
 }
 
 export function egressSocketPath(id: string) {
-  return join(state, 'e-' + id + '.sock')
+  return join(socketDir, 'e-' + id + '.sock')
 }
 
 function addPattern(patterns: HostPattern[], raw: string, defaultPort = 443) {
@@ -67,6 +75,9 @@ function addUrlTarget(
   patterns: HostPattern[],
   localPorts: Set<number>,
   rawUrl: string,
+  localTlsPorts?: Set<number>,
+  localPortHosts?: Map<number, '127.0.0.1' | '::1'>,
+  localTargets?: Map<string, LocalLoopbackTarget>,
 ): { host: string; port: number; protocol: 'http:' | 'https:'; loopback: boolean } | undefined {
   try {
     const u = new URL(rawUrl)
@@ -76,9 +87,28 @@ function addUrlTarget(
     if (!host || !Number.isInteger(port) || port < 1 || port > 65535) return undefined
     const loopback = isLoopbackHost(host)
     if (loopback) {
-      patterns.push({ host: '127.0.0.1', wildcard: false, port, loopback: true })
-      patterns.push({ host: 'localhost', wildcard: false, port, loopback: true })
-      if (port >= 1024 && port <= 65535) localPorts.add(port)
+      const family: 'v4' | 'v6' = host === '::1' ? 'v6' : 'v4'
+      if (family === 'v6') {
+        patterns.push({ host: '::1', wildcard: false, port, loopback: true })
+      } else {
+        patterns.push({ host: '127.0.0.1', wildcard: false, port, loopback: true })
+        patterns.push({ host: 'localhost', wildcard: false, port, loopback: true })
+      }
+      if (port >= 1024 && port <= 65535) {
+        if (localTargets) {
+          const key = `${family}:${u.protocol}:${port}`
+          localTargets.set(key, { family, protocol: u.protocol, port })
+        }
+        if (localPortHosts) {
+          const h: '127.0.0.1' | '::1' = family === 'v6' ? '::1' : '127.0.0.1'
+          if (!localPortHosts.has(port)) localPortHosts.set(port, h)
+        }
+        if (u.protocol === 'https:') {
+          if (localTlsPorts) localTlsPorts.add(port)
+        } else {
+          localPorts.add(port)
+        }
+      }
     } else {
       patterns.push({ host, wildcard: false, port, loopback: false })
     }
@@ -91,6 +121,202 @@ function addUrlTarget(
   } catch {
     return undefined
   }
+}
+
+// Stateful whole-file TOML scanner for Codex `base_url` / `experimental_base_url` values.
+// Accurately handles comments, multiline strings ("""...""" / '''...'''), dotted keys
+// (e.g. `model_providers.local.base_url`), and inline tables without regex fragility.
+export function extractCodexBaseUrls(raw: string): string[] {
+  const urls: string[] = []
+  const n = raw.length
+  let i = 0
+
+  const skipWs = () => {
+    while (i < n && (raw[i] === ' ' || raw[i] === '\t')) i++
+  }
+  const skipComment = () => {
+    while (i < n && raw[i] !== '\n') i++
+  }
+  const readBasicString = (multiline: boolean): string => {
+    let out = ''
+    if (multiline) {
+      i += 3
+      if (raw[i] === '\r' && raw[i + 1] === '\n') i += 2
+      else if (raw[i] === '\n') i++
+    } else {
+      i += 1
+    }
+    while (i < n) {
+      if (multiline && raw.startsWith('"""', i)) {
+        let q = 0
+        while (raw[i + q] === '"') q++
+        out += '"'.repeat(Math.max(0, q - 3))
+        i += q
+        return out
+      }
+      if (!multiline && raw[i] === '"') {
+        i++
+        return out
+      }
+      if (!multiline && (raw[i] === '\n' || raw[i] === '\r')) return out
+      if (raw[i] === '\\' && i + 1 < n) {
+        const next = raw[i + 1]
+        if (multiline && (next === '\n' || next === '\r' || next === ' ' || next === '\t')) {
+          i++
+          while (i < n && /[\s\r\n]/.test(raw[i])) i++
+          continue
+        }
+        const esc: Record<string, string> = { n: '\n', r: '\r', t: '\t', '"': '"', '\\': '\\' }
+        out += esc[next] ?? next
+        i += 2
+        continue
+      }
+      out += raw[i++]
+    }
+    return out
+  }
+  const readLiteralString = (multiline: boolean): string => {
+    let out = ''
+    if (multiline) {
+      i += 3
+      if (raw[i] === '\r' && raw[i + 1] === '\n') i += 2
+      else if (raw[i] === '\n') i++
+    } else {
+      i += 1
+    }
+    while (i < n) {
+      if (multiline && raw.startsWith("'''", i)) {
+        let q = 0
+        while (raw[i + q] === "'") q++
+        out += "'".repeat(Math.max(0, q - 3))
+        i += q
+        return out
+      }
+      if (!multiline && raw[i] === "'") {
+        i++
+        return out
+      }
+      if (!multiline && (raw[i] === '\n' || raw[i] === '\r')) return out
+      out += raw[i++]
+    }
+    return out
+  }
+  const readString = (): string | undefined => {
+    if (raw.startsWith('"""', i)) return readBasicString(true)
+    if (raw.startsWith("'''", i)) return readLiteralString(true)
+    if (raw[i] === '"') return readBasicString(false)
+    if (raw[i] === "'") return readLiteralString(false)
+    return undefined
+  }
+  const readKeySegment = (): string | undefined => {
+    skipWs()
+    if (i >= n) return undefined
+    if (raw[i] === '"') return readBasicString(false)
+    if (raw[i] === "'") return readLiteralString(false)
+    const start = i
+    while (i < n && /[A-Za-z0-9_-]/.test(raw[i])) i++
+    return i > start ? raw.slice(start, i) : undefined
+  }
+  const readKeyPath = (): string[] | undefined => {
+    const first = readKeySegment()
+    if (first === undefined) return undefined
+    const parts = [first]
+    while (i < n) {
+      skipWs()
+      if (raw[i] !== '.') break
+      i++
+      const seg = readKeySegment()
+      if (seg === undefined) break
+      parts.push(seg)
+    }
+    return parts
+  }
+  const skipValue = (captureKey?: string) => {
+    skipWs()
+    if (i >= n) return
+    const str = readString()
+    if (str !== undefined) {
+      if (captureKey === 'base_url' || captureKey === 'experimental_base_url') urls.push(str)
+      return
+    }
+    if (raw[i] === '{') {
+      i++
+      while (i < n) {
+        while (i < n && /[\s\r\n,]/.test(raw[i])) i++
+        if (raw[i] === '#') {
+          skipComment()
+          continue
+        }
+        if (raw[i] === '}') {
+          i++
+          return
+        }
+        const kp = readKeyPath()
+        skipWs()
+        if (kp && raw[i] === '=') {
+          i++
+          skipValue(kp[kp.length - 1])
+        } else {
+          i++
+        }
+      }
+      return
+    }
+    if (raw[i] === '[') {
+      let depth = 1
+      i++
+      while (i < n && depth > 0) {
+        if (raw[i] === '#') {
+          skipComment()
+          continue
+        }
+        if (readString() !== undefined) continue
+        if (raw[i] === '[') depth++
+        else if (raw[i] === ']') depth--
+        i++
+      }
+      return
+    }
+    while (i < n && raw[i] !== '\n' && raw[i] !== '\r' && raw[i] !== '#' && raw[i] !== ',' && raw[i] !== '}') {
+      i++
+    }
+  }
+
+  while (i < n) {
+    while (i < n && (raw[i] === ' ' || raw[i] === '\t' || raw[i] === '\r' || raw[i] === '\n')) i++
+    if (i >= n) break
+    if (raw[i] === '#') {
+      skipComment()
+      continue
+    }
+    if (raw[i] === '[') {
+      // Table header: skip to closing bracket or EOL, honoring quoted keys inside header
+      i++
+      while (i < n && raw[i] !== '\n' && raw[i] !== '\r') {
+        if (raw[i] === '#') {
+          skipComment()
+          break
+        }
+        if (readString() !== undefined) continue
+        if (raw[i] === ']') {
+          i++
+          if (raw[i] === ']') i++
+          break
+        }
+        i++
+      }
+      continue
+    }
+    const kp = readKeyPath()
+    skipWs()
+    if (kp && raw[i] === '=') {
+      i++
+      skipValue(kp[kp.length - 1])
+    } else {
+      while (i < n && raw[i] !== '\n') i++
+    }
+  }
+  return urls
 }
 
 const OPENCODE_PROVIDER_HOSTS: Record<string, string[]> = {
@@ -173,6 +399,9 @@ function readOpenCodeApiKey(home: string, provider: string, provCfg?: any): stri
 export function inspectProviderEgress(repo: Repo, endpoint: Endpoint): EgressSpec {
   const patterns: HostPattern[] = []
   const localPorts = new Set<number>()
+  const localTlsPorts = new Set<number>()
+  const localPortHosts = new Map<number, '127.0.0.1' | '::1'>()
+  const localTargets = new Map<string, LocalLoopbackTarget>()
   const injections = new Map<string, CredentialInjection>()
   const scrubProviders: string[] = []
   const home = profileHome(repo, endpoint)
@@ -184,8 +413,9 @@ export function inspectProviderEgress(repo: Repo, endpoint: Endpoint): EgressSpe
     if (existsSync(tomlPath)) {
       try {
         const raw = readFileSync(tomlPath, 'utf8')
-        for (const match of raw.matchAll(/(?:experimental_)?base_url\s*=\s*["']([^"']+)["']/g))
-          addUrlTarget(patterns, localPorts, match[1])
+        for (const baseUrl of extractCodexBaseUrls(raw)) {
+          addUrlTarget(patterns, localPorts, baseUrl, localTlsPorts, localPortHosts, localTargets)
+        }
       } catch {}
     }
   } else if (endpoint.engine === 'agy') {
@@ -197,7 +427,14 @@ export function inspectProviderEgress(repo: Repo, endpoint: Endpoint): EgressSpe
     const provCfg = cfg?.providers?.[endpoint.provider] ?? cfg?.provider?.[endpoint.provider]
     const baseURL = provCfg?.settings?.baseURL ?? provCfg?.options?.baseURL
     if (typeof baseURL === 'string' && baseURL) {
-      const target = addUrlTarget(patterns, localPorts, baseURL)
+      const target = addUrlTarget(
+        patterns,
+        localPorts,
+        baseURL,
+        localTlsPorts,
+        localPortHosts,
+        localTargets,
+      )
       // P2-3: For plaintext HTTP / local loopback OpenCode API-key providers,
       // inject the real API key on the host egress proxy and scrub it fail-closed from the sandbox.
       if (target && target.protocol === 'http:') {
@@ -210,16 +447,32 @@ export function inspectProviderEgress(repo: Repo, endpoint: Endpoint): EgressSpe
         }
       }
     } else if (endpoint.provider === 'ollama') {
-      addUrlTarget(patterns, localPorts, 'http://127.0.0.1:11434/v1')
+      addUrlTarget(
+        patterns,
+        localPorts,
+        'http://127.0.0.1:11434/v1',
+        localTlsPorts,
+        localPortHosts,
+        localTargets,
+      )
     }
   }
 
   for (const extra of [...(repo.egressHosts ?? []), ...(endpoint.egressHosts ?? [])])
     addPattern(patterns, extra, 443)
 
+  const hostOverrides = Object.fromEntries(
+    [...localPortHosts.entries()].filter(([, h]) => h === '::1'),
+  )
+  const targetList = [...localTargets.values()].sort(
+    (a, b) => a.port - b.port || a.family.localeCompare(b.family) || a.protocol.localeCompare(b.protocol),
+  )
   return {
     patterns,
     localPorts: [...localPorts].sort((a, b) => a - b),
+    ...(localTlsPorts.size ? { localTlsPorts: [...localTlsPorts].sort((a, b) => a - b) } : {}),
+    ...(Object.keys(hostOverrides).length ? { localPortHosts: hostOverrides } : {}),
+    ...(targetList.length ? { localTargets: targetList } : {}),
     injections,
     scrubProviders,
     ...(endpoint.engine === 'opencode' ? { activeProvider: endpoint.provider } : {}),
@@ -245,6 +498,10 @@ export function allowHost(spec: EgressSpec, rawHost: string, port: number): bool
 
 export interface EgressProxy {
   socketPath: string
+  tcpPort?: number
+  localPortMap?: Map<number, number>
+  /** Maps `"v4:<realPort>"` or `"v6:<realPort>"` -> ephemeral mapped loopback port on matching address family. */
+  localTargetMap?: Map<string, number>
   spec: EgressSpec
   deniedCount: () => number
   close: () => Promise<void>
@@ -330,6 +587,7 @@ export async function startEgressProxy(
   id: string,
   spec: EgressSpec,
   deniedLogPath?: string,
+  options: { listenTcp?: boolean } = {},
 ): Promise<EgressProxy> {
   const sockPath = egressSocketPath(id)
   try {
@@ -587,6 +845,7 @@ export async function startEgressProxy(
       })
   })
 
+  privateDir(socketDir)
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject)
     server.listen(sockPath, () => {
@@ -598,20 +857,187 @@ export async function startEgressProxy(
     })
   })
 
+  const extraServers: (TcpServer | Server)[] = []
+  let tcpPort: number | undefined
+  let localPortMap: Map<number, number> | undefined
+  let localTargetMap: Map<string, number> | undefined
+
+  const closeAll = async () => {
+    for (const s of sockets) s.destroy()
+    sockets.clear()
+    await Promise.all(
+      extraServers.map((srv) => new Promise<void>((resolve) => srv.close(() => resolve()))),
+    )
+    await new Promise<void>((resolve) => server.close(() => resolve()))
+    try {
+      unlinkSync(sockPath)
+    } catch {}
+  }
+
+  if (options.listenTcp) {
+    try {
+      // Loopback TCP listener forwarding straight into the Unix-socket EgressProxy so macOS
+      // Seatbelt can allow ONLY this exact single port (blocking all other localhost ports).
+      const tcpBridge = createTcpServer((clientSock) => {
+        sockets.add(clientSock)
+        clientSock.once('close', () => sockets.delete(clientSock))
+        const up = netConnect(sockPath)
+        sockets.add(up)
+        up.once('close', () => sockets.delete(up))
+        clientSock.on('error', () => up.destroy())
+        up.on('error', () => clientSock.destroy())
+        clientSock.pipe(up)
+        up.pipe(clientSock)
+      })
+      await new Promise<void>((resolve, reject) => {
+        tcpBridge.once('error', reject)
+        tcpBridge.listen(0, '127.0.0.1', () => {
+          tcpBridge.off('error', reject)
+          resolve()
+        })
+      })
+      extraServers.push(tcpBridge)
+      const tcpAddr = tcpBridge.address()
+      tcpPort = typeof tcpAddr === 'object' && tcpAddr ? tcpAddr.port : undefined
+
+      const privLoopback = spec.patterns.find((p) => p.loopback && p.port < 1024)
+      check(
+        !privLoopback,
+        'Privileged loopback provider port (<1024) is not supported in TCP proxy mode: ' +
+          String(privLoopback?.port ?? ''),
+      )
+      // Build family-specific target list so IPv4 (127.0.0.1/localhost) and IPv6 ([::1]) providers
+      // sharing a port number never collapse onto one listener and TLS preserves its exact IP SAN.
+      const targets: LocalLoopbackTarget[] = spec.localTargets
+        ? [...spec.localTargets]
+        : [
+            ...spec.localPorts.map((port) => ({
+              family: (spec.localPortHosts?.[port] === '::1' ? 'v6' : 'v4') as 'v4' | 'v6',
+              protocol: 'http:' as const,
+              port,
+            })),
+            ...(spec.localTlsPorts ?? []).map((port) => ({
+              family: (spec.localPortHosts?.[port] === '::1' ? 'v6' : 'v4') as 'v4' | 'v6',
+              protocol: 'https:' as const,
+              port,
+            })),
+          ]
+      const seenByFamilyPort = new Map<string, 'http:' | 'https:'>()
+      for (const t of targets) {
+        const k = `${t.family}:${t.port}`
+        const prev = seenByFamilyPort.get(k)
+        check(
+          !prev || prev === t.protocol,
+          `Conflicting HTTP and HTTPS loopback provider on ${t.family === 'v6' ? '[::1]' : '127.0.0.1'}:${t.port}`,
+        )
+        seenByFamilyPort.set(k, t.protocol)
+      }
+
+      if (targets.length) {
+        localPortMap = new Map<number, number>()
+        localTargetMap = new Map<string, number>()
+        for (const t of targets) {
+          const bindHost = t.family === 'v6' ? '::1' : '127.0.0.1'
+          const targetAuthority =
+            t.family === 'v6' ? `[::1]:${t.port}` : `127.0.0.1:${t.port}`
+          if (t.protocol === 'http:') {
+            const fwd = createHttpServer((req, res) => {
+              const headers = { ...req.headers, host: targetAuthority }
+              const upReq = httpRequest(
+                {
+                  socketPath: sockPath,
+                  method: req.method,
+                  path: 'http://' + targetAuthority + (req.url ?? '/'),
+                  headers,
+                },
+                (upRes) => {
+                  res.writeHead(upRes.statusCode ?? 502, upRes.headers)
+                  res.flushHeaders()
+                  upRes.pipe(res)
+                },
+              )
+              upReq.on('error', () => {
+                if (!res.headersSent) res.writeHead(502, { 'Content-Type': 'text/plain' })
+                res.end('Local provider bridge unavailable')
+              })
+              res.on('close', () => {
+                if (!res.writableFinished) upReq.destroy()
+              })
+              req.pipe(upReq)
+            })
+            fwd.on('connection', (s) => {
+              sockets.add(s)
+              s.once('close', () => sockets.delete(s))
+            })
+            await new Promise<void>((resolve, reject) => {
+              fwd.once('error', reject)
+              fwd.listen(0, bindHost, () => {
+                fwd.off('error', reject)
+                resolve()
+              })
+            })
+            extraServers.push(fwd)
+            const fwdAddr = fwd.address()
+            if (typeof fwdAddr === 'object' && fwdAddr) {
+              localTargetMap.set(`${t.family}:${t.port}`, fwdAddr.port)
+              if (t.family === 'v4' || !localPortMap.has(t.port)) {
+                localPortMap.set(t.port, fwdAddr.port)
+              }
+            }
+          } else {
+            // Raw TCP passthrough on matching address family preserves end-to-end TLS cert identity.
+            const tlsFwd = createTcpServer((clientSock) => {
+              sockets.add(clientSock)
+              clientSock.once('close', () => sockets.delete(clientSock))
+              if (!allowHost(spec, bindHost, t.port)) {
+                logDenied('tls_local', `${bindHost}:${t.port}`)
+                clientSock.destroy()
+                return
+              }
+              const up = netConnect(t.port, bindHost)
+              sockets.add(up)
+              up.once('close', () => sockets.delete(up))
+              clientSock.on('error', () => up.destroy())
+              up.on('error', () => clientSock.destroy())
+              clientSock.pipe(up)
+              up.pipe(clientSock)
+            })
+            await new Promise<void>((resolve, reject) => {
+              tlsFwd.once('error', reject)
+              tlsFwd.listen(0, bindHost, () => {
+                tlsFwd.off('error', reject)
+                resolve()
+              })
+            })
+            extraServers.push(tlsFwd)
+            const fwdAddr = tlsFwd.address()
+            if (typeof fwdAddr === 'object' && fwdAddr) {
+              localTargetMap.set(`${t.family}:${t.port}`, fwdAddr.port)
+              if (t.family === 'v4' || !localPortMap.has(t.port)) {
+                localPortMap.set(t.port, fwdAddr.port)
+              }
+            }
+          }
+        }
+      }
+    } catch (e) {
+      await closeAll()
+      throw e
+    }
+  }
+
   let closed = false
   return {
     socketPath: sockPath,
+    tcpPort,
+    localPortMap,
+    localTargetMap,
     spec,
     deniedCount: () => denied,
     close: async () => {
       if (closed) return
       closed = true
-      for (const s of sockets) s.destroy()
-      sockets.clear()
-      await new Promise<void>((resolve) => server.close(() => resolve()))
-      try {
-        unlinkSync(sockPath)
-      } catch {}
+      await closeAll()
     },
   }
 }

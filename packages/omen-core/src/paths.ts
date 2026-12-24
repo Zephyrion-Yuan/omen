@@ -13,14 +13,48 @@ import { createHash, randomUUID } from 'node:crypto'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 
+export const id = () => randomUUID()
+export const hash = (data: string | Buffer) => createHash('sha256').update(data).digest('hex')
+const darwinSystemPrefix = (p: string): string => {
+  if (process.platform !== 'darwin') return p
+  for (const prefix of ['/var', '/tmp', '/etc']) {
+    if (p === prefix || p.startsWith(prefix + '/')) {
+      try {
+        const real = realpathSync(prefix)
+        if (real !== prefix) return real + p.slice(prefix.length)
+      } catch {}
+    }
+  }
+  return p
+}
 const base = (variable: string, fallback: string) =>
-  resolve(process.env[variable] || join(homedir(), fallback), 'omen')
+  darwinSystemPrefix(resolve(process.env[variable] || join(homedir(), fallback), 'omen'))
 export const state = base('XDG_STATE_HOME', '.local/state')
 export const conf = base('XDG_CONFIG_HOME', '.config')
 export const configPath = join(conf, 'models.jsonc')
-export const socket = join(state, 'omend.sock')
-export const adminSocket = join(state, 'admin.sock')
-export const portable = process.platform === 'linux' && process.env.OMEN_SUPERVISION === 'process'
+// macOS limits sockaddr_un.sun_path to 103 bytes (+ NUL). Normal state paths fit directly
+// inside `state`; only long state paths (e.g. /private/var/folders/.../T/...) spill sockets
+// into a deterministic, UID-owned 0700 directory under /private/tmp.
+export function resolveSocketDir(
+  stateDir: string,
+  platform: NodeJS.Platform = process.platform,
+  uid = typeof process.getuid === 'function' ? process.getuid() : 0,
+): string {
+  if (platform !== 'darwin') return stateDir
+  const sampleHostSock = join(stateDir, 'h-' + '0'.repeat(36) + '.sock')
+  if (Buffer.byteLength(sampleHostSock) <= 100) return stateDir
+  let tmpBase = '/tmp'
+  try {
+    tmpBase = realpathSync('/tmp')
+  } catch {}
+  return join(tmpBase, `om-${uid}-${hash(stateDir).slice(0, 12)}`)
+}
+export const socketDir = resolveSocketDir(state)
+export const socket = join(socketDir, 'omend.sock')
+export const adminSocket = join(socketDir, 'admin.sock')
+export const portable =
+  process.platform === 'darwin' ||
+  (process.platform === 'linux' && process.env.OMEN_SUPERVISION === 'process')
 export function groupAlive(pid: number) {
   check(Number.isSafeInteger(pid) && pid > 1, 'Invalid process group')
   try {
@@ -31,8 +65,6 @@ export function groupAlive(pid: number) {
     throw e
   }
 }
-export const id = () => randomUUID()
-export const hash = (data: string | Buffer) => createHash('sha256').update(data).digest('hex')
 export const err = (e: unknown) => (e instanceof Error ? e.message : String(e))
 export function prepareFailure(e: unknown) {
   return {

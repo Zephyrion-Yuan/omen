@@ -1,9 +1,9 @@
 import { discardProjection, projectCached, type ProjectionPolicy } from './projection-cache.js'
 import { closeSync, openSync, readFileSync, existsSync } from 'node:fs'
 import { setTimeout as sleep } from 'node:timers/promises'
-import { spawnSync } from 'node:child_process'
 import { join } from 'node:path'
 import { check, hash, privateDir, state, atomic, id } from './paths.js'
+import { flockSync } from './flock.js'
 import { name, engine, type Endpoint, type Repo } from './types.js'
 
 export type Identity = Pick<Endpoint, 'engine' | 'account'>
@@ -39,15 +39,9 @@ export function lockProfile(
   const path = join(privateDir(state), 'account-' + hash(key) + '.lock')
   const fd = openSync(path, 'a+', 0o600)
   try {
-    const result = spawnSync(
-      'flock',
-      [mode === 'read' ? '-s' : '-x', '-E', '75', '-w', String(waitSeconds), '3'],
-      {
-        stdio: ['ignore', 'ignore', 'pipe', fd],
-      },
-    )
-    if (result.status === 75) throw new ProfileBusy('Account busy: ' + key)
-    check(result.status === 0, 'Account lock unavailable: ' + key)
+    const res = flockSync(fd, { shared: mode === 'read', waitSeconds })
+    if (res.status === 75) throw new ProfileBusy('Account busy: ' + key)
+    check(res.status === 0, 'Account lock unavailable: ' + key)
     return () => closeSync(fd)
   } catch (error) {
     closeSync(fd)

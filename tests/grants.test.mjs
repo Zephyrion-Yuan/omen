@@ -2,6 +2,7 @@ import { test, after } from 'node:test'
 import assert from 'node:assert/strict'
 import {
   mkdtempSync,
+  realpathSync,
   mkdirSync,
   rmSync,
   symlinkSync,
@@ -19,7 +20,7 @@ import { resolveProject } from '../dist/auto.js'
 import { resolveFacts } from '../dist/facts.js'
 import { endpoint } from '../dist/types.js'
 import { repository } from '../dist/project.js'
-const tmp = mkdtempSync(join(tmpdir(), 'omen-grants-'))
+const tmp = realpathSync(mkdtempSync(join(tmpdir(), 'omen-grants-')))
 after(() => rmSync(tmp, { recursive: true, force: true }))
 const root = join(tmp, 'projects')
 const git = (path) => {

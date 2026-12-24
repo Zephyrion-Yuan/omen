@@ -4137,27 +4137,29 @@ export async function integrateRun(
 
         verifierStarted = true
         const outcome = await execute(verifyJob, true, ctrl.signal)
-        for (const stubRel of newDepMountStubs) {
-          const stubFull = join(verifyExecDir, stubRel)
-          try {
-            const stubSt = await lstat(stubFull)
-            if (stubSt.isFile() && !stubSt.isSymbolicLink() && stubSt.size === 0) {
-              await unlink(stubFull)
-            }
-          } catch {}
-        }
-        // Remove newly-created empty mount-point directories deepest-first (rmdir only!).
-        const sortedNewDirs = [...newDepMountDirs].sort(
-          (a, b) => b.split('/').length - a.split('/').length || b.localeCompare(a),
-        )
-        for (const dirRel of sortedNewDirs) {
-          const dirFull = join(verifyExecDir, dirRel)
-          try {
-            const dSt = await lstat(dirFull)
-            if (dSt.isDirectory() && !dSt.isSymbolicLink()) {
-              await rmdir(dirFull)
-            }
-          } catch {}
+        if (process.platform === 'linux') {
+          for (const stubRel of newDepMountStubs) {
+            const stubFull = join(verifyExecDir, stubRel)
+            try {
+              const stubSt = await lstat(stubFull)
+              if (stubSt.isFile() && !stubSt.isSymbolicLink() && stubSt.size === 0) {
+                await unlink(stubFull)
+              }
+            } catch {}
+          }
+          // Remove newly-created empty mount-point directories deepest-first (rmdir only!).
+          const sortedNewDirs = [...newDepMountDirs].sort(
+            (a, b) => b.split('/').length - a.split('/').length || b.localeCompare(a),
+          )
+          for (const dirRel of sortedNewDirs) {
+            const dirFull = join(verifyExecDir, dirRel)
+            try {
+              const dSt = await lstat(dirFull)
+              if (dSt.isDirectory() && !dSt.isSymbolicLink()) {
+                await rmdir(dirFull)
+              }
+            } catch {}
+          }
         }
         let verified = Boolean(outcome.verified)
         let fault: string | undefined = outcome.fault

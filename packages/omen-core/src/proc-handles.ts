@@ -1,4 +1,5 @@
 import { existsSync, readdirSync, readFileSync, readlinkSync, statSync } from 'node:fs'
+import { execFile, spawnSync } from 'node:child_process'
 import { join, sep } from 'node:path'
 
 export type OpenDirHandle = {
@@ -61,11 +62,182 @@ function isFdWritable(pid: number, fdName: string): boolean {
   }
 }
 
+function parseLsofDirHandles(stdout: string): OpenDirHandle[] {
+  const handles: OpenDirHandle[] = []
+  let curPid = 0
+  let curFd = ''
+  for (const line of stdout.split('\n')) {
+    if (!line) continue
+    const tag = line[0]
+    const val = line.slice(1)
+    if (tag === 'p') curPid = Number(val)
+    else if (tag === 'f') curFd = val
+    else if (tag === 'n' && curPid > 0) {
+      handles.push(
+        curFd === 'cwd'
+          ? { pid: curPid, kind: 'cwd', target: val }
+          : { pid: curPid, kind: 'fd', fd: curFd, target: val },
+      )
+    }
+  }
+  return handles
+}
+
+function parseLsofInodeHandles(
+  stdout: string,
+  targetIdentities: Set<string>,
+  opts: { writeOnly?: boolean } = {},
+): OpenInodeHandle[] {
+  const handles: OpenInodeHandle[] = []
+  let curPid = 0
+  let curFd = ''
+  let curAccess = ''
+  let curDev = ''
+  let curIno = ''
+  const flush = () => {
+    if (!curPid || !curFd || !curIno) return
+    let idStr = ''
+    if (curDev) {
+      try {
+        idStr = BigInt(curDev).toString() + '-' + curIno
+      } catch {}
+    }
+    if (idStr && targetIdentities.has(idStr)) {
+      const writable = curAccess === 'w' || curAccess === 'u'
+      if (!opts.writeOnly || writable) {
+        handles.push({ pid: curPid, fd: curFd, identity: idStr, writable })
+      }
+    }
+    curFd = ''
+    curAccess = ''
+    curDev = ''
+    curIno = ''
+  }
+  for (const line of stdout.split('\n')) {
+    if (!line) continue
+    const tag = line[0]
+    const val = line.slice(1)
+    if (tag === 'p') {
+      flush()
+      curPid = Number(val)
+    } else if (tag === 'f') {
+      flush()
+      curFd = val
+    } else if (tag === 'a') {
+      curAccess = val
+    } else if (tag === 'D') {
+      curDev = val
+    } else if (tag === 'i') {
+      curIno = val
+    }
+  }
+  flush()
+  return handles
+}
+
+function runLsofAsync(
+  args: string[],
+  timeout: number,
+  maxBuffer: number,
+): Promise<{ ok: true; stdout: string } | { ok: false; reason: string }> {
+  return new Promise((resolve) => {
+    execFile(
+      '/usr/sbin/lsof',
+      args,
+      { encoding: 'utf8', timeout, maxBuffer },
+      (error, stdout, stderr) => {
+        const out = typeof stdout === 'string' ? stdout : ''
+        const errOut = typeof stderr === 'string' ? stderr.trim() : ''
+        if (!error) return resolve({ ok: true, stdout: out })
+        const code = (error as any).code
+        const killed = (error as any).killed
+        // Apple lsof exits 1 with empty stdout AND empty stderr when no handles match;
+        // non-empty stderr on exit 1 indicates a real inspection error (e.g. EACCES/ENOENT) and MUST fail closed!
+        if (!killed && code === 1 && !out.trim() && !errOut) {
+          return resolve({ ok: true, stdout: '' })
+        }
+        return resolve({
+          ok: false,
+          reason: errOut
+            ? 'lsof failed: ' + errOut
+            : typeof code === 'number'
+              ? 'lsof exited ' + String(code)
+              : 'lsof failed: ' + String(error),
+        })
+      },
+    )
+  })
+}
+
+function checkOpenHandlesUnderDarwin(
+  dirPath: string,
+): { ok: true; handles: OpenDirHandle[] } | { ok: false; reason: string } {
+  const res = spawnSync('/usr/sbin/lsof', ['-F', 'pfn', '-n', '-P', '+D', dirPath], {
+    encoding: 'utf8',
+    timeout: 5000,
+    maxBuffer: 8 * 1024 * 1024,
+  })
+  if (res.error) return { ok: false, reason: 'lsof failed: ' + String(res.error) }
+  const errOut = typeof res.stderr === 'string' ? res.stderr.trim() : ''
+  // lsof returns 1 with empty stdout AND empty stderr when no open files match +D.
+  if (res.status !== 0 && !(res.status === 1 && !res.stdout.trim() && !errOut)) {
+    return {
+      ok: false,
+      reason: errOut ? 'lsof failed: ' + errOut : 'lsof exited ' + String(res.status),
+    }
+  }
+  return { ok: true, handles: parseLsofDirHandles(res.stdout) }
+}
+
+function checkOpenInodeHandlesDarwin(
+  targetIdentities: Set<string>,
+  opts: { writeOnly?: boolean } = {},
+): { ok: true; handles: OpenInodeHandle[] } | { ok: false; reason: string } {
+  if (targetIdentities.size === 0) return { ok: true, handles: [] }
+  const uid = typeof process.getuid === 'function' ? String(process.getuid()) : ''
+  const args = ['-F', 'pfaDin', '-n', '-P', ...(uid ? ['-u', uid] : [])]
+  const res = spawnSync('/usr/sbin/lsof', args, {
+    encoding: 'utf8',
+    timeout: 8000,
+    maxBuffer: 16 * 1024 * 1024,
+  })
+  if (res.error) return { ok: false, reason: 'lsof failed: ' + String(res.error) }
+  const errOut = typeof res.stderr === 'string' ? res.stderr.trim() : ''
+  if (res.status !== 0 && !(res.status === 1 && !res.stdout.trim() && !errOut)) {
+    return {
+      ok: false,
+      reason: errOut ? 'lsof failed: ' + errOut : 'lsof exited ' + String(res.status),
+    }
+  }
+  return { ok: true, handles: parseLsofInodeHandles(res.stdout, targetIdentities, opts) }
+}
+
+async function checkOpenHandlesUnderDarwinAsync(
+  dirPath: string,
+): Promise<{ ok: true; handles: OpenDirHandle[] } | { ok: false; reason: string }> {
+  const res = await runLsofAsync(['-F', 'pfn', '-n', '-P', '+D', dirPath], 5000, 8 * 1024 * 1024)
+  if (!res.ok) return res
+  return { ok: true, handles: parseLsofDirHandles(res.stdout) }
+}
+
+async function checkOpenInodeHandlesDarwinAsync(
+  targetIdentities: Set<string>,
+  opts: { writeOnly?: boolean } = {},
+): Promise<{ ok: true; handles: OpenInodeHandle[] } | { ok: false; reason: string }> {
+  if (targetIdentities.size === 0) return { ok: true, handles: [] }
+  const uid = typeof process.getuid === 'function' ? String(process.getuid()) : ''
+  const args = ['-F', 'pfaDin', '-n', '-P', ...(uid ? ['-u', uid] : [])]
+  const res = await runLsofAsync(args, 8000, 16 * 1024 * 1024)
+  if (!res.ok) return res
+  return { ok: true, handles: parseLsofInodeHandles(res.stdout, targetIdentities, opts) }
+}
+
 // Check all same-UID processes for ANY open file descriptor or cwd pointing inside `dirPath`.
 // Fail-closed: if `/proc` or a same-UID process's fd table cannot be inspected, returns `ok: false`.
 export function checkOpenHandlesUnder(
   dirPath: string,
 ): { ok: true; handles: OpenDirHandle[] } | { ok: false; reason: string } {
+  if (process.platform === 'darwin') return checkOpenHandlesUnderDarwin(dirPath)
   const pidList = listOwnReadablePids()
   if (!pidList.ok) return pidList
 
@@ -123,6 +295,7 @@ export function checkOpenInodeHandles(
   opts: { writeOnly?: boolean } = {},
 ): { ok: true; handles: OpenInodeHandle[] } | { ok: false; reason: string } {
   if (targetIdentities.size === 0) return { ok: true, handles: [] }
+  if (process.platform === 'darwin') return checkOpenInodeHandlesDarwin(targetIdentities, opts)
   const pidList = listOwnReadablePids()
   if (!pidList.ok) return pidList
 
@@ -162,6 +335,9 @@ const yieldProc = () => new Promise<void>((r) => setImmediate(r))
 export async function checkOpenHandlesUnderAsync(
   dirPath: string,
 ): Promise<{ ok: true; handles: OpenDirHandle[] } | { ok: false; reason: string }> {
+  if (process.platform === 'darwin') {
+    return checkOpenHandlesUnderDarwinAsync(dirPath)
+  }
   const pidList = listOwnReadablePids()
   if (!pidList.ok) return pidList
 
@@ -217,6 +393,9 @@ export async function checkOpenInodeHandlesAsync(
   opts: { writeOnly?: boolean } = {},
 ): Promise<{ ok: true; handles: OpenInodeHandle[] } | { ok: false; reason: string }> {
   if (targetIdentities.size === 0) return { ok: true, handles: [] }
+  if (process.platform === 'darwin') {
+    return checkOpenInodeHandlesDarwinAsync(targetIdentities, opts)
+  }
   const pidList = listOwnReadablePids()
   if (!pidList.ok) return pidList
 

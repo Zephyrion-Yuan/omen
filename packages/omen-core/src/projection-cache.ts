@@ -14,11 +14,11 @@ import {
   rmSync,
   writeFileSync,
 } from 'node:fs'
-import { spawnSync } from 'node:child_process'
 import { join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { parse as parseJsonc, type ParseError } from 'jsonc-parser'
 import { check, hash, privateDir, state } from './paths.js'
+import { flockSync } from './flock.js'
 
 const SENTINEL = 'omen-proxy-injected'
 const builds = new Map<string, Promise<void>>()
@@ -182,11 +182,9 @@ async function build(
   )
   try {
     while (!existsSync(target)) {
-      const p = spawnSync('flock', ['-n', '-E', '75', '3'], {
-        stdio: ['ignore', 'ignore', 'ignore', fd],
-      })
-      if (p.status === 0) break
-      check(p.status === 75, 'Projection lock failed')
+      const res = flockSync(fd)
+      if (res.status === 0) break
+      check(res.status === 75, 'Projection lock failed')
       await sleep(30)
     }
     if (existsSync(target)) return

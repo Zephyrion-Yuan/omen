@@ -9,7 +9,7 @@ import { check } from './paths.js'
 import type { Job } from './types.js'
 
 const limit = 64 * 1024 * 1024
-export const archivePath = '/run/omen/resume.json'
+export const archivePath = process.env.OMEN_ARCHIVE_PATH || '/run/omen/resume.json'
 function roots(j: Job) {
   return j.endpoint.engine === 'codex'
     ? ['.codex/sessions']
@@ -94,8 +94,15 @@ export function restoreSession(j: Job) {
   if (j.endpoint.engine === 'opencode') {
     check(packet.info?.id === sid, 'OpenCode archive mismatch')
     execFileSync(
-      '/opt/engine',
-      ['session', 'import', archivePath, '--directory', '/work', '--standalone'],
+      process.env.OMEN_ENGINE_BIN || '/opt/engine',
+      [
+        'session',
+        'import',
+        archivePath,
+        '--directory',
+        process.env.OMEN_WORK_DIR || '/work',
+        '--standalone',
+      ],
       { timeout: 30000, stdio: 'ignore' },
     )
     return

@@ -117,3 +117,13 @@
 - **`sandbox.ts` (`engineMounts`)**：自动检测并只读挂载 Codex 同目录辅助二进制 `codex-code-mode-host` 到 `/opt/codex-code-mode-host`（校验普通文件与 `X_OK` 可执行权限，目录或不可执行文件 fail-closed 显式报错），修复新版 Codex `code_mode` 终端工具不可用问题并在生产 `omend.service` 实测通过。
 - **`auth-import.ts` + `cli.ts` (`omen auth import`)**：新增一键从宿主机导入沙盒登录态命令（支持 `all` / 单引擎 / 单 OpenCode Provider / `REPO SOURCE` / `--account` / `--from` / `--offline`），内置严格白名单、OpenCode SQLite 历史表与 `env_secret` / 非活跃密钥清洗 + `VACUUM` + 5 列 schema 校验（`id`/`integration_id`/`value`/`active`/`time_updated`）、宿主 `mcp`/`plugin` 剥离、跨容器与 DB-only 轮换陈旧密钥清理、防纯配置擦除既有登录态、同文件系统零分配 `ENOSPC` 安全回滚与精确 `generation` 轮转控制。
 - **专项回归**：新增 `tests/auth-import.test.mjs`（7 组专项安全与功能测试 + `inspectProviderEgress` 实测校验，全绿）。
+
+### 3.0.1 原生 macOS（Apple Seatbelt + `launchd`）跨平台兼容（2026-12-24）
+
+经 Codex GPT 6.3 Astra 8 轮独立代码审校与边缘复现验证（最终结论 `VERDICT: APPROVED`，0 遗留问题），在零破坏 Linux 行为（`OMEN_SYSTEM_TEST=1 node --test tests/*.test.mjs` **141/141 PASS**）的前提下完成原生 macOS（Darwin）后端落地：
+
+- **`sandbox-darwin.ts`（新增）+ `sandbox.ts`**：实现 Apple Seatbelt（`/usr/bin/sandbox-exec`）SBPL 内核隔离策略（默认 `(deny file-write*)`、禁止读取 `$HOME` + 显式工作区/单文件 `readLiterals` 白名单、`(deny network*)` + 单端口本地回环白名单）；复用 `planDepMounts` 并对并发共享隔离 Reader 提供基于 APFS CoW（`COPYFILE_FICLONE`）的独立读视图（保证 `rg --files`、Node 包解析与 `GIT_WORK_TREE` 一致性），并通过 `git check-ignore -v --no-index` 精确识别目录级忽略规则写入 `core.excludesFile`；完整翻译验证命令中的 `/work` 路径（支持引号、嵌套 `$(...)`、`&&`/`||`、重定向、`sh -ce`、注释与含空格路径）；Linux `bwrap` 空桩清理严格限定在 `linux` 平台避免遮蔽 Darwin 篡改检测。
+- **`egress-proxy.ts`**：新增 `listenTcp` 单端口回环代理模式与按地址族（IPv4 `127.0.0.1` / IPv6 `::1`）分离的 `localTargets` / `localTargetMap` HTTP 注入与 HTTPS 原始 TCP 透传桥接（保留 `[::1]` TLS 证书 SAN 身份并拒绝 `<1024` 特权端口及同族 HTTP/HTTPS 端口冲突）；新增全文件状态机 TOML 扫描器 `extractCodexBaseUrls`（兼容多行字符串、尾注与点分键）。
+- **`flock.ts`（新增）+ `work.ts` / `profiles.ts` / `projection-cache.ts` / `resources.ts`**：跨平台 BSD/Linux 文件锁封装（macOS 经 `/usr/bin/python3` 继承 FD `fcntl.flock` 实现截止前检查与有界超时，严格区分 `75` 锁竞争与辅助进程失败，防止非法参数泄漏 FD）；新增 `vm_stat`（含 Apple Silicon 16 KiB 页）可用内存解析；`supervisor.ts` 新增跨平台 `readBootId()`（Darwin 经 `sysctl -n kern.bootsessionuuid`，仅在启用 `cacheVerification` 时读取）。
+- **`paths.ts` / `pool.ts` / `daemon.ts` / `host-supervisor.ts` / `host-manager.ts` / `proc-handles.ts` / `gc.ts` / `cli.ts` / `toolchain.ts` / `facts.ts`**：macOS `/var`、`/tmp`、`/etc` 系统前缀规范化与 103 字节 `sun_path` 自适应短 Socket 目录 `resolveSocketDir()`；非阻塞异步 `lsof` 句柄与 Socket 巡检（`stderr` 非空即 fail-closed）；`installDarwin()` LaunchAgent 注册并经 `launchctl print` 实校验；支持 hoisted `@openai/codex-*` 发现与 `projectTools` 单文件字面量授权；`package.json` 精确约束 `node >=22.13.0 <23.0.0 || >=23.4.0`。
+- **专项回归**：新增 `tests/darwin.test.mjs`（11 组跨平台单元/集成回归 + macOS 实机 Seatbelt 内核强测），全绿通过。

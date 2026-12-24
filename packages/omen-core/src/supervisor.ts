@@ -1,5 +1,6 @@
 import { verifier } from './resources.js'
 import { loadCached } from './registry.js'
+import { execFileSync } from 'node:child_process'
 import { dirname, join } from 'node:path'
 import {
   closeSync,
@@ -32,6 +33,32 @@ import type { Store } from './storage/store.js'
 import { execute, resolveSafeDepMounts } from './sandbox.js'
 
 export const activeFrozenVerifyDirs = new Set<string>()
+
+let cachedBootId: string | null | undefined
+export function readBootId(): string | null {
+  if (cachedBootId !== undefined) return cachedBootId
+  if (process.platform === 'darwin') {
+    try {
+      const out = execFileSync('/usr/sbin/sysctl', ['-n', 'kern.bootsessionuuid'], {
+        encoding: 'utf8',
+        timeout: 2000,
+      }).trim()
+      cachedBootId = out || null
+      return cachedBootId
+    } catch {
+      cachedBootId = null
+      return null
+    }
+  }
+  try {
+    const out = readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim()
+    cachedBootId = out || null
+    return cachedBootId
+  } catch {
+    cachedBootId = null
+    return null
+  }
+}
 
 function holdFrozenDirFd(p: string, expectedId: string): number | null {
   try {
@@ -86,19 +113,25 @@ export async function verifyResult(job: Job, result: Outcome, ctrl: AbortControl
       const cache = job.repo.cacheVerification
       const live = snapshot(job.workspace, false)
       const digest = live.digest
-      const key = hash(
-        stable([
-          job.repo.path,
-          verifyCmd,
-          facts.verifyKind,
-          job.workspace.identity,
-          digest,
-          process.version,
-          process.arch,
-          readFileSync('/proc/sys/kernel/random/boot_id', 'utf8'),
-        ]),
-      )
-      const evidence = join(state, 'verified-' + key)
+      let evidence: string | undefined
+      if (cache) {
+        const bootId = readBootId()
+        if (bootId) {
+          const key = hash(
+            stable([
+              job.repo.path,
+              verifyCmd,
+              facts.verifyKind,
+              job.workspace.identity,
+              digest,
+              process.version,
+              process.arch,
+              bootId,
+            ]),
+          )
+          evidence = join(state, 'verified-' + key)
+        }
+      }
       const tVerify = Date.now()
       if (facts.verifyKind === 'integrity') {
         // Non-Git / unborn copy workspaces without a project test suite:
@@ -115,7 +148,7 @@ export async function verifyResult(job: Job, result: Outcome, ctrl: AbortControl
           result.fault = 'task'
           result.reason = 'Empty copy'
         }
-      } else if (cache && existsSync(evidence) && Date.now() - json(evidence).at < 300000) {
+      } else if (cache && evidence && existsSync(evidence) && Date.now() - json(evidence).at < 300000) {
         atomic(join(folder, 'verify'), readFileSync(join(dir(json(evidence).attempt), 'verify')))
         result.verified = true
         result.verifiedDigest = digest
@@ -228,7 +261,9 @@ export async function verifyResult(job: Job, result: Outcome, ctrl: AbortControl
           }
 
           verification = await execute(verifyJob, true, ctrl.signal)
-          cleanBwrapStubsFromFrozenDir(vdir, preMissingMountTargets)
+          if (process.platform === 'linux') {
+            cleanBwrapStubsFromFrozenDir(vdir, preMissingMountTargets)
+          }
           if (job.workspace.kind === 'copy') {
             check(
               verifyFrozenCopyVerifyDir(job.workspace, digest, vdir),
@@ -275,7 +310,7 @@ export async function verifyResult(job: Job, result: Outcome, ctrl: AbortControl
           fault: verification.fault,
           reason: verification.reason,
         }
-        if (cache && result.verified)
+        if (cache && evidence && result.verified)
           atomic(evidence, JSON.stringify({ attempt: job.attempt, at: Date.now() }))
       }
       result = {

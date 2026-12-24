@@ -51,6 +51,7 @@ export class SharedBox {
     } catch (e) {
       p.kill('SIGKILL')
       await box.egress?.close()
+      box.cleanup?.()
       throw e
     }
   }
@@ -256,6 +257,7 @@ export class SharedBox {
       }, 1500)
       killer.unref()
       await this.box.egress?.close().catch(() => {})
+      this.box.cleanup?.()
     })()
     return this.disposePromise
   }

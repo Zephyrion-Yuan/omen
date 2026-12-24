@@ -2,6 +2,7 @@ import { test, after } from 'node:test'
 import assert from 'node:assert/strict'
 import {
   mkdtempSync,
+  realpathSync,
   rmSync,
   mkdirSync,
   writeFileSync,
@@ -15,7 +16,7 @@ import { tmpdir } from 'node:os'
 import { DatabaseSync } from 'node:sqlite'
 import { Worker } from 'node:worker_threads'
 import { once } from 'node:events'
-const root = mkdtempSync(join(tmpdir(), 'omen-scale-'))
+const root = realpathSync(mkdtempSync(join(tmpdir(), 'omen-scale-')))
 after(() => rmSync(root, { recursive: true, force: true }))
 process.env.XDG_STATE_HOME = join(root, 'state')
 process.env.XDG_CONFIG_HOME = join(root, 'cfg')

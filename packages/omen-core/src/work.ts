@@ -28,6 +28,7 @@ import { join, dirname, sep, resolve } from 'node:path'
 import { createRequire } from 'node:module'
 import type { DatabaseSync as DatabaseSyncType } from 'node:sqlite'
 import { check, hash, atomic, dir, privateDir, state, stable } from './paths.js'
+import { flockAsync, flockSync } from './flock.js'
 import type { Repo, WorkspaceLease, Job } from './types.js'
 
 import {
@@ -2404,39 +2405,19 @@ export async function waitForAllAsyncLocksIdle(): Promise<void> {
   }
 }
 
-function acquireKernelLockAsync(path: string, waitSeconds = 90): Promise<number> {
-  return new Promise((resolvePromise, rejectPromise) => {
-    let fd = -1
+async function acquireKernelLockAsync(path: string, waitSeconds = 90): Promise<number> {
+  const fd = openSync(path, 'a+', 0o600)
+  try {
+    const res = await flockAsync(fd, { waitSeconds })
+    if (res.status === 0) return fd
+    if (res.status === 75) throw Error('Lock busy: ' + path)
+    throw Error('Lock failed: ' + (res.error ? String(res.error) : 'exit ' + String(res.status)))
+  } catch (e) {
     try {
-      fd = openSync(path, 'a+', 0o600)
-    } catch (e) {
-      rejectPromise(e)
-      return
-    }
-    const args = waitSeconds > 0 ? ['-w', String(waitSeconds), '3'] : ['-n', '3']
-    const child = spawn('flock', args, {
-      stdio: ['ignore', 'ignore', 'ignore', fd],
-    })
-    let settled = false
-    const fail = (msg: string) => {
-      if (settled) return
-      settled = true
-      try {
-        closeSync(fd)
-      } catch {}
-      rejectPromise(Error(msg))
-    }
-    child.on('error', (e) => fail('Lock failed: ' + String(e)))
-    child.on('close', (code, signal) => {
-      if (settled) return
-      if (code === 0 && signal === null) {
-        settled = true
-        resolvePromise(fd)
-      } else {
-        fail('Lock busy: ' + path)
-      }
-    })
-  })
+      closeSync(fd)
+    } catch {}
+    throw e
+  }
 }
 
 export async function withKernelLockAsync<T>(
@@ -2485,12 +2466,15 @@ export function kernelLock(path: string, waitSeconds = 0) {
     throw Error('Lock busy (held by active async operation in current process): ' + path)
   }
   const fd = openSync(path, 'a+', 0o600)
-  const lock = spawnSync('flock', [...(waitSeconds ? ['-w', String(waitSeconds)] : ['-n']), '3'], {
-    stdio: ['ignore', 'ignore', 'ignore', fd],
-  })
-  if (lock.status !== 0) {
-    closeSync(fd)
-    throw Error('Lock busy: ' + path)
+  try {
+    const res = flockSync(fd, { waitSeconds })
+    if (res.status === 0) return fd
+    if (res.status === 75) throw Error('Lock busy: ' + path)
+    throw Error('Lock failed: ' + (res.error ? String(res.error) : 'exit ' + String(res.status)))
+  } catch (e) {
+    try {
+      closeSync(fd)
+    } catch {}
+    throw e
   }
-  return fd
 }

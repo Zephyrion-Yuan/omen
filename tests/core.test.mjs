@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync, writeFileSync, readFileSync, mkdirSync, symlinkSync } from 'node:fs'
+import { mkdtempSync, realpathSync, rmSync, writeFileSync, readFileSync, mkdirSync, symlinkSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { execFileSync } from 'node:child_process'
@@ -215,7 +215,7 @@ test('retry classification and cumulative usage', () => {
   assert.deepEqual(usageDelta({ total_tokens: 50 }, { total_tokens: 73 }), { total_tokens: 23 })
 })
 test('actual linked checkout required, primary and symlink rejected', (t) => {
-  const tmp = mkdtempSync(join(tmpdir(), 'omen-test-'))
+  const tmp = realpathSync(mkdtempSync(join(tmpdir(), 'omen-test-')))
   t.after(() => rmSync(tmp, { recursive: true, force: true }))
   const path = join(tmp, 'repo'),
     wt = join(tmp, 'wt'),
@@ -351,7 +351,7 @@ test('role graph cannot request undeclared source powers', () => {
   assert.throws(() => submit('z', { caps: ['vision'] }))
 })
 test('reserved request survives a DB connection restart', (t) => {
-  const root = mkdtempSync(join(tmpdir(), 'ost-'))
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'ost-')))
   t.after(() => rmSync(root, { force: true, recursive: true }))
   const file = join(root, 'db'),
     { r, spec } = setup()

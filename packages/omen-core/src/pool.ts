@@ -1,5 +1,5 @@
 import { environmentFingerprint, securityFingerprint } from './fingerprints.js'
-import { hash, stable, state } from './paths.js'
+import { hash, socketDir, stable } from './paths.js'
 import { join } from 'node:path'
 import { profileKey } from './profiles.js'
 import type { Job, Limits } from './types.js'
@@ -35,5 +35,5 @@ export function layout(j: Job, l: Limits) {
   return { width, extra, key }
 }
 export const host = (j: Job) => j.hostId ?? j.attempt
-export const socketPath = (id: string) => join(state, 'h-' + id + '.sock')
+export const socketPath = (id: string) => join(socketDir, 'h-' + id + '.sock')
 export const unit = (id: string) => 'omen-' + id + '.service'

@@ -1,6 +1,6 @@
 # Omen 完整使用与运维手册（GUIDE）
 
-本手册面向 **Omen 3.0.1** 的日常使用者、团队维护者与高级运维人员，涵盖从零部署、跨平台（Linux / 容器 / macOS 远程）接入、模型路由、账号安全、多写手并行合入到故障恢复的全部操作细节。
+本手册面向 **Omen 3.0.1** 的日常使用者、团队维护者与高级运维人员，涵盖从零部署、**Linux / macOS 原生运行与远程 SSH 接入**、模型路由、账号安全、多写手并行合入到故障恢复的全部操作细节。
 
 > 想先快速了解核心能力与实测性能，请先阅读 [README.md](./README.md)；想查阅底层架构改造与百路验收原始数据，请查看 [AUDIT.md](./AUDIT.md)。
 
@@ -20,11 +20,11 @@
 
 ## 1. 安装与部署
 
-### 1.1 Linux 主机标准部署（推荐：`systemd` 用户服务）
+### 1.1 Linux 主机标准部署（`systemd` 用户服务）
 
 系统要求：
 - Linux（内核支持 unprivileged user namespaces / `bubblewrap`、`cgroup v2`）
-- Node.js `22.13+`、`24.x` 或 `26.x`（Node 路径取自 `process.execPath`）
+- Node.js `22.13+`（22.x）或 `23.4+` / `24.x` / `25.x` / `26.x`（Node 路径取自 `process.execPath`）
 - 必需系统命令：`bwrap`、`flock`、`git`、`diff`、`systemd-run`
 - 底层引擎按需安装：`codex`、`opencode`、`agy`
 
@@ -69,11 +69,43 @@ OMEN_SUPERVISION=process omend
 - 容器仍需允许 `bwrap` 创建用户与挂载命名空间；否则无法本地执行沙箱任务。
 - 进程组模式无法像 `cgroup v2` 一样对主动脱离进程组的后代实施硬内存限制，高敏 Writer 仍推荐使用带 `systemd` + `cgroup v2` 的宿主机。
 
-### 1.3 macOS 与受限容器远程接入
+### 1.3 macOS 原生部署（Apple Seatbelt + `launchd`）
 
-Omen 3.0 的沙箱执行守护进程 `omend` 仅支持 Linux（无 macOS 原生沙箱 Writer）。macOS 或受限容器可通过 **SSH Unix Socket 转发**无感接入远端 Linux 执行机：
+Omen 3.0.1 原生支持 macOS（Apple Silicon & Intel），使用 macOS 内置 **Apple Seatbelt（`sandbox-exec`）** 实现与 Linux `bwrap --unshare-all` 对等的内核级读写隔离、`$HOME` 读保护与单端口本地回环网络隔离，并通过 `~/Library/LaunchAgents/io.omen.omend.plist` 托管后台守护进程。
 
-1. **在 macOS 上仅安装客户端代码（无需启动 `omend`）**：
+系统要求：
+- macOS（自带 `/usr/bin/sandbox-exec`、`/usr/bin/python3`、`/usr/sbin/lsof`、`/usr/bin/vm_stat`、`launchctl`）
+- Node.js `22.13+`（22.x）或 `23.4+` / `24.x` / `25.x` / `26.x`（例如 Homebrew `brew install node`）
+- 底层引擎按需安装：`codex`、`opencode`、`agy`
+
+```bash
+git clone https://github.com/Zephyrion-Yuan/omen.git ~/.local/lib/omen
+cd ~/.local/lib/omen
+npm ci --ignore-scripts
+npm run build
+
+# 链接全局命令入口（确保 ~/.local/bin 在 PATH 中）
+mkdir -p ~/.local/bin
+ln -sf "$PWD/dist/cli.js" ~/.local/bin/omen
+ln -sf "$PWD/dist/daemon.js" ~/.local/bin/omend
+ln -sf "$PWD/dist/mcp.js" ~/.local/bin/omen-mcp
+
+# 发现模型并注册 LaunchAgent（io.omen.omend），自动通过 launchctl print 校验注册成功
+omen init
+omen doctor
+```
+
+macOS 原生机制说明：
+- **内核隔离**：Reader / Writer / Verifier 全部运行在 Omen 外层 Seatbelt 内核沙箱内（`(deny file-write*)`、`(deny file-read* (subpath "$HOME"))` + 显式项目/单文件工具白名单、`(deny network*)` + 仅放行 `EgressProxy` 与显式本地回环 Provider 的单端口监听），并自动避开 macOS 不允许嵌套 Seatbelt 的内核限制。
+- **并发读视图与依赖安全**：共享已完成写手工作区的多个并发 Reader 各自拥有基于 APFS CoW（`COPYFILE_FICLONE`）的私有读视图，保证 `rg --files`、Node 包解析与 `git diff`/`git status`（含精确 `core.excludesFile` 匹配）零冲突、零篡改。
+- **长路径 Socket 兼容**：若自定义 `XDG_STATE_HOME` 过长导致超出 macOS 103 字节 `sun_path` 上限，Omen 会自动将 Unix Socket 放到确定性且校验属主/`0700` 权限的 `/private/tmp/om-<uid>-<hash>` 短目录（默认 `~/.local/state/omen` 直接原地存放，无须额外目录）。
+- **服务重启与升级**：更新代码构建完成后重新执行 `omen init --offline` 即可平滑 `bootout` + `bootstrap` 重启 `io.omen.omend`（若在无 GUI 登录会话的纯 SSH 会话下，可加 `--no-service` 前台或后台启动 `omend`）。
+
+### 1.4 远程 SSH 接入模式（可选）
+
+如果你希望在笔记本或受限容器中只做轻客户端，把所有多路计算卸载到远端 Linux/macOS 执行机，可通过 **SSH Unix Socket 转发**无感接入：
+
+1. **在客户端仅构建 CLI/MCP 入口（无需启动本地 `omend`）**：
 
 ```bash
 git clone https://github.com/Zephyrion-Yuan/omen.git ~/.local/lib/omen
@@ -85,28 +117,28 @@ ln -sf "$PWD/dist/cli.js" ~/.local/bin/omen
 ln -sf "$PWD/dist/mcp.js" ~/.local/bin/omen-mcp
 ```
 
-2. **创建本地私有目录并转发 Linux 执行机的普通 `omend.sock`**：
+2. **创建本地私有目录并转发远端执行机的普通 `omend.sock`**：
 
 ```bash
 mkdir -p -m 700 ~/.local/state/omen
 rm -f ~/.local/state/omen/omend.sock
 ssh -NT -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 \
-  -L "$HOME/.local/state/omen/omend.sock:/home/<linux-user>/.local/state/omen/omend.sock" \
-  <linux-host>
+  -L "$HOME/.local/state/omen/omend.sock:/home/<remote-user>/.local/state/omen/omend.sock" \
+  <remote-host>
 ```
 
-> **安全红线**：**只转发普通 `omend.sock`，绝不要转发 `admin.sock`**！服务端按监听入口区分管理权限，所有模型启停、仓库授权等管理操作都在 Linux 执行机本地完成。
+> **安全红线**：**只转发普通 `omend.sock`，绝不要转发 `admin.sock`**！服务端按监听入口区分管理权限，所有模型启停、仓库授权等管理操作都在远端执行机本地完成。
 
-3. **在 macOS 的 MCP 客户端中配置 `omen-mcp` 并指定 `OMEN_SOCKET`**：
+3. **在客户端 MCP 配置中指定 `OMEN_SOCKET`**：
 
 ```json
 {
   "mcpServers": {
     "omen": {
-      "command": "/Users/<mac-user>/.local/bin/omen-mcp",
+      "command": "/Users/<user>/.local/bin/omen-mcp",
       "args": [],
       "env": {
-        "OMEN_SOCKET": "/Users/<mac-user>/.local/state/omen/omend.sock"
+        "OMEN_SOCKET": "/Users/<user>/.local/state/omen/omend.sock"
       }
     }
   }
@@ -115,9 +147,9 @@ ssh -NT -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 \
 
 4. **使用说明**：
    - CLI 与 MCP 的 `run`、`wait`、`read`、`roster`、`control` 均原生支持 `OMEN_SOCKET`；
-   - 转发模式下客户端不会发送 macOS 本机 `cwd`，传入的 `repo` 路径或 ID、工具链、认证凭据和代码执行均以 **Linux 执行机** 为准。
+   - 转发模式下客户端不会发送本机 `cwd`，传入的 `repo` 路径或 ID、工具链、认证凭据和代码执行均以 **远端执行机** 为准。
 
-### 1.4 MCP 客户端接入与技能安装
+### 1.5 MCP 客户端接入与技能安装
 
 标准本地 MCP 配置（stdio 模式，需使用绝对路径）：
 

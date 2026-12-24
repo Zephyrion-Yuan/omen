@@ -2,6 +2,7 @@ import { test, after } from 'node:test'
 import {
   existsSync,
   mkdtempSync,
+  realpathSync,
   mkdirSync,
   readFileSync,
   writeFileSync,
@@ -14,7 +15,7 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { DatabaseSync } from 'node:sqlite'
 import assert from 'node:assert/strict'
-const tmp = mkdtempSync(join(tmpdir(), 'profile-tests-'))
+const tmp = realpathSync(mkdtempSync(join(tmpdir(), 'profile-tests-')))
 process.env.XDG_STATE_HOME = join(tmp, 'state')
 process.env.XDG_CONFIG_HOME = join(tmp, 'conf')
 after(() => rmSync(tmp, { recursive: true, force: true }))

@@ -1,14 +1,14 @@
 {
   "name": "omen",
   "version": "3.0.1",
-  "description": "Local headless multi-engine AI agent scheduler and MCP server with Linux bubblewrap kernel isolation",
+  "description": "Local headless multi-engine AI agent scheduler and MCP server with Linux bubblewrap and macOS Apple Seatbelt kernel isolation",
   "repository": {
     "type": "git",
     "url": "https://github.com/Zephyrion-Yuan/omen.git"
   },
   "type": "module",
   "engines": {
-    "node": "^22.13.0 || ^24.0.0 || ^26.0.0"
+    "node": ">=22.13.0 <23.0.0 || >=23.4.0"
   },
   "bin": {
     "omen": "dist/cli.js",

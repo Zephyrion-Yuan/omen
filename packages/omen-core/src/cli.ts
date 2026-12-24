@@ -1,9 +1,10 @@
 #!/usr/bin/env node
 import { status, refreshCodex } from './auth.js'
 import { importProfile } from './auth-import.js'
-import { childEnv, environmentFileDirective, proxyFile } from './network.js'
+import { childEnv, environmentFileDirective, proxies, proxyFile } from './network.js'
 import { execFileSync } from 'node:child_process'
 import { mkdirSync, readFileSync, realpathSync, existsSync } from 'node:fs'
+import { homedir } from 'node:os'
 import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { policyRoot } from './auto.js'
@@ -23,6 +24,7 @@ import { init, discover, save, load, change, namedSources, mergeDiscovered } fro
 import { privateDir, atomic, configPath, check, err, conf, state } from './paths.js'
 import { gcOptions, requests, name, endpoint, sourceId, engine } from './types.js'
 import { accountArgs } from './sandbox.js'
+import { darwinAccountSync } from './sandbox-darwin.js'
 process.umask(0o077)
 const client = new Client(true)
 const [op, arg, ...args] = process.argv.slice(2)
@@ -65,6 +67,94 @@ function install() {
   for (const argv of [['daemon-reload'], ['enable', '--now', 'omend.service']])
     execFileSync('systemctl', ['--user', ...argv], { stdio: 'inherit' })
 }
+function xmlEsc(s: string) {
+  check(!/[\0\r\n]/.test(s), 'Invalid plist value')
+  return s
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;')
+    .replaceAll("'", '&apos;')
+}
+function installDarwin() {
+  const daemon = fileURLToPath(new URL('./daemon.js', import.meta.url))
+  const agentsDir = join(homedir(), 'Library/LaunchAgents')
+  mkdirSync(agentsDir, { recursive: true })
+  const plist = join(agentsDir, 'io.omen.omend.plist')
+  const marker = '<!-- Omen managed -->'
+  check(
+    !existsSync(plist) || readFileSync(plist, 'utf8').includes(marker),
+    'Refusing to overwrite unmanaged LaunchAgent plist',
+  )
+  const env: Record<string, string> = {
+    ...proxies(),
+  }
+  for (const k of ['PATH', 'XDG_CONFIG_HOME', 'XDG_STATE_HOME']) {
+    if (process.env[k]) env[k] = process.env[k]!
+  }
+  if (!env.PATH) env.PATH = '/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin'
+  const envEntries = Object.entries(env)
+    .map(([k, v]) => `      <key>${xmlEsc(k)}</key>\n      <string>${xmlEsc(v)}</string>`)
+    .join('\n')
+  const logPath = join(state, 'omend.log')
+  const body = `<?xml version="1.0" encoding="UTF-8"?>
+${marker}
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+  <dict>
+    <key>Label</key>
+    <string>io.omen.omend</string>
+    <key>ProgramArguments</key>
+    <array>
+      <string>${xmlEsc(process.execPath)}</string>
+      <string>${xmlEsc(daemon)}</string>
+    </array>
+    <key>EnvironmentVariables</key>
+    <dict>
+${envEntries}
+    </dict>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>Umask</key>
+    <integer>63</integer>
+    <key>StandardOutPath</key>
+    <string>${xmlEsc(logPath)}</string>
+    <key>StandardErrorPath</key>
+    <string>${xmlEsc(logPath)}</string>
+  </dict>
+</plist>
+`
+  atomic(plist, body)
+  const uid = typeof process.getuid === 'function' ? process.getuid() : 0
+  const domainTarget = 'gui/' + uid
+  const serviceTarget = domainTarget + '/io.omen.omend'
+  try {
+    execFileSync('launchctl', ['bootout', serviceTarget], { stdio: 'ignore' })
+  } catch {}
+  let bootstrapErr: unknown
+  try {
+    execFileSync('launchctl', ['bootstrap', domainTarget, plist], { stdio: 'inherit' })
+  } catch (e) {
+    bootstrapErr = e
+    try {
+      execFileSync('launchctl', ['load', '-w', plist], { stdio: 'inherit' })
+    } catch (loadErr) {
+      throw Error(
+        `Failed to register LaunchAgent io.omen.omend via launchctl bootstrap (${err(bootstrapErr)}) and load (${err(loadErr)})`,
+      )
+    }
+  }
+  try {
+    execFileSync('launchctl', ['print', serviceTarget], { stdio: 'ignore' })
+  } catch (printErr) {
+    throw Error(
+      `LaunchAgent io.omen.omend is not registered in ${domainTarget} after installation (${err(bootstrapErr ?? printErr)}). ` +
+        'Run `omen init` from an active macOS login session or use `omen init --no-service`.',
+    )
+  }
+}
 async function main() {
   if (op === 'doctor') {
     const bin = (cmd: string) =>
@@ -75,19 +165,20 @@ async function main() {
       await client.call('roster', { op: 'list' }, AbortSignal.timeout(2500))
       service = 'connected'
     } catch {}
+    const checkedBins =
+      process.platform === 'darwin'
+        ? ['sandbox-exec', 'python3', 'git', 'codex', 'opencode', 'agy']
+        : ['bwrap', 'flock', 'git', 'systemd-run', 'codex', 'opencode', 'agy']
     return print({
       version: '3.0.1',
       platform: process.platform,
       node: process.execPath,
       transport,
       service,
-      supervision: process.env.OMEN_SUPERVISION || 'systemd',
-      commands: Object.fromEntries(
-        ['bwrap', 'flock', 'git', 'systemd-run', 'codex', 'opencode', 'agy'].map((k) => [
-          k,
-          bin(k),
-        ]),
-      ),
+      supervision:
+        process.env.OMEN_SUPERVISION ||
+        (process.platform === 'darwin' ? 'launchd' : 'systemd'),
+      commands: Object.fromEntries(checkedBins.map((k) => [k, bin(k)])),
     })
   }
   if (op === 'init') {
@@ -99,10 +190,11 @@ async function main() {
     save(snap, cfg)
     if (
       !process.argv.includes('--no-service') &&
-      process.platform === 'linux' &&
       process.env.OMEN_SUPERVISION !== 'process'
-    )
-      install()
+    ) {
+      if (process.platform === 'linux') install()
+      else if (process.platform === 'darwin') installDarwin()
+    }
     print({ configPath, state, sources: Object.keys(cfg.sources).length, warnings: d.warnings })
   } else if (op === 'auto') {
     const snap = load(),
@@ -296,7 +388,14 @@ async function main() {
     try {
       invalidate(scope, identity)
       if (arg === 'refresh') await refreshCodex(scope, identity)
-      else
+      else if (process.platform === 'darwin') {
+        const res = darwinAccountSync(scope, identity, argv, {
+          interactive: !!process.stdin.isTTY && !!process.stdout.isTTY,
+          online: true,
+          inheritStdio: true,
+        })
+        check(res.status === 0, 'Login command exited with status ' + String(res.status))
+      } else
         execFileSync(
           'bwrap',
           accountArgs(scope, identity, argv, {

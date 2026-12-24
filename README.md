@@ -1,12 +1,12 @@
 # Omen
 
 > **把 Codex、OpenCode、Antigravity（Agy）拧成一股绳的无头多引擎 AI Agent 调度器与 MCP Server。**  
-> 一句话下单，百路模型并行干活、自动防撞车、自动换源兜底、Linux 内核级防泄密，全程**零弹窗、免人工点确认**。
+> 一句话下单，百路模型并行干活、自动防撞车、自动换源兜底、**Linux（`bwrap`）与 macOS（Apple Seatbelt）双平台内核级防泄密**，全程**零弹窗、免人工点确认**。
 
 [![Version](https://img.shields.io/badge/version-3.0.1-6366f1.svg)](./package.json)
-[![Node](https://img.shields.io/badge/node-22.13%2B%20%7C%2024%20%7C%2026-339933.svg)](./package.json)
-[![Platform](https://img.shields.io/badge/platform-Linux%20Native%20%7C%20macOS%20Remote%20MCP-0ea5e9.svg)](#平台支持矩阵)
-[![Sandbox](https://img.shields.io/badge/sandbox-bubblewrap%20--unshare--net-f59e0b.svg)](#内核级无感沙箱与安全边界)
+[![Node](https://img.shields.io/badge/node-22.13%2B%20%7C%2023.4%2B%20%7C%2024%2B-339933.svg)](./package.json)
+[![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20Native-0ea5e9.svg)](#平台支持矩阵)
+[![Sandbox](https://img.shields.io/badge/sandbox-bwrap%20%7C%20Apple%20Seatbelt-f59e0b.svg)](#内核级无感沙箱与安全边界)
 [![Protocol](https://img.shields.io/badge/protocol-MCP%20Stdio-10b981.svg)](#五工具极简-mcp-接口)
 
 ---
@@ -20,7 +20,7 @@
 | 开一堆 TUI 终端窗口，动不动卡住等你手动点 `Allow / Trust` | **纯无头后台执行**，通过原生 MCP 协议直连，**零弹窗、免人工确认** |
 | 某家模型额度用光、限流或宕机，整条任务直接中断白跑 | **多源池化路由 + 自动换源**：按优先级、剩余额度与历史延迟择优，故障自动切换同级/上位替代 |
 | 多个 Agent 同时改文件互相覆盖，弄脏你未提交的工作区 | **物理隔离写工作区**：Git 写手在独立 linked worktree 干活，绝不触碰你当前工作目录或 `git stash` |
-| 为了安全用脆弱的正则拦截命令，导致 `&&`、管道 `\|`、`rg` 全被误杀 | **内核隔离取代正则黑名单**：`bwrap --unshare-all` 死守读写与网络边界，只读边界内命令自由组合 |
+| 为了安全用脆弱的正则拦截命令，导致 `&&`、管道 `\|`、`rg` 全被误杀 | **内核隔离取代正则黑名单**：Linux `bwrap --unshare-all` / macOS Apple Seatbelt 死守读写与网络边界，只读边界内命令自由组合 |
 | 返回一大堆过程旁白消耗上下文，甚至权限被拒也“假装完成” | **证据驱动，拒绝假成功**：终稿与过程日志分离；权限拒绝一律标记 `fault: "policy"` 失败 |
 | 客户端断线、重连或工作进程被强杀，进度丢失只能重来 | **幂等可接管 + 崩溃自愈**：SQLite WAL + `synchronous=FULL`，按提交 `key` 续等，强杀满载 Host 自动补齐交卷 |
 
@@ -37,7 +37,7 @@ flowchart LR
     Daemon["omend 守护进程\nSQLite WAL · 智能路由 · 内存准入 · 自动 GC"]
     HM["HostManager\n事件驱动复用池 (maxMux)"]
     Proxy["EgressProxy (宿主机)\nProvider 白名单 + API Key 代理侧注入"]
-    Box["bwrap --unshare-all\n(含 --unshare-net · 零宿主机环境变量)"]
+    Box["内核沙箱\nLinux bwrap --unshare-all · macOS Apple Seatbelt"]
     Engines["原生引擎\nCodex · OpenCode · Agy"]
     WT["隔离写工作区\nGit Worktree / Copy + CAS 冻结快照"]
     Int["omen integrate\ngit merge-tree 检冲突 + 合并树全量验证\n→ omen/run-<id>"]
@@ -46,7 +46,7 @@ flowchart LR
     MCP <-->|Unix Socket / SSH OMEN_SOCKET| Daemon
     Daemon --> HM
     HM --> Box
-    Box <-->|/run/omen/egress.sock| Proxy
+    Box <-->|Unix Socket / 单端口 Loopback| Proxy
     Box --> Engines
     Engines -->|access: rw| WT
     WT --> Int
@@ -74,8 +74,10 @@ flowchart LR
 | `omen_roster` | 查询仓库授权与实时环境事实（`check`）、查看模型路由表、在当前会话内临时收窄角色链 |
 
 ### 3. 内核级无感沙箱与安全边界
-- **全员内核断网（`bwrap --unshare-all`）**：无论 Reader 还是 Writer、联网还是离线，全部运行在独立的 Linux 命名空间并清空宿主机环境（`--clearenv`），彻底废除 `--share-net`。
-- **宿主机白名单出口代理（`EgressProxy`）**：联网任务仅通过私有 Unix Socket 挂入 `/run/omen/egress.sock`，只放行当前引擎/Provider 官方域名或配置中的 `baseURL`（含显式本地回环端口转发），拦截一切非授权外发与内网 SSRF；离线任务与验证沙箱不挂载任何出口 socket。
+- **双平台内核断网与读写隔离**：
+  - **Linux**：全员运行在 `bwrap --unshare-all`（含 `--unshare-net`）+ `--clearenv` 命名空间，彻底废除 `--share-net`；
+  - **macOS**：全员运行在原生 **Apple Seatbelt（`sandbox-exec`）** 内核沙箱内，默认 `(deny file-write*)`、禁止读取宿主机 `$HOME`（仅放行显式工作区/单文件工具白名单）、`(deny network*)` 并仅开放单端口本地回环出口代理（精确区分 IPv4/IPv6 与 TLS 证书身份）。
+- **宿主机白名单出口代理（`EgressProxy`）**：联网任务仅通过私有 Unix Socket（Linux）或单端口回环代理（macOS）通信，只放行当前引擎/Provider 官方域名或配置中的 `baseURL`（含显式本地回环端口与 IPv4/IPv6 独立转发），拦截一切非授权外发与内网 SSRF；离线任务与验证沙箱不挂载任何出口通道。
 - **OpenCode API Key 代理侧注入**：HTTP / 本地回环型 OpenCode Provider 的真实 API Key 仅保留在宿主机出口代理按请求动态注入 `Authorization` 头，投影进入沙箱的配置文件与数据库仅含占位符 `omen-proxy-injected`。
 - **Grant 与 Facts 解耦**：项目目录新长出 `node_modules` 或 `package.json` 不会吊销在途写手；`intent()` 在 1 ms 内预检验证命令可达性，缺依赖立即快速失败（`VERIFY_UNAVAILABLE`），避免写手白跑数分钟。
 
@@ -114,7 +116,7 @@ flowchart LR
 | 100 改动文件 `checkpoint()`（已信任 CAS 复用） | 2426.0 ms | **261.9 ms**（0 临时文件 / 0 `fsync`） | **-89%（9.3×）** |
 | 5 万条历史死 Host 下 `live_hosts` 查询 p50 | 2.163 ms（全表扫描） | **0.0045 ms**（走局部索引） | **~480×～705×** |
 | Git 工作区巡检事件循环阻塞 | 67～90 ms（串行） | **< 2 ms**（6 路异步并行） | **消除调度抖动** |
-| 自动化回归与压力验收 | `tests/*.test.mjs` **123/123 PASS** · `npm run stress` **6400/6400 PASS** · `npm run test:hosts` **6/6 PASS** | — | 零租约/预算/句柄泄漏 |
+| 自动化回归与压力验收 | `tests/*.test.mjs` **141/141 PASS** · `npm run stress` **6400/6400 PASS** · `npm run test:hosts` **6/6 PASS** | — | 零租约/预算/句柄泄漏 |
 
 ---
 
@@ -122,17 +124,19 @@ flowchart LR
 
 | 运行环境 | 支持能力 | 说明 |
 |---|---|---|
-| **Linux 主机（systemd + cgroup v2）** | **完整原生支持（推荐）** | 完整 `bwrap` 隔离、硬件级 `MemoryMax` / `MemorySwapMax=0` 监管、`omend.service` 守护进程、本地 MCP & CLI |
+| **Linux 主机（systemd + cgroup v2）** | **完整原生支持（推荐）** | 完整 `bwrap --unshare-all` 隔离、硬件级 `MemoryMax` / `MemorySwapMax=0` 监管、`omend.service` 守护进程、本地 MCP & CLI |
+| **macOS 主机（Apple Silicon / Intel）** | **完整原生支持** | 原生 **Apple Seatbelt（`sandbox-exec`）** 内核读写/网络单端口隔离、`launchd` LaunchAgent（`io.omen.omend`）、`vm_stat` 内存准入、`lsof` 异步 GC 句柄守护、APFS CoW 隔离读视图与多写手并行合入 |
 | **Linux 容器（无 systemd）** | **原生执行支持** | 使用 `OMEN_SUPERVISION=process omend` 启动进程组监管模式（容器需允许 `bwrap` 创建命名空间） |
-| **macOS / 远程客户端** | **远程 MCP & CLI 客户端** | 通过 SSH 将 Linux 执行机的普通 `omend.sock` 转发到本地私有目录并设置 `OMEN_SOCKET`；仓库执行与沙箱隔离仍在 Linux 执行机完成（无 macOS 原生沙箱 Writer） |
+| **任意远程客户端（SSH 转发）** | **远程 MCP & CLI 客户端** | 可选通过 SSH 将远端 Linux/macOS 执行机的普通 `omend.sock` 转发到本地并设置 `OMEN_SOCKET`，把重活留在算力机 |
 
 ---
 
-## 5 分钟快速上手（Linux）
+## 5 分钟快速上手（Linux & macOS）
 
 ### 1. 环境准备
-- **Node.js**：`22.13+`、`24.x` 或 `26.x`
-- **系统依赖**：`bubblewrap`（`bwrap`）、`flock`、`git`、`diff`、`systemd`（或容器进程组模式）
+- **Node.js**：`22.13+`（22.x）或 `23.4+` / `24.x` / `25.x` / `26.x`（均内置无须 flag 的 `node:sqlite`）
+- **Linux 系统依赖**：`bubblewrap`（`bwrap`）、`flock`、`git`、`diff`、`systemd`（或容器进程组模式）
+- **macOS 系统依赖**：系统自带 `sandbox-exec`、`python3`（`/usr/bin/python3`，用于 BSD `flock`）、`lsof`、`vm_stat`、`git`、`launchctl`（零额外 root/内核扩展依赖）
 - **至少一个底层引擎 CLI**：`codex`、`opencode` 或 `agy`
 
 ### 2. 克隆、构建并初始化服务
@@ -149,7 +153,8 @@ ln -sf "$PWD/dist/cli.js" ~/.local/bin/omen
 ln -sf "$PWD/dist/daemon.js" ~/.local/bin/omend
 ln -sf "$PWD/dist/mcp.js" ~/.local/bin/omen-mcp
 
-# 自动发现本机可用模型并安装/启动 systemd 用户服务 omend.service
+# 自动发现本机可用模型并安装/启动后台守护进程
+# Linux 自动注册 systemd 用户服务 omend.service；macOS 自动注册 ~/Library/LaunchAgents/io.omen.omend.plist
 omen init
 omen doctor
 ```
@@ -203,7 +208,7 @@ omen auto "$HOME/repos" --network --write
 }
 ```
 
-> **macOS 远程接入**：无需在 macOS 运行 `omend`，只需通过 SSH 转发 Linux 执行机的普通 `omend.sock` 并给 `omen-mcp` 注入 `OMEN_SOCKET` 环境变量即可。完整步骤与 `LaunchAgent` 模板见 [GUIDE.md](./GUIDE.md#13-macos-与受限容器远程接入)。
+> **远程算力机模式（可选）**：如果希望把多路任务卸载到远端 Linux 算力机，只需通过 SSH 转发远端普通 `omend.sock` 并给 `omen-mcp` 注入 `OMEN_SOCKET` 环境变量即可。详见 [GUIDE.md](./GUIDE.md#14-远程-ssh-接入模式可选)。
 
 ### 6. 试跑第一单
 
@@ -240,4 +245,4 @@ Omen 致力于最小权限与默认安全（Fail-Closed），同时坦诚说明�
 
 ## 致谢与灵感来源（Acknowledgments）
 
-Omen 最初的构想受到 [**WncFht/codex-run-mcp**](https://github.com/WncFht/codex-run-mcp) 的启发——它展示了通过 MCP 让主规划 Agent 无头调用独立审校/验证模型的极高协作效率。在此基础上，Omen 以 TypeScript 从零独立设计并实现了面向多引擎（Codex / OpenCode / Agy）、百路复用调度、Linux 内核沙箱（`bwrap --unshare-all` + `EgressProxy`）、多写手 Git Worktree 隔离合入与 SQLite WAL 断电持久化的完整本地调度引擎。
+Omen 最初的构想受到 [**WncFht/codex-run-mcp**](https://github.com/WncFht/codex-run-mcp) 的启发——它展示了通过 MCP 让主规划 Agent 无头调用独立审校/验证模型的极高协作效率。在此基础上，Omen 以 TypeScript 从零独立设计并实现了面向多引擎（Codex / OpenCode / Agy）、百路复用调度、双平台内核沙箱（Linux `bwrap --unshare-all` / macOS Apple Seatbelt + `EgressProxy`）、多写手 Git Worktree 隔离合入与 SQLite WAL 断电持久化的完整本地调度引擎。

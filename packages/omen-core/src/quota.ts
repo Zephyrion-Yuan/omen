@@ -2,6 +2,7 @@ import { createInterface } from 'node:readline'
 import { quotaFor } from './accounting.js'
 import type { Endpoint, Quota, Repo } from './types.js'
 import { accountArgs, spawnBox } from './sandbox.js'
+import { darwinAccountSpawn } from './sandbox-darwin.js'
 import { generation, profileKey, projectProfile, type Projection } from './profiles.js'
 import { check, hash, stable } from './paths.js'
 export function accountKey(repo: Repo, e: Endpoint) {
@@ -42,7 +43,10 @@ export async function probeProfile(repo: Repo, endpoints: Endpoint[]): Promise<Q
   }
 }
 async function readProbe(repo: Repo, e: Endpoint, args: string[], seed: Projection) {
-  const child = spawnBox(accountArgs(repo, e, args, { seed }), true, seed, 25000)
+  const child =
+    process.platform === 'darwin'
+      ? darwinAccountSpawn(repo, e, args, { seed, online: true, timeout: 25000 })
+      : spawnBox(accountArgs(repo, e, args, { seed }), true, seed, 25000)
   child.stderr.resume()
   const closed = new Promise<void>((resolve) => child.once('close', () => resolve()))
   const lines = createInterface({ input: child.stdout })

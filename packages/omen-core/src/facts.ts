@@ -331,6 +331,7 @@ export function preflightVerify(facts: RepoFacts, repo: Repo, rootOverride?: str
         ]
       : []),
     ...facts.toolDirs.map((d) => (existsSync(join(d, 'bin')) ? join(d, 'bin') : d)),
+    ...(process.platform === 'darwin' ? ['/opt/homebrew/bin'] : []),
     '/usr/local/bin',
     '/usr/bin',
     '/bin',

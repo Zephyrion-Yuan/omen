@@ -4,8 +4,8 @@ import { PassThrough } from 'node:stream'
 import { setImmediate as tick } from 'node:timers/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
-import { mkdtempSync, rmSync } from 'node:fs'
-const root = mkdtempSync(join(tmpdir(), 'omen-mux-'))
+import { mkdtempSync, realpathSync, rmSync } from 'node:fs'
+const root = realpathSync(mkdtempSync(join(tmpdir(), 'omen-mux-')))
 after(() => rmSync(root, { recursive: true, force: true }))
 process.env.XDG_STATE_HOME = join(root, 'state')
 process.env.XDG_CONFIG_HOME = join(root, 'config')

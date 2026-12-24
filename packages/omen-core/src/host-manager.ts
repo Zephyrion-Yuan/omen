@@ -10,7 +10,7 @@ import type { Job, Limits } from './types.js'
 import { socketPath, unit, eligible } from './pool.js'
 import { egressSocketPath } from './egress-proxy.js'
 import { charge, type Charge } from './resources.js'
-import { dir, check, portable, groupAlive, err, privateDir, state } from './paths.js'
+import { dir, check, portable, groupAlive, err, privateDir, socketDir, state } from './paths.js'
 import { proxies, supervisorEnv, proxyKeys } from './network.js'
 const supervisor = fileURLToPath(new URL('./host-supervisor.js', import.meta.url))
 const exec = promisify(execFile)
@@ -106,7 +106,8 @@ export class HostManager {
     private wake: () => void,
   ) {
     try {
-      this.stateWatcher = watch(state, (_ev, filename) => {
+      privateDir(socketDir)
+      this.stateWatcher = watch(socketDir, (_ev, filename) => {
         if (typeof filename === 'string' && filename.startsWith('h-') && filename.endsWith('.sock')) {
           this.backoffMs = 5
           this.immediate()

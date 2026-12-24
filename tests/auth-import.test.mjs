@@ -7,6 +7,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -15,7 +16,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 
-const root = mkdtempSync(join(tmpdir(), 'omen-auth-import-'))
+const root = realpathSync(mkdtempSync(join(tmpdir(), 'omen-auth-import-')))
 process.env.XDG_CONFIG_HOME = join(root, 'conf')
 process.env.XDG_STATE_HOME = join(root, 'state')
 process.on('exit', () => rmSync(root, { recursive: true, force: true }))

@@ -1,6 +1,7 @@
 import { createInterface } from 'node:readline'
 import { spawnSync } from 'node:child_process'
 import { accountArgs, spawnBox } from './sandbox.js'
+import { darwinAccountSpawn, darwinAccountSync } from './sandbox-darwin.js'
 import { projectProfile, ProfileBusy, type Scope, type Identity } from './profiles.js'
 import { childEnv } from './network.js'
 import { check } from './paths.js'
@@ -64,20 +65,25 @@ export async function status(
           : e.engine === 'agy'
             ? ['login', '--status']
             : ['auth', 'list', '--standalone', '--format', 'json']
-      const args = accountArgs(scope, e, argv, { seed, online })
-      const p = spawnSync('bwrap', args, {
-        env: childEnv(online),
-        encoding: 'utf8',
-        timeout: 12000,
-        killSignal: 'SIGKILL',
-        maxBuffer: 1e6,
-        stdio: ['ignore', 'pipe', 'pipe', ...seed.files.map((f) => f.fd)],
-      })
+      const p =
+        process.platform === 'darwin'
+          ? darwinAccountSync(scope, e, argv, { seed, online, timeout: 12000 })
+          : spawnSync('bwrap', accountArgs(scope, e, argv, { seed, online }), {
+              env: childEnv(online),
+              encoding: 'utf8',
+              timeout: 12000,
+              killSignal: 'SIGKILL',
+              maxBuffer: 1e6,
+              stdio: ['ignore', 'pipe', 'pipe', ...seed.files.map((f) => f.fd)],
+            })
       if (p.error) {
         const timedOut = 'code' in p.error && p.error.code === 'ETIMEDOUT'
         return { ...result, state: online && timedOut ? 'unverified' : 'unknown' }
       }
-      return { ...result, state: parseStatus(e.engine, p.status, p.stdout, p.stderr, provider) }
+      return {
+        ...result,
+        state: parseStatus(e.engine, p.status, String(p.stdout ?? ''), String(p.stderr ?? ''), provider),
+      }
     } finally {
       seed.close()
     }
@@ -98,7 +104,10 @@ export async function status(
 // No task material or credentials from any Worker may enter the authoritative HOME.
 export async function refreshCodex(scope: Scope, e: Identity) {
   check(e.engine === 'codex', 'Native forced refresh is only supported for Codex')
-  const child = spawnBox(accountArgs(scope, e, ['app-server', '--stdio']), true, undefined, 30000)
+  const child =
+    process.platform === 'darwin'
+      ? darwinAccountSpawn(scope, e, ['app-server', '--stdio'], { online: true, timeout: 30000 })
+      : spawnBox(accountArgs(scope, e, ['app-server', '--stdio']), true, undefined, 30000)
   const closed = new Promise<void>((resolve) => child.once('close', () => resolve()))
   child.stdin.on('error', () => {})
   child.stderr.resume()

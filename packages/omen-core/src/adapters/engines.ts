@@ -378,13 +378,15 @@ export async function openCode(
   }
 }
 export function agyArgs(e: Endpoint, write: boolean, session?: string, web = false) {
+  const outerDarwinSeatbelt =
+    process.platform === 'darwin' && process.env.OMEN_DARWIN_SEATBELT === '1'
   return [
     '--no-server',
     '--input-format',
     'stream-json',
     '--output-format',
     'stream-json',
-    '--sandbox',
+    ...(outerDarwinSeatbelt ? [] : ['--sandbox']),
     '--mode',
     write ? 'accept-edits' : 'plan',
     '--model',
@@ -404,8 +406,8 @@ export class Connection {
   private contract = ''
   private starting?: Promise<void>
   constructor(private fatal: (s: string) => void = () => {}) {}
-  private readonly exe = '/opt/engine'
-  private readonly cwd = '/work'
+  private readonly exe = process.env.OMEN_ENGINE_BIN || '/opt/engine'
+  private readonly cwd = process.env.OMEN_WORK_DIR || '/work'
   async close() {
     const p = this.child
     this.child = undefined
@@ -433,7 +435,7 @@ export class Connection {
         ? ['app-server', '--stdio', '-c', 'features.shell_snapshot=false']
         : engine === 'agy'
           ? agyArgs(j.endpoint, j.workspace.writer, j.session, !!j.repo.web)
-          : ['serve', '--hostname', '127.0.0.1', '--port', '0']
+          : ['serve', '--hostname', '127.0.0.1', '--port', process.env.OMEN_OPENCODE_PORT || '0']
     this.password = randomUUID()
     const p = (this.child = spawn(this.exe, args, {
       cwd: this.cwd,
@@ -445,7 +447,7 @@ export class Connection {
     }))
     p.on('error', () => {})
     p.stderr.on('data', (b) => {
-      if (engine !== 'opencode' && this.cwd === '/work') process.stderr.write(b)
+      if (engine !== 'opencode') process.stderr.write(b)
     })
     p.stdin.on('error', () => {})
     try {

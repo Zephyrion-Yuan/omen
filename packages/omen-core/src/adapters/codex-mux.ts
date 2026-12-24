@@ -2,7 +2,7 @@ import type { ChildProcessWithoutNullStreams } from 'node:child_process'
 import { createInterface } from 'node:readline'
 import type { Job, Outcome } from '../types.js'
 import { prepareFailure, check } from '../paths.js'
-import { readerProfile, readerSandboxMatches } from '../policy.js'
+import { buildReaderProfile, readerSandboxMatches } from '../policy.js'
 import { quotaFor } from '../accounting.js'
 import { classify, serverRequest } from './engines.js'
 type Frame = Record<string, any>
@@ -65,6 +65,11 @@ export class CodexMux {
   private begin(c: Call) {
     const { j } = c,
       e = j.endpoint
+    // macOS Seatbelt cannot be nested (`sandbox_apply` fails EPERM when already confined).
+    // When running under Omen's outer Apple Seatbelt kernel sandbox, disable Codex's nested
+    // seatbelt wrapper while Omen's outer Seatbelt enforces kernel RO/RW + network isolation.
+    const outerDarwinSeatbelt =
+      process.platform === 'darwin' && process.env.OMEN_DARWIN_SEATBELT === '1'
     this.rpc(
       j.session ? 'thread/resume' : 'thread/start',
       {
@@ -72,7 +77,11 @@ export class CodexMux {
         cwd: this.cwd,
         model: e.model,
         approvalPolicy: 'never',
-        ...(j.workspace.writer ? { sandbox: 'workspace-write' } : { config: readerProfile }),
+        ...(outerDarwinSeatbelt
+          ? { sandbox: 'danger-full-access' }
+          : j.workspace.writer
+            ? { sandbox: 'workspace-write' }
+            : { config: buildReaderProfile() }),
       },
       (x) => {
         if (x.error) return this.finish(c, classify(x.error))
@@ -86,12 +95,12 @@ export class CodexMux {
           r.model !== e.model
         )
           return this.finish(c, prepareFailure(Error('Codex session mismatch')))
-        if (
-          r.approvalPolicy !== 'never' ||
-          !(j.workspace.writer
+        const sandboxOk = outerDarwinSeatbelt
+          ? r.sandbox?.type === 'dangerFullAccess'
+          : j.workspace.writer
             ? r.sandbox?.type === 'workspaceWrite' && r.sandbox.networkAccess !== true
-            : readerSandboxMatches(r))
-        )
+            : readerSandboxMatches(r)
+        if (r.approvalPolicy !== 'never' || !sandboxOk)
           return this.finish(c, prepareFailure(Error('Codex policy mismatch')))
         this.threads.set(sid, c)
         c.thread = sid
