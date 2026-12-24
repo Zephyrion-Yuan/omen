@@ -33,7 +33,7 @@ function setup() {
     c: source('astra', 4, 'two', 3),
   }
   c.repos.demo = {
-    path: '/tmp',
+    path: realpathSync(tmpdir()),
     network: false,
     sources: ['a', 'b', 'c'],
     write: true,
