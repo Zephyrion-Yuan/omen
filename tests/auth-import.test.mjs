@@ -957,14 +957,20 @@ test('auth import macOS Keychain (agy): decodes raw JSON, go-keyring-base64, hex
     })
     assert.equal(res.importedFromKeychain, true)
     assert.ok(res.importedFiles.includes('.gemini/antigravity-cli/antigravity-oauth-token-unified'))
+    assert.ok(res.importedFiles.includes('.gemini/antigravity-cli/antigravity-oauth-token-unified-session'))
     assert.equal(res.skippedMissing.includes('.gemini/antigravity-cli/antigravity-oauth-token-unified'), false)
+    assert.equal(res.skippedMissing.includes('.gemini/antigravity-cli/antigravity-oauth-token-unified-session'), false)
     const destRoot = profileHome(sharedScope, kcId)
     const tokenDest = join(destRoot, '.gemini/antigravity-cli/antigravity-oauth-token-unified')
+    const sessionDest = join(destRoot, '.gemini/antigravity-cli/antigravity-oauth-token-unified-session')
     assert.equal(lstatSync(tokenDest).mode & 0o777, 0o600)
+    assert.equal(lstatSync(sessionDest).mode & 0o777, 0o600)
+    assert.equal(lstatSync(sessionDest).size, 0)
     assert.deepEqual(JSON.parse(readFileSync(tokenDest, 'utf8')), sampleObj)
     const proj = await projectProfile(sharedScope, kcId)
     try {
       assert.ok(proj.files.some((f) => f.relative === '.gemini/antigravity-cli/antigravity-oauth-token-unified'))
+      assert.ok(proj.files.some((f) => f.relative === '.gemini/antigravity-cli/antigravity-oauth-token-unified-session'))
     } finally {
       proj.close()
     }

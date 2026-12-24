@@ -738,6 +738,7 @@ const DARWIN_SECURITY_BIN = '/usr/bin/security'
 const DARWIN_AGY_KEYCHAIN_SERVICE = 'gemini'
 const DARWIN_AGY_KEYCHAIN_ACCOUNT = 'antigravity-unified'
 const AGY_UNIFIED_TOKEN_REL = '.gemini/antigravity-cli/antigravity-oauth-token-unified'
+const AGY_UNIFIED_SESSION_REL = '.gemini/antigravity-cli/antigravity-oauth-token-unified-session'
 const GO_KEYRING_B64_PREFIX = 'go-keyring-base64:'
 const utf8Fatal = new TextDecoder('utf-8', { fatal: true })
 
@@ -1214,6 +1215,14 @@ export async function importProfile(
             plannedWrites.push({ rel: AGY_UNIFIED_TOKEN_REL, data: kc.data })
             const skipIdx = skippedMissing.indexOf(AGY_UNIFIED_TOKEN_REL)
             if (skipIdx >= 0) skippedMissing.splice(skipIdx, 1)
+            // macOS Keychain mode does not write the file-based session marker on disk,
+            // whereas `agy` under file-based storage (`SSH_CONNECTION`) requires this
+            // 0-byte companion marker to recognize the imported unified token as signed in.
+            if (!plannedWrites.some((w) => w.rel === AGY_UNIFIED_SESSION_REL)) {
+              plannedWrites.push({ rel: AGY_UNIFIED_SESSION_REL, data: Buffer.alloc(0) })
+              const sessSkipIdx = skippedMissing.indexOf(AGY_UNIFIED_SESSION_REL)
+              if (sessSkipIdx >= 0) skippedMissing.splice(sessSkipIdx, 1)
+            }
             hasCredentialArtifact = true
             importedFromKeychain = true
           } else if (kc.kind === 'locked' || kc.kind === 'error') {
