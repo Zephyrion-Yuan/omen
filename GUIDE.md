@@ -1,0 +1,659 @@
+# Omen 完整使用与运维手册（GUIDE）
+
+本手册面向 **Omen 3.0.1** 的日常使用者、团队维护者与高级运维人员，涵盖从零部署、跨平台（Linux / 容器 / macOS 远程）接入、模型路由、账号安全、多写手并行合入到故障恢复的全部操作细节。
+
+> 想先快速了解核心能力与实测性能，请先阅读 [README.md](./README.md)；想查阅底层架构改造与百路验收原始数据，请查看 [AUDIT.md](./AUDIT.md)。
+
+## 目录
+
+1. [安装与部署](#1-安装与部署)
+2. [模型发现、逻辑池与智能路由](#2-模型发现逻辑池与智能路由)
+3. [认证管理、账号隔离与代理配置](#3-认证管理账号隔离与代理配置)
+4. [仓库授权与自动授权](#4-仓库授权与自动授权)
+5. [五大 MCP 工具与工作流实战](#5-五大-mcp-工具与工作流实战)
+6. [多写手并行开发、自动验证与安全合入](#6-多写手并行开发自动验证与安全合入)
+7. [并发控制、内存准入、配额与费用预算](#7-并发控制内存准入配额与费用预算)
+8. [可观测性、垃圾回收与故障恢复](#8-可观测性垃圾回收与故障恢复)
+9. [开发构建与全套自动化验收](#9-开发构建与全套自动化验收)
+
+---
+
+## 1. 安装与部署
+
+### 1.1 Linux 主机标准部署（推荐：`systemd` 用户服务）
+
+系统要求：
+- Linux（内核支持 unprivileged user namespaces / `bubblewrap`、`cgroup v2`）
+- Node.js `22.13+`、`24.x` 或 `26.x`（Node 路径取自 `process.execPath`）
+- 必需系统命令：`bwrap`、`flock`、`git`、`diff`、`systemd-run`
+- 底层引擎按需安装：`codex`、`opencode`、`agy`
+
+```bash
+git clone https://github.com/Zephyrion-Yuan/omen.git
+cd omen
+npm ci --ignore-scripts
+npm run build
+
+# 链接全局命令入口
+mkdir -p ~/.local/bin
+ln -sf "$PWD/dist/cli.js" ~/.local/bin/omen
+ln -sf "$PWD/dist/daemon.js" ~/.local/bin/omend
+ln -sf "$PWD/dist/mcp.js" ~/.local/bin/omen-mcp
+
+# 发现本机模型并注册、启用 systemd 用户服务 omend.service
+omen init
+omen doctor
+```
+
+关键目录与文件（全部与代码仓解耦，绝不提交进 Git）：
+- **用户配置**：`${XDG_CONFIG_HOME:-~/.config}/omen/models.jsonc`（以及 `proxy.env`，权限 `0600`）
+- **运行状态与数据库**：`${XDG_STATE_HOME:-~/.local/state}/omen/`（含 `omen.db`、`omend.sock`、`admin.sock`、`accounts/`、`runs/`）
+- **同一用户、同一个状态目录只能运行一个 `omend` 实例**。升级或更换安装目录前请确认无在途任务，随后在新位置执行 `omen init --offline` 并重启服务：
+
+```bash
+omen init --offline
+systemctl --user restart omend.service
+```
+
+> 若希望仅在前台调试、不安装 systemd 服务，可执行：`omen init --offline --no-service && omend`。
+
+### 1.2 无 systemd 的 Linux 容器部署
+
+在没有 `systemd` 的容器环境中，可显式启用进程组监管模式：
+
+```bash
+OMEN_SUPERVISION=process omend
+```
+
+注意事项：
+- 容器仍需允许 `bwrap` 创建用户与挂载命名空间；否则无法本地执行沙箱任务。
+- 进程组模式无法像 `cgroup v2` 一样对主动脱离进程组的后代实施硬内存限制，高敏 Writer 仍推荐使用带 `systemd` + `cgroup v2` 的宿主机。
+
+### 1.3 macOS 与受限容器远程接入
+
+Omen 3.0 的沙箱执行守护进程 `omend` 仅支持 Linux（无 macOS 原生沙箱 Writer）。macOS 或受限容器可通过 **SSH Unix Socket 转发**无感接入远端 Linux 执行机：
+
+1. **在 macOS 上仅安装客户端代码（无需启动 `omend`）**：
+
+```bash
+git clone https://github.com/Zephyrion-Yuan/omen.git ~/.local/lib/omen
+cd ~/.local/lib/omen
+npm ci --ignore-scripts
+npm run build
+mkdir -p ~/.local/bin
+ln -sf "$PWD/dist/cli.js" ~/.local/bin/omen
+ln -sf "$PWD/dist/mcp.js" ~/.local/bin/omen-mcp
+```
+
+2. **创建本地私有目录并转发 Linux 执行机的普通 `omend.sock`**：
+
+```bash
+mkdir -p -m 700 ~/.local/state/omen
+rm -f ~/.local/state/omen/omend.sock
+ssh -NT -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 \
+  -L "$HOME/.local/state/omen/omend.sock:/home/<linux-user>/.local/state/omen/omend.sock" \
+  <linux-host>
+```
+
+> **安全红线**：**只转发普通 `omend.sock`，绝不要转发 `admin.sock`**！服务端按监听入口区分管理权限，所有模型启停、仓库授权等管理操作都在 Linux 执行机本地完成。
+
+3. **在 macOS 的 MCP 客户端中配置 `omen-mcp` 并指定 `OMEN_SOCKET`**：
+
+```json
+{
+  "mcpServers": {
+    "omen": {
+      "command": "/Users/<mac-user>/.local/bin/omen-mcp",
+      "args": [],
+      "env": {
+        "OMEN_SOCKET": "/Users/<mac-user>/.local/state/omen/omend.sock"
+      }
+    }
+  }
+}
+```
+
+4. **使用说明**：
+   - CLI 与 MCP 的 `run`、`wait`、`read`、`roster`、`control` 均原生支持 `OMEN_SOCKET`；
+   - 转发模式下客户端不会发送 macOS 本机 `cwd`，传入的 `repo` 路径或 ID、工具链、认证凭据和代码执行均以 **Linux 执行机** 为准。
+
+### 1.4 MCP 客户端接入与技能安装
+
+标准本地 MCP 配置（stdio 模式，需使用绝对路径）：
+
+```json
+{
+  "mcpServers": {
+    "omen": {
+      "command": "/absolute/path/to/omen-mcp",
+      "args": []
+    }
+  }
+}
+```
+
+- MCP 进程只是轻量级请求转发层，客户端断开连接**不会**中止已提交的后台任务；
+- MCP 客户端、CLI 与守护进程必须使用一致的 `XDG_CONFIG_HOME` / `XDG_STATE_HOME`；
+- 仓库自带 `squad-omen`、`swarm-omen`、`roster-omen`、`pinitial` 四个 `SKILL.md`，可按需软链到各 Agent 的全局技能目录（如 `~/.gemini/skills/`、`~/.codex/skills/`、`~/.claude/skills/`、`~/.config/opencode/skills/`），指导主 Agent 始终通过 Omen 派发多模型任务而非直接裸调子 CLI。
+
+---
+
+## 2. 模型发现、逻辑池与智能路由
+
+### 2.1 模型发现与日常维护命令
+
+```bash
+omen models sync      # 发现 Codex / OpenCode / Agy 模型并刷新未启用的旧默认值（保留所有已启用自定义）
+omen models table     # 只读表格：查看源 ID、池名、优先级、并发上限、剩余额度、成功率与延迟
+omen models           # 启动交互式 TUI 编辑器
+omen models validate  # 校验 models.jsonc 语法与约束
+```
+
+发现机制：
+- **Codex**：优先通过 `codex app-server --stdio` 调 `model/list`，失败时回退本地 `models_cache.json`；
+- **OpenCode**：优先通过 `opencode api model.list`，空目录回退 `opencode models`；
+- **Agy**：无头模式执行 `agy models`（自动剥离桌面 `DISPLAY`/`WAYLAND_DISPLAY`/`DBUS_SESSION_BUS_ADDRESS` 与 `BROWSER`）。
+- 已知模型族自动归类到内置逻辑池与等级（`tier 1–4`），未知新模型默认放入 `unclassified`，由操作员审核分类后再启用。
+
+### 2.2 交互式编辑器与常用配置命令
+
+在 `omen models` 交互界面中：
+- 输入**编号**：切换该源的启用/禁用状态
+- `p <行号> <优先级>`：修改优先级（数字越小越优先，例如 `p 5 0`）
+- `c <角色> <池1> <池2> ...`：修改角色替代链（例如 `c core_coder sol sonnet astra`）
+- `/关键词` 过滤列表、`/` 清除过滤、`r` 刷新、`s` 保存、`q` 放弃
+
+命令行直接配置（`SOURCE` 为完整源 ID，推荐使用 `provider/model` 格式）：
+
+```bash
+omen models configure SOURCE '{"tier":3,"caps":["read","code","reason"],"groups":["shared-subscription"],"effort":"high"}'
+omen models add SOURCE sol
+omen models enable SOURCE
+omen models disable SOURCE
+omen models prefer SOURCE                 # 将该源设为同池 priority=0 首选
+omen models chain core_coder sol astra    # 修改角色默认池链
+```
+
+### 2.3 路由与排序规则
+
+- **模型选择优先级**：节点级 `nodes[i].model` → 运行级 `model` → 会话/请求级 `overrides` → `profile` → 角色默认 `chain`。
+- **逻辑池 vs 精确源 ID**：
+  - 传入逻辑池（如 `"model": "flash"`）：在该池所有符合仓库授权、能力标签、健康状态与预算的启用源中择优；首选源满载、限流或退避时自动在同池溢出；
+  - 传入精确源 ID（如 `"model": "provider-a/deepseek-v4.1-flash"`）：强锁定该源，等待、失败或被撤权都不会自动切到其他供应商；若源 ID 与池名同名，源 ID 优先；
+  - 省略 `model`：遵循角色链、最低等级（`tier`）、能力标签（`caps`）、上下文长度与**接续不降级**规则。
+- **同池严格可传递排序**（与注册顺序无关）：
+  1. `priority` 升序（越小越优先，例如设置首选源 `0`、备选源 `10`、兜底源 `20`）
+  2. 新鲜剩余额度降序（`remaining` 越高越先用）
+  3. 最近最多 100 次可归因执行的平滑成功率（按 10% 分桶）
+  4. SQLite `source_latency` 记录的真实模型文本 TTFT EWMA 延迟升序
+  5. 精确成功率与源 ID 字典序打破平局
+
+---
+
+## 3. 认证管理、账号隔离与代理配置
+
+### 3.1 共享账号（`shared`）与隔离账号（`isolated`）
+
+默认 `accountScope: "shared"`，所有信任域内的项目共享同一套 Omen 专用认证目录：
+- 路径：`${XDG_STATE_HOME:-~/.local/state}/omen/accounts/shared/<engine>/<account>`（默认账号名 `default`）。
+- 可通过 `omen models configure SOURCE '{"account":"team2"}'` 为同引擎切分多个具名账号。
+- 对高敏或互不信任的仓库，授权时加 `--isolated`：
+
+```bash
+omen repo restricted /path/to/secret-repo --network --isolated
+omen auth login restricted codex/gpt-6.3-astra
+```
+
+### 3.2 一键导入宿主登录态、交互式登录、核验与刷新
+
+#### 方式 A：从宿主机安全导入现有登录态（推荐：`omen auth import`）
+
+如果你本机已经在宿主机终端里登录好了 `codex`、`opencode`（含自定义 HTTP/本地回环 API Provider）或 `agy`，无需手动拷贝文件，直接用 `omen auth import` 一键同步到 Omen 隔离目录：
+
+```bash
+# 一键扫描并导入本机已存在的 codex / opencode / agy 登录态（未登录的引擎自动跳过并回报）
+omen auth import all
+
+# 按引擎单独导入（默认导入到 shared/default，自动校验并通知 omend 重新开放调度）
+omen auth import codex
+omen auth import opencode
+omen auth import agy
+
+# 最小权限：仅导入 OpenCode 中的某一个 Provider（增量合并，不影响已导入的其他 Provider）
+omen auth import opencode <provider-name>
+
+# 导入到具名账号、隔离仓库，或从指定备份 HOME 导入（支持 --offline 离线核验）
+omen auth import codex --account team2
+omen auth import restricted codex/gpt-6.3-astra
+omen auth import opencode --from /path/to/backup-home --offline
+```
+
+`omen auth import` 内置严格的 **Fail-Closed 安全与清洗机制**（切勿用 `cp` 直接拷贝宿主文件）：
+- **严格白名单**：只导入引擎运行必需的凭据与配置文件，**绝不拷贝** `brain/`、`conversations/`、`history.jsonl`、`sessions/`、`shell_snapshots/` 等私人聊天记录或任意其他目录；
+- **OpenCode 深度清洗**：自动剔除宿主 `opencode.json` 中的 `mcp`/`plugin`/`instructions` 等非认证区块；对 `opencode.db` 执行 SQLite 一致性备份，清空全部历史会话表、Blob 表、`env_secret` 与已停用（`active=0`）历史密钥，执行 `VACUUM` 彻底清除空闲页字节残留，并校验完整表结构兼容性；
+- **增量轮换无残留**：按单个 Provider 轮换密钥时，自动清理被更高优先级容器或旧 `auth.json` 遮蔽的陈旧密钥，防止出口代理继续命中旧 Key；
+- **防误擦与原子回滚**：仅含配置文件（如只有 `config.toml` 或只有 `baseURL`、无实际凭据）的目录会被拒绝而不会擦除既有登录态；拒绝符号链接、硬链接、非本用户属主、超 8 MiB 文件及自导入；提交前对所有受影响目标做同文件系统原子备份，中途遇任何 I/O 或磁盘满错误均可零新空间回滚且绝不误清已有认证冷却。
+
+#### 方式 B：沙箱内全新交互式登录、核验与刷新
+
+```bash
+omen auth status                            # 核验三引擎默认共享账号（Agy 默认在线核验）
+omen auth status --offline                  # 全离线核验
+omen auth status codex                      # 检查指定引擎
+omen auth status opencode google-ai-plan    # 检查指定 OpenCode Provider
+omen auth status REPO SOURCE                # 检查特定仓库的授权源
+
+omen auth path codex                        # 查看专用凭据目录路径
+omen auth login codex                       # 在独立无项目挂载沙箱内交互式登录
+omen auth login codex --account team2       # 登录具名账号
+omen auth login opencode <provider>
+omen auth login agy
+omen auth refresh codex                     # 刷新 OpenAI 托管 ChatGPT 登录令牌
+```
+
+| 引擎 | 核验命令 | 返回含义 |
+|---|---|---|
+| Codex | 断网运行 `codex login status` | `signed_in` 表示识别到本地有效登录 |
+| OpenCode | 断网运行 `opencode auth list --standalone --format json` | `configured` 表示存在集成凭据；空数组为 `signed_out` |
+| Agy | 默认联网运行 `agy login --status`（`--offline` 时断网） | `signed_in` 表示核验成功；离线或超时返回 `unverified` |
+
+安全设计：
+- 凭据在 `projection-cache` 中按“账号 + 授权代次”保存为只读投影（目录 `0700`、文件 `0400`），任务沙箱绝不把修改后的认证文件回写到主账号目录；
+- **OpenCode HTTP / 本地回环 API Key 脱敏**：投影进沙箱的 `opencode.json` / `auth.json` / `opencode.db` 会将真实 API Key 替换为 `omen-proxy-injected`（并清除历史停用密钥与其他无关 Provider 的密钥），由宿主机 `EgressProxy` 按目标主机端口动态注入真实请求头。
+
+### 3.3 代理配置与 `proxy.env`
+
+- 在线任务、原生额度探测、登录管理和 Agy 在线核验仅传递 `http_proxy`、`https_proxy`、`all_proxy`、`no_proxy` 及对应大写变量，并自动在排除列表中合并 `127.0.0.1,localhost,::1`。
+- 离线任务、验证命令、Codex/OpenCode 状态检查不传递任何代理变量。
+- 运行 `omen init` 时，当前环境的合规代理变量会写入 `~/.config/omen/proxy.env`（权限 `0600`），由 `omend.service` 的 `EnvironmentFile=` 加载。修改宿主机代理端口后，在无在途任务时重新执行 `omen init --offline && systemctl --user restart omend.service` 即可生效。
+- **切勿在代理 URL 中嵌入长期明文密码**。
+
+---
+
+## 4. 仓库授权与自动授权
+
+### 4.1 单仓库注册与权限检查
+
+```bash
+# 查看所有已授权仓库 / 单个仓库
+omen repo
+omen repo demo
+
+# 首次注册（省略源列表默认授予 sources: "*"，覆盖所有已启用源）
+omen repo demo "$PWD" --network --write
+
+# 显式限定特定源、验证命令、额外依赖目录和只读工具链目录
+omen repo project2 "$PWD" codex/gpt-6.3-astra \
+  --network --write \
+  --tool-dir "$HOME/.local/bin" \
+  --deps vendor \
+  --verify python3 -m pytest -q
+
+# 为已有只读仓库补充写权限（保留原有路径、源池与网络范围）
+omen repo demo --write
+
+# 仅允许特定任务调用 Agy 云端搜索工具（默认 web=false 显式拒绝）
+omen repo research "$PWD" --network --web
+```
+
+只读预检授权（不创建任务、不消耗额度）：
+
+```bash
+omen roster '{"op":"check","repo":"demo","access":"rw"}'
+```
+
+### 4.2 按工作空间根目录自动授权
+
+若你的个人项目集中在同一个父目录下（如 `$HOME/repos`），可开启自动授权免去逐个注册：
+
+```bash
+# 允许该根目录下的项目联网并创建隔离 Writer（默认 sources: "*"）
+omen auto "$HOME/repos" --network --write
+
+# 查看当前自动授权规则 / 定位当前目录对应仓库
+omen auto
+omen repo current
+
+# 关闭自动授权并撤回所有自动登记项（手工注册的仓库不受影响）
+omen auto off
+```
+
+规则细节：
+- 允许将 `$HOME` 设为根目录，但 `$HOME` 本身、隐藏目录、依赖和构建缓存绝不会被自动识别为项目；
+- 默认仅匹配调用者的真实工作目录或其 Git 根目录；追加 `--by-name` 时支持按唯一短名匹配（Git 项目名，或含 `.gitignore`/`package.json`/`pyproject.toml`/`Cargo.toml`/`go.mod` 的目录）；
+- 手工只读授权始终优先于自动读写规则；预检（`check`）不会自动创建登记项，首次实际 `run` 时才落盘。
+
+### 4.3 Grant 与 Facts 分离机制
+
+- **Grant** 仅记录你的授权意图（`path`、`write`、`network`、`web`、`sources` 及可选显式 `--verify`/`--tool-dir`/`--deps`/`--egress-host`）。
+- **Facts**（Git 状态、Writer 类型、项目依赖目录 `.venv`/`node_modules`、工具链路径、自动推断的验证命令）在每次 attempt 准入时**按实时仓库状态现算**，不写入安全指纹：
+  - 仓库新长出 `node_modules` 或 `package.json` 不会导致在途写手被误判“授权变更”而中断；
+  - 派发前 `intent()` 会在 1 ms 内预检验证命令可达性，缺失时立即报 `VERIFY_UNAVAILABLE`。
+
+---
+
+## 5. 五大 MCP 工具与工作流实战
+
+所有 MCP 工具均有对应的等价 CLI 命令（`omen run|wait|read|control|roster '<JSON>'`，也支持 `-` 从 stdin 读 JSON）。
+
+### 5.1 幂等提交与断线恢复原则
+
+- 为每个逻辑请求生成**唯一且稳定的 `key`**；
+- 若调用中途超时、断线或不确定是否提交成功，**先用原 `key` 调 `omen_wait`** 查询，不要直接换新 `key` 重复提交：
+
+```json
+{"key": "pr-audit-20261224-01"}
+```
+
+### 5.2 `omen_run`：单任务、内置工作流与自定义 DAG
+
+支持 4 种内置 `workflow`：
+- `single`（默认）：单节点执行
+- `review4`：4 视角并发只读审查
+- `implement-audit`：1 个 Writer（`rw`）+ 2 个依赖该 Writer 工作区的独立只读审查节点
+- `plan`：先由 `coordinator` 规划有界子图，Omen 自动调度各节点并运行 `coordinator_review`（可批准、阻塞或指定原任务在原工作树内修复，默认最多修复 2 轮）
+
+**示例 1：锁定具体模型的单节点审查**
+
+```json
+{
+  "key": "audit-auth-01",
+  "repo": "/abs/path/to/repo",
+  "role": "strict_auditor",
+  "model": "codex/gpt-6.3-astra",
+  "access": "ro",
+  "goal": "审查 src/auth/ 中的会话过期与并发竞争风险，给出具体文件与行号。",
+  "waitMs": 30000
+}
+```
+
+**示例 2：自定义多节点并行开发 + 独立复核 DAG**
+
+```json
+{
+  "key": "feat-parser-01",
+  "repo": "/abs/path/to/repo",
+  "access": "rw",
+  "model": "flash",
+  "goal": "补齐解析器边界测试与错误处理，并由高阶模型独立复核",
+  "nodes": [
+    {
+      "id": "impl_lexer",
+      "role": "core_coder",
+      "access": "rw",
+      "verify": ["npm", "test", "--", "tests/lexer.test.mjs"],
+      "goal": "只修改 src/lexer.ts 与 tests/lexer.test.mjs，补齐空输入与多字节边界测试"
+    },
+    {
+      "id": "impl_parser",
+      "role": "core_coder",
+      "access": "rw",
+      "verify": ["npm", "test", "--", "tests/parser.test.mjs"],
+      "goal": "只修改 src/parser.ts 与 tests/parser.test.mjs，修复嵌套括号报错定位"
+    },
+    {
+      "id": "audit_lexer",
+      "role": "strict_auditor",
+      "model": "astra",
+      "deps": ["impl_lexer"],
+      "goal": "审查 impl_lexer 的改动与测试覆盖率"
+    }
+  ]
+}
+```
+
+> **提示**：独立并行 Writer 之间不会自动合并；请按文件/模块切分职责避免冲突，最后通过 `omen_control(op: "integrate")` 一次性合并与全量验证。只读审查节点一次只应依赖单一 Writer 的工作树。
+
+### 5.3 `omen_wait`：长等待与 MCP 心跳
+
+```json
+{"run": "<RUN_ID>", "after": 0, "mode": "all", "ms": 60000}
+```
+
+- 不传 `run` 与 `key` 时列出近期运行；
+- 运行中会返回 `next: { after, ms }` 推荐下次游标与等待时长；
+- MCP 请求携带 `_meta.progressToken` 时支持最长 **600 秒**单次等待，每 **20 秒**推送一次 `notifications/progress` 心跳防客户端超时（无 `progressToken` 时上限 120 秒）；
+- 等待超时不会取消后台任务，继续用新的 `after` 轮询即可。
+
+### 5.4 `omen_read`：按需分页读取证据
+
+```json
+{"ref": "<ATTEMPT_REF>", "part": "answer", "tokens": 800}
+{"ref": "<RUN_ID>", "task": "impl_lexer", "part": "diff", "cursor": 0, "tokens": 1200}
+```
+
+可选 `part`：
+- `answer`：提炼后的最终回复（与多轮过程旁白分离，极省主会话上下文）
+- `transcript`：完整多轮思考与执行过程
+- `diff` / `changes` / `staged` / `checkpoint`：写手的文件变更预览、清单与 CAS 冻结快照
+- `verify`：自动验证命令的退出码与输出
+- `events` / `operations` / `stderr` / `result`：事件流、工具调用审计日志、错误输出与终态摘要
+
+### 5.5 `omen_control` 与 `omen_roster`
+
+- **`omen_control`**（必须传入当前 `epoch`）：
+  - `pause` / `resume`：暂停或恢复新增节点调度
+  - `cancel`：取消整个运行并终止在途尝试
+  - `retry`：手动重试失败或受阻节点
+  - `adopt`：接管运行并递增控制 `epoch`
+  - `integrate`：执行多写手零副作用合并预检与全量验证（可选 `merge: true`）
+  - `accept`：确认验收通过并释放运行租约
+- **`omen_roster`**：
+  - `list` / `check` / `show` / `resolve`：只读查询授权与路由解析
+  - `scope: "session"` 下的 `bind` / `chain`：仅在当前 MCP 连接内收窄角色候选池（如限制某会话只用 `astra`）
+  - 持久配置修改（`enable`/`disable`/`prefer`/`sync`/`add`/`remove`）默认仅允许本机管理 CLI 执行；若需允许 MCP 修改，须在配置显式启用 `manageFromMcp: true` 并携带最新 `rev`。
+
+### 5.6 只读任务冷续接（`resume`）
+
+只读任务会在后台独立线程异步归档原生会话（Codex rollout / Agy conversation / OpenCode session export，单份上限 64 MiB），不阻塞主结果返回。紧接着对同一项目、同角色、同源提交 `omen_run` 并传入 `resume: "<TASK_ID>"` 时，Omen 会自动等待归档落盘并在新沙箱里无损续接对话上下文。
+
+---
+
+## 6. 多写手并行开发、自动验证与安全合入
+
+### 6.1 不同目录状态的隔离策略
+
+| 仓库状态 | 只读 Reader | 获准的写手 Writer |
+|---|---|---|
+| `VALID`（有有效 HEAD 提交的 Git 仓） | 私有只读 Git 投影（不暴露 `.git/config` 与可写 refs） | 独占 `linked worktree` + 独立分支 `omen/<task-id>` |
+| `UNBORN`（刚 `git init` 尚无提交） | 隐藏 Git 元数据后只读 | 隔离副本（保留原 Git 元数据） |
+| `NONE`（普通非 Git 目录） | 只读 | 隔离副本 |
+| `BROKEN`（Git 元数据损坏） | 屏蔽异常元数据后只读 | 拒绝写入，修复 Git 后重试 |
+
+### 6.2 自动验证与依赖/缓存注入
+
+- 未显式指定 `--verify` 时，Omen 按项目文件自动识别 `npm`、`pnpm`、`yarn`、`cargo`、`go`、`pytest`；若均不匹配，Git 工作树运行 `git diff --check HEAD`，隔离副本执行文件完整性检查。
+- 节点级 `node.verify` 仅允许**严格收窄**仓库的验证命令（如 `["npm", "test", "--", "tests/foo.test.mjs"]`），拒绝任何 shell 元字符与越权参数。
+- 沙箱自动识别 `.venv`、`venv`、`node_modules` 及注册时的 `VIRTUAL_ENV`、`CONDA_PREFIX`、`NVM_BIN`，并按 lockfile/清单按需投影 `uv`/`bun`/`pnpm`/`cargo`/`go`/`node` 工具链（只读挂载），同时在 `/tmp/omen-cache`、`/tmp/target`、`/tmp/pip-cache` 提供独立可写缓存，并对已存在的 `node_modules/.cache`、`.vite` 叠加临时可写层。
+- 验证全程在**完全断网**的冻结工作区内运行；若验证前后受管源文件发生非预期改变，自动暂停并要求人工核对。
+
+### 6.3 Git 多写手一键安全合入（`integrate`）
+
+当包含一个或多个 Git Writer 的运行全部成功时，执行：
+
+```bash
+# 通过 CLI（或在 MCP 中调用 omen_control(op: "integrate")）
+omen integrate <RUN_ID>
+
+# 仅当你希望同时快进合并到当前分支（要求主工作区完全干净且可 fast-forward）
+omen integrate <RUN_ID> --merge
+```
+
+`integrate` 的内部保障流程：
+1. **CAS 冻结校验**：直接基于各 Writer 验收通过的冻结 CAS checkpoint 构建预期树，防止写手后置篡改或隐藏文件绕过；
+2. **零副作用冲突预检**：使用 `git merge-tree --write-tree` 在内存中预检多写手树合并是否冲突，完全不改动你的工作区与索引；
+3. **合并树全量验证**：在只读冻结的合并候选树上执行一次完整的仓库级验证命令；
+4. **原子推进分支**：验证通过后推进 `omen/run-<id>` 分支；只有显式传入 `--merge` 且主分支干净可快进时，才将成果推进到你的当前分支。
+
+### 6.4 普通目录 / 隔离副本手动回写（`apply`）
+
+隔离副本上限为 20,000 个条目、单文件 128 MiB、总受管内容 512 MiB（自动排除 `.git`、`node_modules`、`.venv`、`target`、`build`、`dist` 等）。审查通过后按任务逐个回写：
+
+```bash
+omen read '{"ref":"<ATTEMPT>","part":"changes"}'
+omen read '{"ref":"<ATTEMPT>","part":"diff"}'
+omen apply <TASK_ID>
+omen control '{"op":"accept","target":"<RUN_ID>","epoch":1,"key":"accept-01"}'
+```
+
+`apply` 会校验源基线与验证摘要，遇冲突保留双方内容绝不静默覆盖；若跳过 `apply` 直接 `accept`，则只释放资源不回写源文件。
+
+---
+
+## 7. 并发控制、内存准入、配额与费用预算
+
+### 7.1 并发与内存准入默认值（`models.jsonc`）
+
+新建配置使用以下默认值（已有配置的显式自定义会被保留）：
+
+```json
+{
+  "capacity": 128,
+  "maxNodes": 128,
+  "perRun": 512,
+  "admission": {
+    "hostReserveMiB": 4096,
+    "workerBudgetMiB": 6144,
+    "maxColdStarts": 4,
+    "maxWriters": 3,
+    "maxVerifiers": 2,
+    "maxIdleHosts": 4,
+    "maxMux": { "codex": 8, "opencode": 8, "agy": 1 },
+    "codexSessionMiB": 12,
+    "opencodeSessionMiB": 16,
+    "initialWindow": 4,
+    "codexMiB": 384,
+    "opencodeMiB": 640,
+    "agyMiB": 512,
+    "writerMiB": 1536
+  }
+}
+```
+
+关键机制：
+- **双轨内存准入**：实时读取 `/proc/meminfo` 的 `MemAvailable`，扣除 `hostReserveMiB` 与在途未驻留预留量；总占用统计活跃/准备/空闲进程在“预留估算”与“cgroup 实际占用”之间的较大值，不足时优雅排队而非 OOM 崩盘。
+- **硬件级上限**：`systemd` 监管下每个 Host 单元自动绑定 `MemoryMax` 与 `MemorySwapMax=0`（禁止把重型编译挤进 swap 拖垮整机）。跑大型 Rust/C++ 编译时可按项目实测调高 `writerMiB` 与 `workerBudgetMiB`。
+- **同域进程复用（`maxMux`）**：Codex 与 OpenCode 同域只读会话支持单进程多路复用（默认 8 路，可配 `1–16`），空闲默认保活 `warmMs: 30000`；Agy、Writer、显式 `resume` 与依赖上游工作树的审查节点始终独占 Host。
+- **AIMD 动态限流窗口**：每个联网源与上游账号维护独立 AIMD 窗口（初始宽度 `4`），稳定完成一窗则 `+1`，遇 HTTP 429 或过载立即减半并尊重 `Retry-After`（默认退避 3 秒），到期先放单路探针恢复。
+
+### 7.2 额度策略（`quota`）
+
+每个模型源支持三种 `quota` 模式（默认 `passive`）：
+- `passive`：根据真实执行反馈与限流响应动态更新；
+- `native`：每分钟在授权网络与专用账号下探测 Codex 或 Agy 官方额度窗口（可用 `quotaBucket` 指定目标桶 ID），未知或过期快照不会盲目放行；
+- `manual`：适配无标准额度 API 的供应商，通过 `omen usage set REPO SOURCE PERCENT` 写入 5 分钟有效的剩余百分比快照。
+- 共享同一订阅额度的多个源应配置相同的 `groups` 数组，以便故障与限流联动熔断。
+
+### 7.3 微美元预算与计费核销（`money` / `pricing`）
+
+除了默认调度单位（`daily`、`perRun`、`perTask`），还可按**整数微美元**（`1 USD = 1,000,000`）配置严格费用预算（单价为每百万 token 微美元）：
+
+```json
+{
+  "money": {
+    "daily": 5000000,
+    "perRun": 2000000,
+    "perTask": 1000000,
+    "maxUpgradeRatio": 2
+  }
+}
+```
+
+```json
+{
+  "pricing": {
+    "version": "custom-2026",
+    "reserve": 250000,
+    "input": 1000000,
+    "output": 3000000,
+    "cached": 100000,
+    "daily": 5000000
+  }
+}
+```
+
+准入前原子预留 `reserve`，完成后按 Provider 回报费用或 usage 自动结算；若缺少计量或实际费用超预留，系统会暂停该源保护账单，核实后执行 `omen receipt <ATTEMPT> <MICRO_USD>` 登记账单再按需 `retry`。
+
+---
+
+## 8. 可观测性、垃圾回收与故障恢复
+
+### 8.1 实时观察命令
+
+```bash
+omen doctor                     # 检查版本、daemon 连接、监管模式与依赖命令
+omen usage                      # 查看内存准入、Host 复用槽位、AIMD 窗口、各源计费与热命中率
+omen usage refresh              # 立即触发后台原生额度刷新
+omen watch <RUN_ID>             # 实时追踪运行事件流
+omen attach <RUN_ID>            # 附着查看运行状态与产物
+omen logs <ATTEMPT> --follow    # 追踪单次尝试的原始原生事件
+```
+
+### 8.2 自动与手动垃圾回收（`omen gc`）
+
+后台每 6 小时自动执行一次安全 GC，也可随时手动触发：
+
+```bash
+omen gc --dry-run               # 预览将被回收的过期工作树、分支、副本、CAS 与失效 socket
+omen gc --ttl-hours 24          # 回收超过 24 小时的已结束运行产物
+omen gc --prune-objects         # 同步清理无引用的孤儿 CAS 对象
+```
+
+GC 内置 `/proc` 开放句柄与 `cwd` 检查、独立 `gc_batches` 状态机以及崩溃恢复回滚，绝不会误删仍在运行或处于 `reconcile` 状态的任务产物。
+
+### 8.3 故障自动换源 vs 人工核对（`reconcile`）
+
+- **自动换源接续**：遇到可归类错误（限流、额度用尽、认证过期、过载）且确认原进程树已退出、工作区检查点一致、无未知外部副作用时，自动切换同池/上位替代源继续执行。认证失败会按“任务 + 账号 + 授权代次”精确排除该失效来源，直到重新登录刷新代次后恢复。
+- **准备失败（`PREPARE_FAILED`）**：尚未把任务交给模型即失败时，立刻释放预算预留，修复条件后手动 `retry` 即可。
+- **结果不确定（`reconcile`）**：若联网命令可能已产生外部副作用或写入状态不明，Omen 会停止在 `reconcile` 并锁定租约，**绝不擅自重放**。本机操作员核查日志与 Git 后，运行：
+
+```bash
+omen reconcile <ATTEMPT> <TASK_ID>
+```
+
+### 8.4 数据库升级与常见报错速查
+
+- 升级 Omen 版本前，先确认无活跃运行、停止旧 `omend.service` 并备份 `~/.local/state/omen/omen.db`；首次启动新版会自动完成 SQLite schema 平滑迁移。
+
+| 常见错误 | 原因与处理方式 |
+|---|---|
+| `REPO_NOT_REGISTERED` | 该目录尚未授权；执行 `omen repo <id> <path> --network [--write]` 或配置 `omen auto` |
+| `REPO_READ_ONLY` | 仓库仅授予只读权限；只读任务传 `access: "ro"`，需要写入则执行 `omen repo <id> --write` |
+| `VERIFY_UNAVAILABLE` | 1 ms 预检发现验证命令在工具链中不可达；检查 `--tool-dir`、`--verify` 或安装对应测试工具 |
+| `VERIFY_DEPENDENCY_COLLISION` | 合并树中的修改路径与自动挂载的只读依赖目录冲突；核对改动文件清单或显式调整 `--deps` |
+| `Invalid session edit` | `omen_roster` 传入了不支持 `scope: "session"` 的编辑操作（如 `prefer`/`enable`）；改用 `omen models ...` CLI 或仅在会话内使用 `chain`/`bind` |
+| `omend disconnected` | 守护进程未运行或 SSH 转发中断；Linux 检查 `systemctl --user status omend.service`，macOS 重建 SSH socket 转发后用原 `key` 调 `omen_wait` |
+
+---
+
+## 9. 开发构建与全套自动化验收
+
+以下所有常规开发、回归、压力与百路并发验收均使用本地回环模拟或隔离目录，**不会提交任何真实云端计费推理**：
+
+```bash
+# 类型检查、构建与 SKILL.md 自动同步
+npm ci --ignore-scripts
+npm run typecheck
+npm run build
+npm run sync:skills
+
+# 单元与系统集成测试（含 3.0.1 崩溃注入与并发 GC 全量回归）
+npm test
+npm run test:system
+OMEN_SYSTEM_TEST=1 OMEN_SUPERVISION=process node --test tests/system.test.mjs
+
+# 真实引擎隔离烟测（Codex / OpenCode / Agy 正反权限核验）
+npm run test:engines
+
+# 调度吞吐与延迟基准测试
+npm run bench
+node tests/dispatch-bench.mjs
+
+# 6400 任务 / 7680 尝试 / 1280 换源综合压力测试
+npm run stress
+
+# 16 路 / 100 路重启接管 / 100 路满载强杀六组原生并发验收（需 >= 7.5 GiB 可用内存）
+npm run test:hosts
+```
+
+> 仅 `tests/subscription.mjs` 会向真实云端订阅发送合成探针请求（可能产生费用），默认未加入任何 `npm run test*` 脚本，仅在显式授权时手工运行。

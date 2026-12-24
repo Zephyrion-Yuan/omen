@@ -1,0 +1,18 @@
+# Local runtime scratch artifacts and Python bytecode caches
+.scratch/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.DS_Store
+
+node_modules/
+dist/
+coverage/
+.omen/
+*.db
+*.db-shm
+*.db-wal
+*.log
+.env
+.env.*
+*.local.jsonc

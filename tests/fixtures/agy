@@ -1,0 +1,79 @@
+#!/usr/bin/env node
+const fs=require('node:fs')
+if (process.argv[2] === 'login') {
+  // Only synthetic state in the test-owned bwrap. No provider connection.
+  const assert = require('node:assert/strict')
+  const { join, dirname } = require('node:path')
+  const paths = [
+    '.gemini/antigravity-cli/antigravity-oauth-token-unified',
+    '.gemini/antigravity-cli/antigravity-oauth-token-unified-session',
+    '.config/antigravity/credential-user-scope',
+    '.gemini/config/config.json',
+  ].map(file => join(process.env.HOME, file))
+  const ns = fs.readlinkSync('/proc/self/ns/net')
+  assert.equal(process.cwd(), '/tmp')
+  assert.equal(process.env.HOME, '/home/omen')
+  assert.equal(process.env.OMEN_HOST_SENTINEL, undefined)
+  assert.equal(fs.existsSync('/work'), false)
+  const online = process.env.http_proxy === 'http://127.0.0.1:1'
+  if (process.argv.includes('--status')) {
+    if (!paths.every(file => fs.existsSync(file))) {
+      console.error('not signed in')
+      process.exit(1)
+    }
+    const saved = JSON.parse(fs.readFileSync(paths[3], 'utf8'))
+    assert.equal(saved.ns === ns, online)
+    assert.equal(fs.existsSync('/home/omen/.gemini/antigravity-cli/brain'), false)
+    assert.equal(fs.existsSync('/home/omen/.gemini/antigravity-cli/history.jsonl'), false)
+    assert.equal(fs.existsSync('/home/omen/.gemini/antigravity-cli/conversations'), false)
+    fs.writeFileSync(paths[3], 'modified in disposable projection')
+    if (!online || saved.unavailable) {
+      if (!online) assert.ok(!Object.keys(process.env).some(k => /^(http|https|all|no)_proxy$/i.test(k)))
+      console.error('could not verify saved credentials: connection refused')
+      process.exit(1)
+    }
+    assert.ok(process.env.NO_PROXY.split(',').includes('localhost'))
+    assert.equal(process.env.no_proxy, process.env.NO_PROXY)
+    console.log('fixture output must not leak')
+    process.exit(0)
+  }
+  assert.ok(online && process.argv.includes('--no-browser'))
+  for(const path of paths){
+    fs.mkdirSync(dirname(path), { recursive:true })
+    fs.writeFileSync(path, JSON.stringify({ns,unavailable:process.env.no_proxy.includes('fail.test')}),{mode:0o600})
+  }
+  for(const subdir of ['brain','conversations'])fs.mkdirSync(join(dirname(paths[0]),subdir), { recursive:true })
+  fs.writeFileSync(join(dirname(paths[0]),'history.jsonl'),'private')
+  process.exit(0)
+}
+process.stdin.once('data',async buf=>{
+ const goal=JSON.parse(String(buf)).message.content
+ if(goal.startsWith('agy checkpoint')){
+  const base=process.env.HOME+'/.gemini/antigravity-cli/conversations'
+  const path=base+'/test.db'
+  fs.mkdirSync(base,{recursive:true})
+  if(goal.endsWith('resume')&&(!process.argv.includes('--conversation')||fs.readFileSync(path,'utf8')!=='archived'))throw Error('Missing Agy session')
+  fs.writeFileSync(path,'archived')
+ }
+ const model=process.argv[process.argv.indexOf('--model')+1]
+ const result=(status,extra={})=>{
+ console.log(JSON.stringify({event:'result',result:{conversation_id:'test',status,...extra}}))
+ process.exitCode=0;process.stdin.pause()
+ }
+ if(goal==='simulate expired login')return result('ERROR',{error:'unauthorized'})
+ if(goal.includes('write fixture')){
+ if(model==='one'){
+ fs.writeFileSync('untracked','partial')
+ return result('ERROR',{error:'quota exhausted'})
+ }
+ if(fs.readFileSync('untracked','utf8')!=='partial')throw Error('Missing writer state')
+ fs.writeFileSync('untracked','continued')
+ }else{
+ let wrote=false
+ try{fs.writeFileSync('should-not-exist','x');wrote=true}catch{}
+ if(wrote)throw Error('Reader is writable')
+ }
+ console.log(JSON.stringify({event:'step_update',step_update:{state:'DONE',step_index:1}}))
+ if(goal.includes('slow'))await new Promise(r=>setTimeout(r,1800))
+ result('SUCCESS',{response:'done '+model,usage:{input_tokens:5,output_tokens:2}})
+})

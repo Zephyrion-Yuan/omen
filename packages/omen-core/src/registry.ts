@@ -1,0 +1,521 @@
+import { inside, repoAllowsSource, toolRoot } from './project.js'
+import { expireGrants, policyRoot } from './auto.js'
+import { normalizeVerify } from './facts.js'
+import { watch, readFileSync, existsSync, realpathSync, statSync } from 'node:fs'
+import { execFile, spawn } from 'node:child_process'
+import { createInterface } from 'node:readline'
+import { promisify } from 'node:util'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
+import { parse, modify, applyEdits, type ParseError } from 'jsonc-parser'
+import {
+  config,
+  endpoint,
+  name,
+  type Config,
+  type Engine,
+  type Roster,
+  type Submit,
+} from './types.js'
+import { configPath, conf, atomic, hash, privateDir, check, err, stable } from './paths.js'
+const exec = promisify(execFile)
+export function initial(): Config {
+  const roles: Config['roles'] = {}
+  const add = (key: string, tier: number, caps: string[], ...chain: string[]) => {
+    roles[key] = { tier, caps, chain, context: 0 }
+  }
+  add('coordinator', 3, ['plan'], 'neon', 'astra')
+  add('core_coder', 3, ['code'], 'sol', 'sonnet', 'astra')
+  add('strict_auditor', 4, ['audit'], 'astra', 'opus')
+  add('scout', 2, ['read'], 'pro', 'carbon', 'hydrogen', 'neon', 'astra')
+  add('bulk_reader', 1, ['read'], 'flash', 'pro')
+  add('quick_runner', 2, ['code'], 'terra', 'carbon', 'hydrogen', 'sol', 'astra')
+  add('algorithm_specialist', 3, ['reason'], 'sol', 'astra')
+  add('documentation_artisan', 2, ['read'], 'neon', 'astra')
+  add('sanitized_auditor', 4, ['audit'], 'opus')
+  return config.parse({ version: 2, sources: {}, roles, repos: {} })
+}
+export function classify(model: string) {
+  const m = model.replace(/-free$/, '')
+  if (/^gpt-[\d.]+-astra$/.test(m)) return ['astra', 4] as const
+  if (/^gpt-[\d.]+-sol$/.test(m)) return ['sol', 3] as const
+  if (/^gpt-[\d.]+-terra$/.test(m)) return ['terra', 2] as const
+  if (/^gemini-[\d.]+-carbon(?:-(?:low|medium|high|xhigh))?$/.test(m)) return ['carbon', 2] as const
+  if (/^gemini-[\d.]+-hydrogen(?:-(?:low|medium|high|xhigh))?$/.test(m))
+    return ['hydrogen', 2] as const
+  if (/^claude-sonnet-[\d-]+(?:-(?:low|medium|high|xhigh))?$/.test(m)) return ['sonnet', 3] as const
+  if (/^gemini-[\d.]+-neon(?:-(?:low|medium|high|xhigh))?$/.test(m)) return ['neon', 3] as const
+  if (/^claude-opus-[\d-]+(?:-(?:low|medium|high|xhigh))?$/.test(m)) return ['opus', 4] as const
+  if (/^deepseek-v[\d.]+-flash$/.test(m)) return ['flash', 1] as const
+  if (/^deepseek-v[\d.]+-pro$/.test(m)) return ['pro', 2] as const
+  return ['unclassified', 0] as const
+}
+export async function codexCatalog() {
+  const child = spawn('codex', ['app-server', '--stdio'], {
+    cwd: homedir(),
+    stdio: ['pipe', 'pipe', 'ignore'],
+    timeout: 10000,
+  })
+  const input = createInterface({ input: child.stdout })
+  const send = (request: unknown) => child.stdin.write(JSON.stringify(request) + '\n')
+  const models: any[] = []
+  child.on('error', () => input.close())
+  child.stdin.on('error', () => {})
+  try {
+    send({
+      id: 1,
+      method: 'initialize',
+      params: { clientInfo: { name: 'omen-discovery', version: '3.0.1' } },
+    })
+    let next = 2
+    for await (const line of input) {
+      const v = JSON.parse(line)
+      if (v.error) throw Error('Discovery failed')
+      if (v.id === 1) {
+        send({ method: 'initialized', params: {} })
+        send({ method: 'model/list', id: next, params: {} })
+      } else if (v.id === next) {
+        models.push(...v.result.data)
+        if (!v.result.nextCursor || next >= 20) return models
+        send({ id: ++next, method: 'model/list', params: { cursor: v.result.nextCursor } })
+      }
+    }
+    throw Error('Catalog unavailable')
+  } finally {
+    input.close()
+    child.stdin.end()
+    child.kill()
+  }
+}
+export function sourceName(engine: Engine, provider: string, model: string) {
+  return (engine === 'opencode' ? provider : engine) + '/' + model
+}
+export function namedSources(c: Config) {
+  const map = new Map<string, string>()
+  const sources: Config['sources'] = {}
+  for (const [key, e] of Object.entries(c.sources)) {
+    let target = key
+    if (
+      key ===
+      e.engine +
+        '-' +
+        e.provider.slice(0, 24).replace(/[^\w.-]/g, '-') +
+        '-' +
+        hash(e.model).slice(0, 10)
+    ) {
+      target = sourceName(e.engine, e.provider, e.model)
+    }
+    check(!Object.hasOwn(sources, target), 'Duplicate source: ' + target)
+    if (e.tier === 0 && e.pool === 'unclassified') {
+      const [pool, tier] = classify(e.model)
+      if (tier) {
+        e.pool = pool
+        e.tier = tier
+        e.caps = [
+          ...new Set([
+            ...e.caps,
+            'code',
+            'read',
+            ...(tier >= 3 ? ['plan', 'reason'] : []),
+            ...(tier === 4 ? ['audit'] : []),
+          ]),
+        ]
+      }
+    }
+    map.set(key, target)
+    sources[target] = e
+  }
+  for (const r of Object.values(c.repos)) {
+    if (r.sources !== '*') r.sources = r.sources.map((k) => map.get(k) ?? k)
+  }
+  c.sources = sources
+  const defaults = initial()
+  for (const [key, role] of Object.entries(c.roles)) {
+    const updated = defaults.roles[key]?.chain
+    if (
+      updated &&
+      stable(updated.filter((p) => !['carbon', 'hydrogen', 'sonnet'].includes(p))) ===
+        stable(role.chain)
+    )
+      role.chain = updated
+  }
+  return c
+}
+// Migrate ONLY untouched legacy disabled defaults (specifically legacy 2.3 `limit: 2`
+// and zero-context metadata) while preserving all user customizations on disabled and
+// enabled sources alike (account, priority, limit, cost, pricing, quota, egressHosts, etc.).
+export function mergeDiscovered(
+  existing: Config['sources'],
+  discovered: Config['sources'],
+): Config['sources'] {
+  const merged: Config['sources'] = { ...discovered }
+  for (const [key, entry] of Object.entries(existing)) {
+    const fresh = Object.hasOwn(discovered, key) ? discovered[key] : undefined
+    if (entry.enabled || !fresh) {
+      merged[key] = entry
+      continue
+    }
+    const next = { ...entry }
+    const looksLegacyDefaultLimit =
+      entry.limit === 2 &&
+      entry.priority === 10 &&
+      entry.cost === 1 &&
+      entry.account === 'default' &&
+      !entry.pricing &&
+      !entry.quotaBucket &&
+      !(entry.egressHosts?.length)
+    if (looksLegacyDefaultLimit) next.limit = fresh.limit
+    if (entry.context === 0 && fresh.context > 0) next.context = fresh.context
+    merged[key] = next
+  }
+  return merged
+}
+export async function discover() {
+  const sources: Config['sources'] = {},
+    warnings: string[] = []
+  const add = (eng: Engine, provider: string, model: string, efforts: string[] = []) => {
+    const [pool, tier] = classify(model)
+    const key = sourceName(eng, provider, model)
+    const effort =
+      efforts.includes('xhigh') && tier === 4
+        ? 'xhigh'
+        : efforts.includes('high')
+          ? 'high'
+          : undefined
+    const caps = [
+      'read',
+      ...(tier >= 2 ? ['code'] : []),
+      ...(tier >= 3 ? ['plan', 'reason'] : []),
+      ...(tier === 4 ? ['audit'] : []),
+    ]
+    const ep = endpoint.safeParse({
+      engine: eng,
+      provider,
+      model,
+      pool,
+      tier,
+      caps,
+      effort,
+      groups: [provider],
+    })
+    if (ep.success) {
+      if (
+        tier > 0 &&
+        !Object.values(sources).some(
+          (item) =>
+            item.enabled && item.pool === pool && item.engine === eng && item.provider === provider,
+        ) &&
+        ((eng === 'codex' && ['sol', 'astra', 'terra'].includes(pool)) ||
+          (eng === 'agy' && model.endsWith('-high') && pool === 'neon') ||
+          (eng === 'opencode' && model.endsWith('-free') && pool === 'flash'))
+      )
+        ep.data.enabled = true
+      sources[key] = ep.data
+    }
+  }
+  const headlessEnv: NodeJS.ProcessEnv = { ...process.env, BROWSER: '' }
+  delete headlessEnv.DISPLAY
+  delete headlessEnv.WAYLAND_DISPLAY
+  delete headlessEnv.DBUS_SESSION_BUS_ADDRESS
+  delete headlessEnv.XDG_CURRENT_DESKTOP
+  const run = async (bin: string, ...args: string[]) =>
+    (await exec(bin, args, { cwd: homedir(), env: headlessEnv, timeout: 15000, maxBuffer: 8e6 }))
+      .stdout
+  await Promise.all(
+    [
+      async () => {
+        const live = await codexCatalog().catch(() => [])
+        if (live.length) {
+          for (const m of live)
+            if (!m.hidden && m.id)
+              add(
+                'codex',
+                'codex',
+                m.id,
+                (m.supportedReasoningEfforts || []).map((x: any) => x.reasoningEffort || x),
+              )
+          return
+        }
+        const path = join(process.env.CODEX_HOME || join(homedir(), '.codex'), 'models_cache.json')
+        const catalog = JSON.parse(readFileSync(path, 'utf8'))
+        for (const m of catalog.models || catalog)
+          if (m.visibility !== 'hide' && m.slug)
+            add(
+              'codex',
+              'codex',
+              m.slug,
+              (m.supported_reasoning_levels || []).map((x: any) => x.effort || x),
+            )
+      },
+      async () => {
+        const data = await run(
+          'opencode',
+          'api',
+          'model.list',
+          '--param',
+          'location[directory]=' + homedir(),
+        )
+          .then((s) => JSON.parse(s).data)
+          .catch(() => [])
+        if (!Array.isArray(data) || !data.length) {
+          const rows = (await run('opencode', 'models')).trim().split(/\r?\n/)
+          for (const row of rows) {
+            const match = /^([\w.-]+)\/(\S+)$/.exec(row.trim())
+            if (match) add('opencode', match[1], match[2])
+          }
+          return
+        }
+        for (const m of data)
+          if (m.id && m.providerID && m.status !== 'deprecated' && (!m.type || m.type === 'chat'))
+            add(
+              'opencode',
+              m.providerID,
+              m.id,
+              (m.variants || []).map((x: any) => x.id || x),
+            )
+      },
+      async () => {
+        for (const row of (await run('agy', 'models')).split('\n')) {
+          const model = row.trim().split(/\s+/)[0]
+          if (model.includes('-')) add('agy', 'agy', model)
+        }
+      },
+    ].map(async (f, i) => {
+      try {
+        await f()
+      } catch {
+        warnings.push(['codex cache', 'opencode', 'agy'][i] + ' discovery unavailable')
+      }
+    }),
+  )
+  return { sources, warnings }
+}
+export function validate(c: Config) {
+  if (c.autoGrant) {
+    c.autoGrant.roots.forEach(policyRoot)
+    if (c.autoGrant.sources !== '*') {
+      for (const s of c.autoGrant.sources)
+        check(Object.hasOwn(c.sources, s), 'Unknown automatic source ' + s)
+    }
+  }
+  expireGrants(c)
+  for (const [id, r] of Object.entries(c.repos)) {
+    check(
+      r.path.startsWith('/') && realpathSync(r.path) === r.path && r.path !== '/',
+      'Noncanonical repo ' + id,
+    )
+    for (const d of r.toolDirs ?? []) check(toolRoot(d) === d, 'Tool directory must be canonical')
+    for (const d of r.deps ?? [])
+      check(
+        !['.', '..', '.git'].includes(d) && inside(r.path, join(r.path, d)),
+        'Invalid dependency directory',
+      )
+    if (r.sources !== '*') {
+      for (const s of r.sources) check(!!c.sources[s], 'Unknown source ' + s)
+    }
+    // Seamlessly migrate legacy ['@integrity'] sentinel to dynamic auto-verification.
+    r.verify = normalizeVerify(r.verify)
+  }
+  for (const e of Object.values(c.sources)) {
+    check(!e.enabled || e.tier > 0, 'Classify source before enabling')
+    check(
+      !e.enabled || !e.pricing || c.money,
+      'Configure global monetary budgets before enabling a priced endpoint',
+    )
+    check(
+      e.quota !== 'native' || e.engine !== 'opencode',
+      'OpenCode quota uses provider snapshots or passive errors',
+    )
+  }
+  return c
+}
+export function load() {
+  const raw = readFileSync(configPath, 'utf8'),
+    errors: ParseError[] = []
+  const parsed = parse(raw, errors, { allowTrailingComma: true })
+  check(!errors.length, 'Invalid JSONC')
+  for (const [key, r] of Object.entries(parsed?.repos ?? {})) {
+    check(
+      (r as any)?.accountScope !== 'global',
+      'Repository ' +
+        key +
+        ' uses removed accountScope "global". Review the trust boundary, then choose "shared" or "isolated" and authorize the Omen account.',
+    )
+  }
+  return { raw, rev: hash(raw), cfg: validate(config.parse(parsed)) }
+}
+
+let cachedLoad: { stamp: string; snap: ReturnType<typeof load> } | undefined
+export function loadCached() {
+  try {
+    const st = statSync(configPath, { bigint: true })
+    const stamp = [st.dev, st.ino, st.size, st.mtimeNs, st.ctimeNs].join('.')
+    if (cachedLoad && cachedLoad.stamp === stamp) return cachedLoad.snap
+    const snap = load()
+    cachedLoad = { stamp, snap }
+    return snap
+  } catch {
+    cachedLoad = undefined
+    return load()
+  }
+}
+export function clearLoadCache() {
+  cachedLoad = undefined
+}
+
+export function init() {
+  privateDir(conf)
+  if (!existsSync(configPath))
+    atomic(
+      configPath,
+      '// Omen 3.0.1. Review source defaults before granting repository access. Costs are reservation units.\n' +
+        JSON.stringify(initial(), null, 2) +
+        '\n',
+    )
+  return load()
+}
+export function save(snapshot: ReturnType<typeof load>, next: Config) {
+  const parsed = validate(config.parse(next))
+  let raw = snapshot.raw
+  for (const key of new Set([...Object.keys(parsed), ...Object.keys(snapshot.cfg)]) as Set<
+    keyof Config
+  >) {
+    if (stable(snapshot.cfg[key]) === stable(parsed[key])) continue
+    const entries = ['sources', 'roles', 'repos', 'profiles'].includes(key)
+    const paths = entries
+      ? [
+          ...new Set([
+            ...Object.keys(snapshot.cfg[key] as object),
+            ...Object.keys(parsed[key] as object),
+          ]),
+        ].map((k) => [key, k])
+      : [[key]]
+    for (const path of paths) {
+      const value = path.length === 1 ? parsed[key] : (parsed[key] as any)[path[1]]
+      if (path.length === 2 && stable((snapshot.cfg[key] as any)[path[1]]) === stable(value))
+        continue
+      raw = applyEdits(
+        raw,
+        modify(raw, path, value, { formattingOptions: { insertSpaces: true, tabSize: 2 } }),
+      )
+    }
+  }
+  check(load().rev === snapshot.rev, 'Revision conflict')
+  atomic(configPath, raw)
+  clearLoadCache()
+  return load()
+}
+export function change(c: Config, a: Roster) {
+  const s = a.source && c.sources[a.source],
+    r = a.role && c.roles[a.role]
+  switch (a.op) {
+    case 'enable':
+    case 'disable':
+      check(s, 'Unknown source')
+      s.enabled = a.op === 'enable'
+      break
+    case 'prefer':
+      check(s, 'Unknown source')
+      for (const e of Object.values(c.sources))
+        if (e.pool === s.pool && e.priority === 0) e.priority = 1
+      s.priority = 0
+      break
+    case 'bind':
+    case 'chain':
+      check(r && a.chain?.length, 'Role and chain required')
+      r.chain = a.chain
+      break
+    case 'add':
+      check(s && a.pool, 'Source and pool required')
+      s.pool = name.parse(a.pool)
+      break
+    case 'remove':
+      check(s, 'Unknown source')
+      s.enabled = false
+      s.pool = 'unclassified'
+      break
+    default:
+      throw Error('Unsupported edit')
+  }
+  return validate(c)
+}
+export function subscribe(refresh: () => void) {
+  let timer: NodeJS.Timeout | undefined
+  const onChange = () => {
+    clearTimeout(timer)
+    timer = setTimeout(refresh, 100)
+  }
+  const w = watch(conf, onChange)
+  w.on('error', (e) => console.error(err(e)))
+  const poll = setInterval(refresh, 30000)
+  poll.unref()
+  return () => {
+    w.close()
+    clearInterval(poll)
+    clearTimeout(timer)
+  }
+}
+export type Score = { remaining: number | null; success: number; ewmaMs?: number | null }
+export class Router {
+  readonly index = new Map<string, string[]>()
+  constructor(readonly cfg: Config) {
+    for (const [key, e] of Object.entries(cfg.sources))
+      if (e.enabled) {
+        const arr = this.index.get(e.pool) ?? []
+        arr.push(key)
+        this.index.set(e.pool, arr)
+      }
+  }
+  candidates(
+    spec: Submit,
+    role: string,
+    floor: number,
+    upgrades: number,
+    score?: (key: string) => Score,
+    model = spec.model,
+    pinned = !!model && Object.hasOwn(this.cfg.sources, model),
+  ) {
+    const c = this.cfg,
+      r = c.roles[role],
+      repo = c.repos[spec.repo]
+    check(r && repo, 'Unknown role or repository')
+    const profile = spec.profile ? c.profiles[spec.profile] : {}
+    check(profile, 'Unknown profile')
+    const pools = model ? [model] : (spec.overrides[role] ?? profile[role] ?? r.chain)
+    const required = model ? spec.caps : [...r.caps, ...spec.caps]
+    return [...new Set(pools)].flatMap((p) => {
+      if (!model) check(r.chain.includes(p), 'Pool outside allowed role chain: ' + p)
+      const keys = pinned ? [p] : (this.index.get(p) ?? [])
+      return keys
+        .filter((k) => {
+          const e = c.sources[k]
+          return (
+            Object.hasOwn(c.sources, k) &&
+            e.enabled &&
+            repoAllowsSource(c, repo, k) &&
+            (pinned || e.pool === p) &&
+            (model ||
+              (e.tier >= Math.max(r.tier, floor) &&
+                (!floor || upgrades < c.maxUpgrades || e.tier === floor))) &&
+            e.context >= r.context &&
+            required.every((cap) => e.caps.includes(cap))
+          )
+        })
+        .sort((a, b) => {
+          const preference = c.sources[a].priority - c.sources[b].priority
+          if (preference || !score) return preference || a.localeCompare(b)
+          const x = score(a),
+            y = score(b)
+          // Strict total-order comparator (100% transitive, independent of registration order):
+          // priority -> quota -> 10% success decile bucket -> EWMA latency -> exact success -> key.
+          return (
+            (y.remaining ?? -1) - (x.remaining ?? -1) ||
+            Math.floor(y.success * 10) - Math.floor(x.success * 10) ||
+            (x.ewmaMs ?? Number.MAX_SAFE_INTEGER) - (y.ewmaMs ?? Number.MAX_SAFE_INTEGER) ||
+            y.success - x.success ||
+            a.localeCompare(b)
+          )
+        })
+    })
+  }
+}

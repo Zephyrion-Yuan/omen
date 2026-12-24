@@ -1,0 +1,51 @@
+{
+  "name": "omen",
+  "version": "3.0.1",
+  "description": "Local headless multi-engine AI agent scheduler and MCP server with Linux bubblewrap kernel isolation",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Zephyrion-Yuan/omen.git"
+  },
+  "type": "module",
+  "engines": {
+    "node": "^22.13.0 || ^24.0.0 || ^26.0.0"
+  },
+  "bin": {
+    "omen": "dist/cli.js",
+    "omend": "dist/daemon.js",
+    "omen-mcp": "dist/mcp.js"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "GUIDE.md",
+    "AUDIT.md",
+    "squad-omen/SKILL.md",
+    "swarm-omen/SKILL.md",
+    "roster-omen/SKILL.md",
+    "pinitial/SKILL.md"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json && chmod +x dist/cli.js dist/daemon.js dist/mcp.js",
+    "sync:skills": "npm run build && node scripts/sync-skills.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "npm run build && node --test tests/*.test.mjs",
+    "test:system": "npm run build && OMEN_SYSTEM_TEST=1 node --test tests/*.test.mjs",
+    "test:engines": "npm run build && node tests/engine-smoke.mjs",
+    "test:hosts": "npm run build && node tests/host-acceptance.mjs codex 16 && node tests/host-acceptance.mjs opencode 16 && node tests/host-acceptance.mjs codex 100 && node tests/host-acceptance.mjs opencode 100 && node tests/host-acceptance.mjs codex 100 crash && node tests/host-acceptance.mjs opencode 100 crash",
+    "stress": "npm run build && node tests/stress.mjs",
+    "bench": "npm run build && node tests/bench.mjs",
+    "prepack": "npm run build"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "1.29.0",
+    "jsonc-parser": "3.3.1",
+    "tiktoken": "1.0.22",
+    "zod": "4.4.3"
+  },
+  "devDependencies": {
+    "@types/node": "22.20.7",
+    "prettier": "3.8.2",
+    "typescript": "5.9.3"
+  }
+}

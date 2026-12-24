@@ -1,0 +1,111 @@
+#!/usr/bin/env node
+// Test-only executable. No provider connection or credentials.
+const fs=require('node:fs'), {createInterface}=require('node:readline')
+const auth='/home/omen/.codex/config.toml'
+const proxy=()=>({
+ online:process.env.http_proxy==='http://127.0.0.1:1'&&process.env.HTTPS_PROXY==='http://127.0.0.1:2'&&process.env.all_proxy==='socks5://127.0.0.1:3',
+ bypass:['no_proxy','NO_PROXY'].every(k=>['localhost','127.0.0.1','::1','local.test','example.test'].every(x=>process.env[k]?.split(',').includes(x))),
+ any:Object.keys(process.env).some(k=>/^(http|https|all|no)_proxy$/i.test(k)),
+ term:process.env.TERM
+})
+const egressOk=()=>Boolean(process.env.http_proxy?.startsWith('http://127.0.0.1:')&&process.env.http_proxy!=='http://127.0.0.1:1'&&process.env.HTTPS_PROXY===process.env.http_proxy&&!process.env.all_proxy&&fs.existsSync('/run/omen/egress.sock')&&['no_proxy','NO_PROXY'].every(k=>['localhost','127.0.0.1','::1'].every(x=>process.env[k]?.split(',').includes(x))))
+if(process.argv[2]==='login'){
+ if(process.argv[3]==='status'){
+   if(proxy().any)throw Error('proxy in Codex status')
+   if(fs.existsSync(auth)){console.log('Logged in');process.exit(0)}
+   console.error('Not logged in');process.exit(1)
+ }
+ fs.mkdirSync('/home/omen/.codex',{recursive:true})
+ const tty=process.stdin.isTTY===true
+ if(tty)fs.writeFileSync('/dev/tty','TTY_OK\\n')
+ fs.writeFileSync(auth,'authorized')
+ fs.writeFileSync('/home/omen/env-test',JSON.stringify({...proxy(),tty}))
+
+ if(process.cwd()!=='/tmp'||process.env.HOME!=='/home/omen')throw Error('wrong profile')
+ fs.writeFileSync('/home/omen/fixture','authorized')
+ process.exit(0)
+}
+const send=(frame)=>console.log(JSON.stringify(frame))
+const instance=require('node:crypto').randomUUID()
+let sequence=0
+let sid,model
+createInterface({input:process.stdin}).on("line",line=>{
+ const {id,method,params}=JSON.parse(line)
+ if(method==='initialize')send({id,result:{}})
+ if(method==='account/read'){
+ if(!params.refreshToken)throw Error('No refresh')
+ fs.writeFileSync(auth,'new login generation')
+ send({id,result:{account:{type:'chatgpt'}}})
+ }
+ if(method==='account/rateLimits/read'){
+ fs.appendFileSync('/home/omen/probe-count','1')
+ send({id,result:{rateLimitsByLimitId:{proxy:{primary:{usedPercent:proxy().online&&proxy().bypass?10:100}},one:{primary:{usedPercent:20}},two:{primary:{usedPercent:60}}}}})
+ }
+ if(method==='thread/start'||method==='thread/resume'){
+ sid=params.threadId||'s'+(++sequence);model=params.model
+ send({id,result:{model,cwd:params.cwd,thread:{id:sid},approvalPolicy:'never',...(params.config?.default_permissions==='omen-reader'?{activePermissionProfile:{id:'omen-reader',extends:':read-only'},sandbox:{type:'workspaceWrite',networkAccess:false,excludeSlashTmp:true,excludeTmpdirEnvVar:true,writableRoots:['/tmp/omen-cache','/tmp/target','/tmp/pip-cache']}}:{sandbox:{type:'workspaceWrite',networkAccess:false}})}})
+ }
+ if(method==='turn/start'){
+ const sid=params.threadId
+ let text=params.input[0].text
+ const turn={id:'turn'+sid}
+ send({id,result:{turn}})
+ if(text==='external event then exit'){
+   send({method:'item/started',params:{threadId:sid,turnId:turn.id,item:{type:'mcpToolCall',name:'mcp_external_action'}}})
+   setTimeout(()=>process.exit(1),30)
+   return
+ }
+ if(text.includes('simulate 429')&&model==='fast'){
+ send({method:'turn/completed',params:{threadId:sid,turn:{...turn,status:'failed',error:{status:429,retryAfterMs:15000,message:'limit'}}}})
+ return
+ }
+ if(text==='session seed'||text==='session continue'){
+ const folder='/home/omen/.codex/sessions/2026/01/01'
+ fs.mkdirSync(folder,{recursive:true})
+ const record=folder+'/rollout-test-'+sid+'.jsonl'
+ if(text==='session continue'&&fs.readFileSync(record,'utf8')!=='prior state')throw Error('Lost cold resume')
+ fs.writeFileSync(record,'prior state')
+ }
+ if(text==='check offline'&&proxy().any)throw Error('proxy in offline worker')
+ if(text==='shared barrier'){
+ if(!egressOk()||proxy().term!=='dumb'||fs.readFileSync(auth,'utf8')!=='authorized')throw Error('incorrect projection')
+ const started=Date.now()
+ fs.writeFileSync(auth,instance)
+ send({method:'item/started',params:{threadId:sid,turnId:turn.id,item:{type:'fixture_barrier',instance,model,started}}})
+ setTimeout(()=>{
+ const owned=fs.readFileSync(auth,'utf8')===instance
+ const result={started,ended:Date.now(),owned,model,instance}
+ send({method:'item/completed',params:{threadId:sid,turnId:turn.id,item:{type:'agentMessage',text:JSON.stringify(result)}}})
+ send({method:'turn/completed',params:{threadId:sid,turn:{...turn,status:'completed'}}})
+ },3500)
+ return
+ }
+ if(text==='copy:rewrite'){
+ fs.writeFileSync('source','revised\n')
+ fs.mkdirSync('sub',{recursive:true})
+ fs.writeFileSync('sub/new.txt','added\n')
+ fs.unlinkSync('obsolete')
+ }
+ if(text==='stderr noise')process.stderr.write("find: ./missing: Permission denied\nThis test requires approval for permissions.allow\n")
+ if(text==='native fixture'){
+ if(!egressOk())throw Error('missing egress bridge')
+
+ if(fs.readFileSync(auth,'utf8')!=='authorized')throw Error('Missing shared profile')
+ if(process.env.OMEN_HOST_SENTINEL||fs.existsSync('/home/omen/.ssh'))throw Error('Unexpected HOME')
+ if(params.input.length!==1||process.cwd()!=='/work'||process.env.HOME!=='/home/omen')throw Error('Wrong native runtime')
+ const {execFileSync}=require('node:child_process')
+ execFileSync('git',['rev-parse','HEAD'])
+ fs.writeFileSync('OmenTest','verified')
+ send({method:'item/completed',params:{threadId:sid,turnId:turn.id,item:{type:'fileChange'}}})
+ send({method:'item/completed',params:{threadId:sid,turnId:turn.id,item:{type:'agentMessage',text:'native done'}}})
+ send({method:'turn/completed',params:{threadId:sid,turn:{...turn,status:'completed'}}})
+ return
+ }
+ if(text.includes('write fixture')){
+ if(fs.readFileSync('untracked','utf8')!=='partial')throw Error('Missing continuation')
+ fs.writeFileSync('untracked','continued')
+ }
+ send({method:'item/completed',params:{threadId:sid,turnId:turn.id,item:{type:'agentMessage',text:text.includes('write fixture')?'done '+model:'channel '+instance+' '+sid}}})
+ send({method:'turn/completed',params:{threadId:sid,turn:{...turn,status:'completed'}}})
+ }
+})

@@ -1,0 +1,317 @@
+import { test, after } from 'node:test'
+import assert from 'node:assert/strict'
+import { PassThrough } from 'node:stream'
+import { setImmediate as tick } from 'node:timers/promises'
+import { join } from 'node:path'
+import { tmpdir } from 'node:os'
+import { mkdtempSync, rmSync } from 'node:fs'
+const root = mkdtempSync(join(tmpdir(), 'omen-mux-'))
+after(() => rmSync(root, { recursive: true, force: true }))
+process.env.XDG_STATE_HOME = join(root, 'state')
+process.env.XDG_CONFIG_HOME = join(root, 'config')
+const { CodexMux } = await import('../dist/adapters/codex-mux.js')
+const { OpenCodeMux } = await import('../dist/adapters/opencode-mux.js')
+const { domain, layout } = await import('../dist/pool.js')
+const { config, requests, endpoint } = await import('../dist/types.js')
+const { Store } = await import('../dist/storage/store.js')
+const { initial, Router } = await import('../dist/registry.js')
+const { Admission } = await import('../dist/admission.js')
+const { openCode, rules } = await import('../dist/adapters/engines.js')
+const ep = endpoint.parse({
+  engine: 'codex',
+  provider: 'p',
+  model: 'm',
+  groups: ['g'],
+  enabled: true,
+  tier: 3,
+  caps: ['read'],
+  pool: 'sol',
+})
+const repo = {
+  path: root,
+  network: true,
+  write: true,
+  sources: ['x'],
+  verify: ['true'],
+  warmMs: 5000,
+}
+const ro = { path: root, identity: 'a', writer: false, kind: 'reader' }
+const job = {
+  attempt: 'a',
+  goal: 'probe',
+  source: 'x',
+  endpoint: ep,
+  workspace: ro,
+  repo,
+  generation: 'one',
+  memoryMiB: 384,
+}
+const defaults = initial().admission
+test('host placement separates trust, generations, workspaces and all exclusive operations', () => {
+  assert.deepEqual(defaults.maxMux, { codex: 8, opencode: 8, agy: 1 })
+  assert.equal(layout(job, defaults).width, 8)
+  for (const change of [
+    { source: 'y' },
+    { generation: 'two' },
+    { workspace: { ...ro, identity: 'b' } },
+    { endpoint: { ...ep, account: 'secondary' } },
+    { endpoint: { ...ep, effort: 'high' } },
+    { repo: { ...repo, accountScope: 'isolated' } },
+    { repo: { ...repo, network: false } },
+    { repo: { ...repo, toolDirs: ['/usr/bin'] } },
+  ])
+    assert.notEqual(domain(job), domain({ ...job, ...change }))
+  for (const change of [
+    { workspace: { ...ro, writer: true } },
+    { session: 'resume' },
+    { endpoint: { ...ep, engine: 'agy' } },
+  ]) {
+    const j = { ...job, ...change }
+    assert.equal(layout(j, defaults).width, 1)
+    assert.notEqual(layout(j, defaults).key, layout({ ...j, attempt: 'b' }, defaults).key)
+  }
+  for (const maxMux of [{ agy: 2 }, { codex: 17 }, { opencode: 0 }])
+    assert.throws(() => config.parse({ ...initial(), admission: { maxMux } }))
+})
+test('128 logical slots pack by host, including incremental charging in one transaction', () => {
+  const cfg = initial()
+  cfg.repos.test = repo
+  cfg.sources.x = ep
+  Object.assign(cfg.admission, {
+    maxColdStarts: 1,
+    workerBudgetMiB: 384 + 7 * 12,
+    initialWindow: 128,
+  })
+  const r = new Router(cfg),
+    db = new Store(':memory:')
+  const batch = Array.from({ length: 10 }, (_, i) => ({
+    task: db.submit(
+      requests.run.parse({ goal: 'inspect', repo: 'test', key: 't' + i, model: 'x' }),
+      r,
+    ).task,
+    work: ro,
+  }))
+  const lanes = db.admit(batch, r, new Admission(cfg.admission, [], 20000))
+  assert.equal(lanes.length, 8)
+  assert.equal(db.hosts().length, 1)
+  assert.equal(new Set(lanes.map((j) => j.hostId)).size, 1)
+  assert.equal(db.hosts()[0].used, 8)
+  db.finish(lanes[0], { answer: 'ok', verified: true }, cfg)
+  const replacement = db.admit(
+    batch.slice(8),
+    r,
+    new Admission(
+      cfg.admission,
+      [{ reserved: 384 + 6 * 12, measured: 301, starting: true, writer: false }],
+      20000,
+    ),
+  )
+  assert.equal(replacement[0].hostId, lanes[0].hostId)
+  db.exec("UPDATE hosts SET state='draining'")
+  db.finish(lanes[1], { answer: '', fault: 'host_lost', uncertain: true }, cfg)
+  assert.equal(db.task(lanes[1].task).phase, 'reconcile')
+  assert.equal(
+    db.admit(
+      batch.slice(9),
+      r,
+      new Admission(
+        cfg.admission,
+        [{ reserved: 456, measured: 301, starting: false, writer: false }],
+        20000,
+      ),
+    ).length,
+    0,
+  )
+  db.db.close()
+})
+test('one Codex reader routes out-of-order RPCs, usage, quotas, approval and interrupt by turn', async () => {
+  const stdin = new PassThrough(),
+    stdout = new PassThrough()
+  const input = [],
+    seen = [[], [], []]
+  stdin.on('data', (b) => input.push(JSON.parse(b)))
+  const mux = new CodexMux({ stdin, stdout })
+  const send = (x) => stdout.write(JSON.stringify(x) + '\n')
+  const jobs = seen.map((events, i) =>
+    mux.run({ ...job, attempt: 'a' + i }, (event) => events.push(event)),
+  )
+  assert.equal(input.length, 1)
+  send({ id: 1, result: {} })
+  await tick()
+  const starts = input.filter((x) => x.method === 'thread/start')
+  for (const i of [2, 0, 1])
+    send({
+      id: starts[i].id,
+      result: {
+        thread: { id: 's' + i },
+        cwd: '/work',
+        model: 'm',
+        approvalPolicy: 'never',
+        activePermissionProfile: { id: 'omen-reader', extends: ':read-only' },
+        sandbox: {
+          type: 'workspaceWrite',
+          networkAccess: false,
+          excludeSlashTmp: true,
+          excludeTmpdirEnvVar: true,
+          writableRoots: ['/tmp/target', '/tmp/pip-cache', '/tmp/omen-cache'],
+        },
+      },
+    })
+  await tick()
+  const turns = input.filter((x) => x.method === 'turn/start')
+  for (const t of turns.reverse())
+    send({ id: t.id, result: { turn: { id: 't' + t.params.threadId[1] } } })
+  await tick()
+  mux.cancel('a1')
+  const stop = input.find((x) => x.method === 'turn/interrupt')
+  assert.deepEqual(stop.params, { threadId: 's1', turnId: 't1' })
+  assert.deepEqual(
+    input.filter((x) => x.id).map((x) => x.id),
+    [1, 2, 3, 4, 5, 6, 7, 8],
+  )
+  send({ id: stop.id, result: {} })
+  send({
+    id: 20,
+    method: 'item/permissions/requestApproval',
+    params: { threadId: 's2', turnId: 't2' },
+  })
+  for (const i of [2, 1, 0]) {
+    const push = (method, p) =>
+      send({ method, params: { threadId: 's' + i, turnId: 't' + i, ...p } })
+    push('thread/tokenUsage/updated', { tokenUsage: { last: { inputTokens: 100 + i } } })
+    push('account/rateLimits/updated', { rateLimits: { primary: { usedPercent: i } } })
+    push('item/completed', { item: { type: 'agentMessage', text: 'answer' + i } })
+    push('item/completed', { turnId: 'stale', item: { type: 'agentMessage', text: 'wrong' } })
+    push('turn/completed', { turn: { id: 't' + i, status: i === 1 ? 'interrupted' : 'completed' } })
+  }
+  const results = await Promise.all(jobs)
+  assert.deepEqual(
+    results.map((j) => j.fault),
+    [undefined, 'task', 'policy'],
+  )
+  results.forEach((j, i) => {
+    assert.equal(j.answer, 'answer' + i)
+    assert.equal(j.quota.remaining, 100 - i)
+    assert.equal(j.usage.inputTokens, 100 + i)
+    assert.ok(seen[i].every((x) => x.params.threadId === 's' + i))
+  })
+  stdout.end()
+})
+test('one SSE subscription, interleaved permission failure and cancellation are session-local', async (t) => {
+  const old = global.fetch
+  let stream,
+    subscriptions = 0,
+    prompts = 0,
+    ids = 0
+  const sessions = new Map(),
+    interrupted = []
+  const emit = (id, type, data = {}) =>
+    stream.enqueue(
+      new TextEncoder().encode(
+        'data: ' + JSON.stringify({ type, data: { sessionID: id, ...data } }) + '\n\n',
+      ),
+    )
+  global.fetch = async (url, options) => {
+    if (url.endsWith('/event')) {
+      subscriptions++
+      return new Response(
+        new ReadableStream({
+          start(c) {
+            stream = c
+          },
+        }),
+      )
+    }
+    if (url.endsWith('/session')) {
+      const id = 's' + ids++,
+        session = { ...JSON.parse(options.body), id }
+      sessions.set(id, session)
+      return Response.json({ data: session })
+    }
+    const [id, cmd] = url.split('/session/')[1].split('/')
+    if (cmd === 'prompt') {
+      prompts++
+      return Response.json({})
+    }
+    if (cmd === 'interrupt') {
+      interrupted.push(id)
+      emit(id, 'session.execution.interrupted')
+      return Response.json({})
+    }
+    if (cmd === 'message')
+      return Response.json({
+        data:
+          prompts === 4
+            ? [
+                {
+                  id: 'r' + id,
+                  type: 'assistant',
+                  finish: 'stop',
+                  model: sessions.get(id).model,
+                  content: [{ type: 'text', text: id }],
+                },
+              ]
+            : [],
+      })
+    return Response.json({ data: sessions.get(id) })
+  }
+  const base = 'http://localhost',
+    mux = new OpenCodeMux(base, {})
+  t.after(() => {
+    global.fetch = old
+    mux.close()
+    stream.close()
+  })
+  const ctrl = new AbortController()
+  const jobs = [0, 1, 2, 3].map((i) =>
+    openCode(
+      { ...job, attempt: 'a' + i, endpoint: { ...ep, engine: 'opencode' } },
+      () => {},
+      base,
+      'secret',
+      '/work',
+      mux,
+      i === 1 ? ctrl.signal : undefined,
+    ),
+  )
+  await tick()
+  assert.equal(prompts, 4)
+  assert.equal(subscriptions, 1)
+  assert.ok(sessions.get('s0').permissions.length >= rules(false).length)
+  ctrl.abort()
+  emit('s3', 'permission.asked')
+  emit('s2', 'session.tool.failed', { error: { type: 'permission.rejected' } })
+  emit('s2', 'session.execution.succeeded')
+  emit('s0', 'session.execution.succeeded')
+  const result = await Promise.all(jobs)
+  assert.deepEqual(
+    result.map((r) => r.fault),
+    [undefined, 'task', 'policy', 'policy'],
+  )
+  assert.equal(result[0].answer, 's0')
+  assert.deepEqual(interrupted, ['s1', 's3'])
+})
+test('schema 2 to 3 preserves run IDs and old durable attempts without inventing a host', () => {
+  const file = join(root, 'upgrade.db'),
+    cfg = initial()
+  cfg.sources.x = ep
+  cfg.repos.test = repo
+  const router = new Router(cfg),
+    before = new Store(file)
+  const spec = requests.run.parse({ key: 'resume-old', repo: 'test', goal: 'read', model: 'x' })
+  const saved = before.submit(spec, router)
+  const [j] = before.admit([{ task: saved.task, work: ro }], router)
+  before.db.exec(
+    'DROP TRIGGER release_lane; DROP TABLE host_attempts; DROP TABLE hosts; PRAGMA user_version=2',
+  )
+  before.db.close()
+  const after = new Store(file)
+  assert.deepEqual(after.submit(spec, router), saved)
+  assert.equal(after.row('PRAGMA user_version').user_version, 17)
+  assert.equal(after.outstanding()[0].job.attempt, j.attempt)
+  assert.equal(after.hosts().length, 0)
+  after.finish(j, { answer: 'old result', verified: true }, cfg)
+  assert.equal(after.task(j.task).phase, 'succeeded')
+  assert.equal(after.row('SELECT count(*) AS n FROM leases').n, 0)
+  after.db.close()
+})

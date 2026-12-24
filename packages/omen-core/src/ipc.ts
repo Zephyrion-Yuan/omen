@@ -1,0 +1,69 @@
+import { createConnection } from 'node:net'
+import { createInterface } from 'node:readline'
+import { socket, adminSocket, id } from './paths.js'
+export class Client {
+  private pending = new Map<string, { resolve: (v: any) => void; reject: (e: Error) => void }>()
+  private conn?: ReturnType<typeof createConnection>
+  constructor(readonly admin = false) {}
+  private connect() {
+    // SSH stream-local forwarding exposes the routine socket only.
+    const path = process.env.OMEN_SOCKET || (this.admin ? adminSocket : socket)
+    const c = (this.conn = createConnection(path))
+    const lines = createInterface({ input: c })
+    // readline forwards errors from its input. Tear down this connection once,
+    // without rejecting later requests that already have a new socket.
+    const disconnect = (reason?: Error) => {
+      if (this.conn !== c) return
+      this.conn = undefined
+      c.destroy()
+      const failure =
+        reason ?? Error('omend disconnected. Start the service and retry using the same key.')
+      for (const p of this.pending.values()) p.reject(failure)
+      this.pending.clear()
+    }
+    lines.on('error', disconnect)
+    c.on('error', disconnect)
+    c.once('close', () => disconnect())
+    lines.on('line', (line) => {
+      let result
+      try {
+        result = JSON.parse(line)
+        if (!result || typeof result.id !== 'string') throw Error()
+      } catch {
+        disconnect(Error('Invalid omend response'))
+        return
+      }
+      const p = this.pending.get(result.id)
+      if (!p) return
+      this.pending.delete(result.id)
+      if (result.error) p.reject(Error(result.error))
+      else p.resolve(result.value)
+    })
+    return c
+  }
+  call(op: string, args: unknown = {}, signal?: AbortSignal) {
+    const rid = id(),
+      c = this.conn ?? this.connect()
+    const cancel = () => {
+      c.write(JSON.stringify({ op: 'abort', id: rid }) + '\n')
+      this.pending.get(rid)?.reject(Error('Wait cancelled'))
+      this.pending.delete(rid)
+    }
+    return new Promise<any>((resolve, reject) => {
+      signal?.throwIfAborted()
+      this.pending.set(rid, { resolve, reject })
+      signal?.addEventListener('abort', cancel, { once: true })
+      c.write(
+        JSON.stringify({
+          id: rid,
+          op,
+          args,
+          cwd: process.env.OMEN_SOCKET ? undefined : process.cwd(),
+        }) + '\n',
+      )
+    }).finally(() => signal?.removeEventListener('abort', cancel))
+  }
+  close() {
+    this.conn?.destroy()
+  }
+}

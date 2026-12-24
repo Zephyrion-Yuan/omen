@@ -1,0 +1,1402 @@
+import {
+  accessSync,
+  constants,
+  existsSync,
+  realpathSync,
+  lstatSync,
+  readlinkSync,
+  createWriteStream,
+  appendFileSync,
+  type WriteStream,
+} from 'node:fs'
+import { rename, unlink } from 'node:fs/promises'
+import { dirname, join, resolve, sep } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { spawn, spawnSync } from 'node:child_process'
+import { createInterface } from 'node:readline'
+import { childEnv, terminal } from './network.js'
+import {
+  profileHome,
+  projectProfile,
+  type Projection,
+  type Identity,
+  type Scope,
+} from './profiles.js'
+import {
+  inspectProviderEgress,
+  startEgressProxy,
+  type EgressProxy,
+} from './egress-proxy.js'
+import { check, dir, err, prepareFailure, state } from './paths.js'
+import { archivePath } from './sessions.js'
+import {
+  checkWorktreeAncestorBoundarySync,
+  gitView,
+  gitViewFromCommit,
+  gitState,
+  type AncestorKind,
+} from './work.js'
+import { loadValidatedCopyManifest, readDirStrictUtf8Sync } from './copy.js'
+import {
+  decodeStrictUtf8Path,
+  decodeStrictUtf8Records,
+  gitEnv,
+  gitProjectionIdentity,
+  gitRaw,
+  type GitProjectionIdentity,
+} from './git-capability.js'
+import { projectTools } from './toolchain.js'
+import { toolRoot, inside } from './project.js'
+import { computeEnvFingerprint, detectDeps, detectToolDirs, resolveFacts } from './facts.js'
+import { homedir } from 'node:os'
+import { once } from 'node:events'
+import { finished } from 'node:stream/promises'
+import type { Engine, Job, Outcome } from './types.js'
+const dist = dirname(fileURLToPath(import.meta.url))
+export function binary(engine: Engine) {
+  const found = process.env.PATH?.split(':')
+    .filter((x) => x.startsWith('/'))
+    .map((x) => join(x, engine))
+    .find(existsSync)
+  check(found, 'Engine missing: ' + engine)
+  const path = realpathSync(found)
+  if (engine !== 'codex' || !path.endsWith('.js')) return path
+  const arch = process.arch === 'arm64' ? 'aarch64' : 'x86_64'
+  const platform = arch + '-unknown-linux-musl'
+  const base = resolve(dirname(path), '..')
+  const native = [
+    join(base, 'node_modules/@openai/codex-linux-' + process.arch, 'vendor', platform, 'bin/codex'),
+    join(base, 'vendor', platform, 'bin/codex'),
+  ].find(existsSync)
+  check(native, 'Native codex binary unavailable')
+  return native
+}
+// One base namespace for login, quota and task execution. No host HOME or environment.
+function namespace(keepEnv: boolean, interactive = false) {
+  const args = [
+    '--unshare-all',
+    '--die-with-parent',
+    ...(interactive ? [] : ['--new-session']),
+    '--cap-drop',
+    'ALL',
+    ...(keepEnv ? [] : ['--clearenv']),
+    '--setenv',
+    'PATH',
+    '/opt/omen-bin:/usr/local/bin:/usr/bin:/bin',
+    '--setenv',
+    'HOME',
+    '/home/omen',
+    '--setenv',
+    'LANG',
+    'C.UTF-8',
+    '--setenv',
+    'TERM',
+    interactive ? terminal() : 'dumb',
+    '--ro-bind',
+    '/usr',
+    '/usr',
+    '--symlink',
+    'usr/bin',
+    'bin',
+    '--symlink',
+    'usr/lib',
+    'lib',
+    '--symlink',
+    'usr/lib64',
+    'lib64',
+    '--dev',
+    '/dev',
+    '--proc',
+    '/proc',
+    '--tmpfs',
+    '/tmp',
+    '--tmpfs',
+    '/home/omen',
+    '--chmod',
+    '0700',
+    '/home/omen',
+    '--ro-bind',
+    realpathSync(process.execPath),
+    '/opt/omen-bin/node',
+  ]
+  for (const f of [
+    'ssl',
+    'hosts',
+    'resolv.conf',
+    'nsswitch.conf',
+    'passwd',
+    'group',
+    'ld.so.cache',
+  ])
+    if (existsSync('/etc/' + f)) args.push('--ro-bind', '/etc/' + f, '/etc/' + f)
+  return args
+}
+function injectFiles(seed?: Projection) {
+  const opts: string[] = []
+  for (const [i, f] of (seed?.files ?? []).entries()) {
+    const dest = join('/home/omen', f.relative)
+    opts.push('--dir', dirname(dest), '--perms', '0600', '--file', String(3 + i), dest)
+  }
+  return opts
+}
+function engineMounts(engine: Engine) {
+  const bin = binary(engine)
+  const mounts = ['--ro-bind', bin, '/opt/engine']
+  if (engine === 'codex') {
+    const codeModeHost = join(dirname(bin), 'codex-code-mode-host')
+    const st = lstatSync(codeModeHost, { throwIfNoEntry: false })
+    if (st) {
+      const real = realpathSync(codeModeHost)
+      const rst = lstatSync(real)
+      check(rst.isFile(), 'Codex helper is not a regular file: ' + codeModeHost)
+      try {
+        accessSync(real, constants.X_OK)
+      } catch {
+        throw Error('Codex helper is not executable: ' + codeModeHost)
+      }
+      mounts.push('--ro-bind', real, '/opt/codex-code-mode-host')
+    }
+  }
+  return mounts
+}
+// Administrative account operations (login, auth status, quota probe) run without
+// any project /work mount; online account flows keep --share-net + host proxy env.
+export function accountArgs(
+  repo: Scope,
+  e: Identity,
+  argv: string[],
+  options: { interactive?: boolean; seed?: Projection; online?: boolean } = {},
+) {
+  const online = options.online ?? true
+  const login = !!options.interactive
+  return [
+    ...namespace(online, login),
+    ...(online ? ['--share-net'] : []),
+    ...(options.seed
+      ? injectFiles(options.seed)
+      : ['--bind', profileHome(repo, e), '/home/omen']),
+    ...engineMounts(e.engine),
+    '--chdir',
+    '/tmp',
+    '--',
+    '/opt/engine',
+    ...argv,
+  ]
+}
+// Proxy values travel only in a whitelisted child environment for admin account ops.
+// Task sandboxes NEVER receive host proxy URLs; they talk exclusively through the
+// kernel-isolated /run/omen/egress.sock Unix socket.
+export function spawnBox(
+  args: string[],
+  online: boolean,
+  seed?: Projection,
+  timeout?: number,
+  signal?: AbortSignal,
+) {
+  try {
+    return spawn('bwrap', args, {
+      signal,
+      timeout,
+      killSignal: 'SIGKILL',
+      env: childEnv(online),
+      stdio: ['pipe', 'pipe', 'pipe', ...(seed?.files.map((f) => f.fd) ?? [])],
+    }) as import('node:child_process').ChildProcessWithoutNullStreams
+  } finally {
+    seed?.close()
+  }
+}
+export type StartedBox = {
+  process: import('node:child_process').ChildProcessWithoutNullStreams
+  generation: string
+  egress?: EgressProxy
+}
+export async function startBox(job: Job, test: boolean, signal: AbortSignal): Promise<StartedBox> {
+  const online = job.repo.network && !test
+  let egress: EgressProxy | undefined
+  let seed: Projection | undefined
+  try {
+    if (online) {
+      const spec = inspectProviderEgress(job.repo, job.endpoint)
+      const proxyId = job.hostId ?? job.attempt
+      egress = await startEgressProxy(proxyId, spec, join(dir(proxyId), 'egress-denied'))
+      signal.throwIfAborted()
+      seed = await projectProfile(job.repo, job.endpoint, signal, {
+        scrubProviders: spec.scrubProviders,
+        activeProvider: spec.activeProvider,
+      })
+    }
+    signal.throwIfAborted()
+    const args = sandbox(
+      job,
+      test,
+      seed,
+      egress ? { egressSocket: egress.socketPath, localPorts: egress.spec.localPorts } : undefined,
+    )
+    // Task sandboxes ALWAYS run with kernel --unshare-net and clean env (never host proxies).
+    const gen = seed?.generation ?? 'offline'
+    const proc = spawnBox(args, false, seed, undefined, signal)
+    seed = undefined
+    return {
+      process: proc,
+      generation: gen,
+      egress,
+    }
+  } catch (e) {
+    seed?.close()
+    await egress?.close()
+    throw e
+  }
+}
+export type EgressMount = {
+  egressSocket: string
+  localPorts: number[]
+}
+export interface CandidatePathPolicy {
+  candidateTracked: Set<string>
+  baselineTracked: Set<string>
+  deletedPaths: Set<string>
+}
+export interface SafeDepMountPlan {
+  mounts: { src: string; target: string; venvRoot?: string }[]
+  allowCacheOverlay: Record<string, boolean>
+}
+const DEP_CACHE_SUBDIRS = ['.cache', '.vite'] as const
+const MAX_SAFE_DEP_SIBLING_MOUNTS = 256
+const MAX_SAFE_DEP_MERGE_DEPTH = 16
+
+function normalizePathPolicy(policyOrTracked: CandidatePathPolicy | Set<string>): CandidatePathPolicy {
+  if (policyOrTracked instanceof Set) {
+    return {
+      candidateTracked: new Set(policyOrTracked),
+      baselineTracked: new Set(),
+      deletedPaths: new Set(),
+    }
+  }
+  const candidateTracked = new Set(policyOrTracked.candidateTracked)
+  const baselineTracked = new Set(policyOrTracked.baselineTracked)
+  const deletedPaths = new Set(policyOrTracked.deletedPaths)
+  for (const p of baselineTracked) {
+    if (!candidateTracked.has(p)) deletedPaths.add(p)
+  }
+  return { candidateTracked, baselineTracked, deletedPaths }
+}
+
+// P0-01, P0-02, P1-05 & F8: Unified O(1)-prefix host dependency mount & cache-overlay planner!
+// - NEVER mounts a host file or directory that shadows a candidate tracked file OR resurrects
+//   a baseline file explicitly deleted by the candidate.
+// - Pre-computes `protectedAncestors` Set so `hasProtectedDescendant` is O(1) even on 100k-file trees!
+// - Recursively filters overlapping dependency directories (bounded by depth & mount count);
+//   unmergeable collisions, symlinks, special files, or overflows fail with `VERIFY_DEPENDENCY_COLLISION`.
+// - Computes exact `allowCacheOverlay` for `node_modules/{.cache,.vite}` shared identically by
+//   BOTH ordinary Git Writers AND final integration verifiers!
+export function resolveSafeDepMounts(
+  repoPath: string,
+  mountWork: string,
+  effectiveDeps: string[],
+  policyOrTracked: CandidatePathPolicy | Set<string>,
+): SafeDepMountPlan {
+  const policy = normalizePathPolicy(policyOrTracked)
+  const protectedPaths = new Set<string>([...policy.candidateTracked, ...policy.deletedPaths])
+  const protectedAncestors = new Set<string>()
+  for (const p of protectedPaths) {
+    let idx = p.indexOf('/')
+    while (idx !== -1) {
+      protectedAncestors.add(p.slice(0, idx))
+      idx = p.indexOf('/', idx + 1)
+    }
+  }
+  const hasProtectedDescendant = (prefix: string) => protectedAncestors.has(prefix)
+  const mounts: { src: string; target: string; venvRoot?: string }[] = []
+  const mountAncCache = new Map<string, AncestorKind>()
+
+  for (const rawDep of effectiveDeps) {
+    const d = rawDep.replace(/\/+$/, '')
+    if (!d) continue
+    const src = join(repoPath, d)
+    if (!existsSync(src)) continue
+    check(
+      realpathSync(src) === src && inside(repoPath, src) && !['.git', '.', '..'].includes(d),
+      'Dependency root changed',
+    )
+    // B6 & P1-05: Check ancestor boundary of `d` in `mountWork` BEFORE `lstatSync(dest)`
+    // so nested deps (e.g. `packages/a/node_modules`) where an ancestor became a file never throw ENOTDIR!
+    const depAnc = checkWorktreeAncestorBoundarySync(mountWork, d, mountAncCache)
+    if (!depAnc.ok) {
+      if (depAnc.kind === 'file' || depAnc.kind === 'symlink') continue
+      if (depAnc.kind === 'special') {
+        throw Error(
+          'MOUNT_PREPARE_FAILED: unsupported special ancestor "' +
+            depAnc.displacedBy +
+            '" for dependency "' +
+            d +
+            '"',
+        )
+      }
+    }
+    const dest = join(mountWork, d)
+    if (depAnc.ok && lstatSync(dest, { throwIfNoEntry: false })?.isSymbolicLink()) {
+      throw Error('Dependency destination changed')
+    }
+    const venvRoot = d === '.venv' || d === 'venv' ? src : undefined
+
+    if (policy.candidateTracked.has(d)) {
+      throw Error(
+        'VERIFY_DEPENDENCY_COLLISION: host dependency "' +
+          d +
+          '" collides with tracked candidate file',
+      )
+    }
+    if (policy.deletedPaths.has(d)) {
+      // Candidate explicitly deleted this tracked baseline path: NEVER resurrect host copy!
+      continue
+    }
+    if (!hasProtectedDescendant(d)) {
+      mounts.push({ src, target: '/work/' + d, ...(venvRoot ? { venvRoot } : {}) })
+      continue
+    }
+
+    // Overlap inside `d/` (tracked candidate files OR deleted baseline paths):
+    // NEVER mount whole `src` over `/work/<d>`! Recursively select only safe disjoint siblings.
+    const srcSt = lstatSync(src)
+    if (!srcSt.isDirectory() || srcSt.isSymbolicLink()) {
+      throw Error(
+        'VERIFY_DEPENDENCY_COLLISION: host dependency "' +
+          d +
+          '" cannot be safely merged with tracked or deleted candidate entries',
+      )
+    }
+    const siblingMounts: { src: string; target: string }[] = []
+    const mergeDir = (dirSrc: string, relPrefix: string, depth: number) => {
+      if (depth > MAX_SAFE_DEP_MERGE_DEPTH) {
+        throw Error(
+          'VERIFY_DEPENDENCY_COLLISION: host dependency "' +
+            relPrefix +
+            '" exceeds safe recursive merge depth around candidate paths',
+        )
+      }
+      // P2-03: Strict raw-Buffer UTF-8 enumeration of host dependency directories (no U+FFFD loss)!
+      let names: string[]
+      try {
+        names = readDirStrictUtf8Sync(dirSrc)
+      } catch (e) {
+        throw Error(
+          'MOUNT_PREPARE_FAILED: failed to enumerate host dependency directory "' +
+            relPrefix +
+            '": ' +
+            err(e),
+        )
+      }
+      for (const name of names) {
+        const rel = relPrefix + '/' + name
+        const entSrc = join(dirSrc, name)
+        const entSt = lstatSync(entSrc)
+        if (policy.candidateTracked.has(rel)) {
+          // Tracked candidate entry in `/work/<rel>` takes strict precedence over host copy!
+          continue
+        }
+        if (policy.deletedPaths.has(rel)) {
+          // Candidate explicitly deleted this baseline entry: NEVER mount host copy back in!
+          continue
+        }
+        const sibAnc = checkWorktreeAncestorBoundarySync(mountWork, rel, mountAncCache)
+        if (!sibAnc.ok) {
+          if (sibAnc.kind === 'file' || sibAnc.kind === 'symlink') {
+            if (policy.candidateTracked.has(sibAnc.displacedBy)) continue
+            throw Error(
+              'VERIFY_DEPENDENCY_COLLISION: host dependency "' +
+                rel +
+                '" collides with non-directory candidate ancestor "' +
+                sibAnc.displacedBy +
+                '"',
+            )
+          }
+          if (sibAnc.kind === 'special') {
+            throw Error(
+              'MOUNT_PREPARE_FAILED: unsupported special ancestor "' +
+                sibAnc.displacedBy +
+                '" under dependency "' +
+                d +
+                '"',
+            )
+          }
+        }
+        if (hasProtectedDescendant(rel)) {
+          if (!entSt.isDirectory() || entSt.isSymbolicLink()) {
+            throw Error(
+              'VERIFY_DEPENDENCY_COLLISION: host dependency "' +
+                rel +
+                '" collides with tracked or deleted candidate subtree',
+            )
+          }
+          const sibDest = join(mountWork, rel)
+          if (sibAnc.ok && lstatSync(sibDest, { throwIfNoEntry: false })?.isSymbolicLink()) {
+            throw Error('Dependency destination changed')
+          }
+          mergeDir(entSrc, rel, depth + 1)
+          continue
+        }
+        // Disjoint external dependency sibling: safe to mount individually if regular dir/file!
+        if (entSt.isSymbolicLink() || (!entSt.isDirectory() && !entSt.isFile())) {
+          throw Error(
+            'VERIFY_DEPENDENCY_COLLISION: host dependency "' +
+              rel +
+              '" is a symlink or special file inside an overlapping dependency directory',
+          )
+        }
+        const sibDest = join(mountWork, rel)
+        if (sibAnc.ok && lstatSync(sibDest, { throwIfNoEntry: false })?.isSymbolicLink()) {
+          throw Error('Dependency destination changed')
+        }
+        siblingMounts.push({ src: entSrc, target: '/work/' + rel })
+        if (siblingMounts.length > MAX_SAFE_DEP_SIBLING_MOUNTS) {
+          throw Error(
+            'VERIFY_DEPENDENCY_COLLISION: host dependency "' +
+              d +
+              '" has too many siblings to merge safely around tracked or deleted candidate files',
+          )
+        }
+      }
+    }
+    mergeDir(src, d, 0)
+    for (const sm of siblingMounts) mounts.push(sm)
+  }
+
+  const mountedWholeNodeModules = mounts.some((m) => m.target === '/work/node_modules')
+  const allowCacheOverlay: Record<string, boolean> = {}
+  const hostModRoot = join(repoPath, 'node_modules')
+  const hostModIsDir =
+    effectiveDeps.some((d) => d.replace(/\/+$/, '') === 'node_modules') &&
+    Boolean(lstatSync(hostModRoot, { throwIfNoEntry: false })?.isDirectory())
+  for (const name of DEP_CACHE_SUBDIRS) {
+    const cacheRel = 'node_modules/' + name
+    const hasProtectedInCache =
+      protectedPaths.has(cacheRel) || hasProtectedDescendant(cacheRel)
+    const mountedSubdir =
+      mountedWholeNodeModules || mounts.some((m) => m.target === '/work/' + cacheRel)
+    allowCacheOverlay[name] =
+      hostModIsDir &&
+      !hasProtectedInCache &&
+      mountedSubdir &&
+      Boolean(lstatSync(join(hostModRoot, name), { throwIfNoEntry: false })?.isDirectory())
+  }
+  return { mounts, allowCacheOverlay }
+}
+
+// P1-01 & P1-02: Build an isolated in-memory `--tmpfs /work/<d>` overlay combining candidate files
+// under `mountWork/<d>` with safe disjoint host dependency siblings under `<d>`.
+// Guarantees ZERO 0-byte stubs in host worktrees AND ZERO `EROFS` errors in read-only Readers!
+function buildMergedDepOverlayArgs(
+  mountWork: string,
+  depRoot: string,
+  depMountsForRoot: { src: string; target: string; venvRoot?: string }[],
+  roOverlay: boolean,
+): { args: string[]; remountRoTarget?: string } {
+  const out: string[] = ['--tmpfs', '/work/' + depRoot]
+  const hostTargets = new Set<string>()
+  const hostAncestors = new Set<string>()
+  for (const m of depMountsForRoot) {
+    if (!m.target.startsWith('/work/')) continue
+    const rel = m.target.slice(6)
+    hostTargets.add(rel)
+    let idx = rel.indexOf('/')
+    while (idx !== -1) {
+      hostAncestors.add(rel.slice(0, idx))
+      idx = rel.indexOf('/', idx + 1)
+    }
+  }
+  const candRoot = join(mountWork, depRoot)
+  const candRootAnc = checkWorktreeAncestorBoundarySync(mountWork, depRoot, new Map())
+  const candRootSt = candRootAnc.ok ? lstatSync(candRoot, { throwIfNoEntry: false }) : undefined
+  let candMountCount = 0
+  if (candRootSt && candRootSt.isDirectory() && !candRootSt.isSymbolicLink()) {
+    const walkCand = (dirFull: string, relPrefix: string, depth: number) => {
+      if (depth > MAX_SAFE_DEP_MERGE_DEPTH) {
+        throw Error(
+          'VERIFY_DEPENDENCY_COLLISION: candidate overlay "' +
+            relPrefix +
+            '" exceeds safe merge depth',
+        )
+      }
+      let names: string[]
+      try {
+        names = readDirStrictUtf8Sync(dirFull)
+      } catch (e) {
+        throw Error('MOUNT_PREPARE_FAILED: failed to enumerate overlay directory "' + relPrefix + '": ' + err(e))
+      }
+      for (const name of names) {
+        const rel = relPrefix + '/' + name
+        const full = join(dirFull, name)
+        const st = lstatSync(full)
+        if (st.isSymbolicLink()) {
+          let linkTarget: string
+          try {
+            linkTarget = decodeStrictUtf8Path(readlinkSync(full, { encoding: 'buffer' }))
+          } catch (e) {
+            throw Error('MOUNT_PREPARE_FAILED: non-UTF-8 symlink target in overlay "' + rel + '": ' + err(e))
+          }
+          out.push('--symlink', linkTarget, '/work/' + rel)
+        } else if (st.isDirectory()) {
+          if (hostAncestors.has(rel) || hostTargets.has(rel)) {
+            walkCand(full, rel, depth + 1)
+          } else {
+            if (++candMountCount > 512) {
+              throw Error(
+                'VERIFY_DEPENDENCY_COLLISION: candidate overlay "' +
+                  depRoot +
+                  '" exceeds safe mount count',
+              )
+            }
+            out.push('--ro-bind', full, '/work/' + rel)
+          }
+        } else if (st.isFile()) {
+          if (++candMountCount > 512) {
+            throw Error(
+              'VERIFY_DEPENDENCY_COLLISION: candidate overlay "' +
+                depRoot +
+                '" exceeds safe mount count',
+            )
+          }
+          out.push('--ro-bind', full, '/work/' + rel)
+        }
+      }
+    }
+    walkCand(candRoot, depRoot, 0)
+  }
+  for (const m of depMountsForRoot) {
+    out.push('--ro-bind', m.src, m.target)
+    if (m.venvRoot) {
+      out.push('--setenv', 'VIRTUAL_ENV', m.target)
+      if (!inside('/usr', m.venvRoot)) out.push('--ro-bind', m.venvRoot, m.venvRoot)
+    }
+  }
+  return { args: out, remountRoTarget: roOverlay ? '/work/' + depRoot : undefined }
+}
+
+export function sandbox(job: Job, test = false, seed?: Projection, egress?: EgressMount) {
+  const { workspace: w, endpoint: e } = job
+  const effectiveToolDirs =
+    job.facts?.toolDirs ?? [...new Set([...(job.repo.toolDirs ?? []), ...detectToolDirs(job.repo.path)])]
+  const effectiveDeps =
+    job.facts?.deps ?? [...new Set([...(job.repo.deps ?? []), ...detectDeps(job.repo.path)])]
+  const paths: string[] = []
+  const tools: string[] = []
+  const add = (root: string) => {
+    if (root.startsWith('/usr/')) return
+    check(toolRoot(root) === root, 'Toolchain identity changed')
+    check(
+      !inside(job.repo.path, root) && !inside(root, job.repo.path),
+      'Toolchain cannot contain repository or alias its files',
+    )
+    tools.push('--ro-bind', root, root)
+    paths.push(existsSync(join(root, 'bin')) ? join(root, 'bin') : root)
+    if (existsSync(join(root, 'conda-meta'))) tools.push('--setenv', 'CONDA_PREFIX', root)
+    if (existsSync(join(root, 'pyvenv.cfg'))) tools.push('--setenv', 'VIRTUAL_ENV', root)
+    if (root.endsWith('/.cargo/bin')) {
+      const rust = join(homedir(), '.rustup', 'toolchains')
+      if (existsSync(rust)) {
+        const toolchain =
+          process.env.RUSTUP_TOOLCHAIN ||
+          'stable-' + (process.arch === 'arm64' ? 'aarch64' : 'x86_64') + '-unknown-linux-gnu'
+        if (existsSync(join(rust, toolchain))) {
+          add(realpathSync(join(rust, toolchain)))
+          paths.unshift(paths.pop()!)
+        }
+      }
+    }
+  }
+  for (const tool of effectiveToolDirs) add(tool)
+
+  // Every task sandbox runs --unshare-all (kernel --unshare-net) and --clearenv.
+  const args = namespace(false)
+  args.push(...tools, ...projectTools(job.repo.path))
+  const isolatedVerifyWork = test && job.verifyWorkDir ? job.verifyWorkDir : undefined
+  const frozenGit = test && job.verifyFrozenGit ? job.verifyFrozenGit : undefined
+  if (isolatedVerifyWork) {
+    const vSt = lstatSync(isolatedVerifyWork, { throwIfNoEntry: false })
+    check(
+      Boolean(vSt && vSt.isDirectory() && !vSt.isSymbolicLink() && realpathSync(isolatedVerifyWork) === isolatedVerifyWork),
+      'Invalid isolated verification workdir',
+    )
+  }
+  const mountWork = isolatedVerifyWork ?? w.path
+  const meta = frozenGit ? undefined : lstatSync(join(w.path, '.git'), { throwIfNoEntry: false })
+  const git = frozenGit ? 'VALID' : gitState(w.path)
+  if (w.writer && !frozenGit)
+    check(git === (w.kind === 'copy' ? 'NONE' : 'VALID'), 'Writer Git state changed')
+
+  const isCopyWorkspace =
+    (w.writer && w.kind === 'copy') ||
+    (!w.writer &&
+      w.kind === 'reader' &&
+      (w.originKind === 'copy' || mountWork.startsWith(join(state, 'copies') + sep)))
+
+  const isLinkedGitWorkspace =
+    !frozenGit &&
+    git === 'VALID' &&
+    ((w.writer && w.kind === 'git') || (!w.writer && mountWork !== job.repo.path))
+
+  // P0-01, P0-02, P1-01, P1-02 & P1-05: Plan dependency mounts BEFORE mounting `/work` so Readers
+  // never hit `EROFS` trying to create mount-points inside `--ro-bind /work`, Copy Readers never
+  // fall back to host deps, and ordinary Writer verification NEVER leaves 0-byte stubs in `w.path`!
+  let plannedDepMounts: { src: string; target: string; venvRoot?: string }[] = []
+  let depCacheOverlays: Record<string, boolean> | undefined
+  let useOverlayForMergedDeps = false
+
+  if (test && job.verifyDepMounts) {
+    plannedDepMounts = job.verifyDepMounts
+    depCacheOverlays = job.verifyDepCacheOverlays ?? {}
+  } else if (isLinkedGitWorkspace) {
+    const candidateTracked = new Set<string>()
+    const baselineTracked = new Set<string>()
+    const deletedPaths = new Set<string>()
+    const ancCache = new Map<string, AncestorKind>()
+    for (const d of effectiveDeps) {
+      const clean = d.replace(/\/+$/, '')
+      if (!clean || ['.', '..', '.git'].includes(clean)) continue
+      try {
+        for (const p of decodeStrictUtf8Records(
+          gitRaw(w.path, 'ls-tree', '-r', '-z', '--name-only', 'HEAD', '--', clean),
+        )) {
+          baselineTracked.add(p)
+        }
+        // P1-05: Reuse shared ancestor boundary check so dir->file replacements never fail with ENOTDIR!
+        for (const p of decodeStrictUtf8Records(gitRaw(w.path, 'ls-files', '-z', '--', clean))) {
+          const anc = checkWorktreeAncestorBoundarySync(w.path, p, ancCache)
+          if (!anc.ok) {
+            if (anc.kind === 'missing') {
+              deletedPaths.add(p)
+            } else if (anc.kind === 'file' || anc.kind === 'symlink') {
+              deletedPaths.add(p)
+              candidateTracked.add(anc.displacedBy)
+            } else {
+              throw Error(
+                'Unsupported special ancestor "' + anc.displacedBy + '" for tracked path "' + p + '"',
+              )
+            }
+          } else if (lstatSync(join(w.path, p), { throwIfNoEntry: false })) {
+            candidateTracked.add(p)
+          } else {
+            deletedPaths.add(p)
+          }
+        }
+        for (const p of decodeStrictUtf8Records(
+          gitRaw(w.path, 'ls-files', '--others', '--exclude-standard', '-z', '--', clean),
+        )) {
+          const anc = checkWorktreeAncestorBoundarySync(w.path, p, ancCache)
+          if (!anc.ok) {
+            if (anc.kind === 'special') {
+              throw Error(
+                'Unsupported special ancestor "' +
+                  anc.displacedBy +
+                  '" for untracked path "' +
+                  p +
+                  '"',
+              )
+            }
+            continue
+          }
+          if (lstatSync(join(w.path, p), { throwIfNoEntry: false })) {
+            candidateTracked.add(p)
+          }
+        }
+      } catch (e) {
+        throw Error(
+          'MOUNT_PREPARE_FAILED: failed to enumerate tracked paths under dependency "' +
+            clean +
+            '": ' +
+            err(e),
+        )
+      }
+    }
+    for (const p of baselineTracked) {
+      if (!candidateTracked.has(p)) deletedPaths.add(p)
+    }
+    const safePlan = resolveSafeDepMounts(job.repo.path, mountWork, effectiveDeps, {
+      candidateTracked,
+      baselineTracked,
+      deletedPaths,
+    })
+    plannedDepMounts = safePlan.mounts
+    depCacheOverlays = safePlan.allowCacheOverlay
+
+    if (w.writer && !test && plannedDepMounts.length > 0) {
+      // Live writable Git Writer: keep `/work/<d>` backed by real host worktree, but skip
+      // non-ignored non-existent file siblings so `bwrap` NEVER creates 0-byte stubs in `w.path`!
+      const newFileMountRels: string[] = []
+      for (const m of plannedDepMounts) {
+        if (!m.target.startsWith('/work/')) continue
+        const rel = m.target.slice(6)
+        if (!existsSync(join(mountWork, rel)) && lstatSync(m.src, { throwIfNoEntry: false })?.isFile()) {
+          newFileMountRels.push(rel)
+        }
+      }
+      if (newFileMountRels.length > 0) {
+        const ignRes = spawnSync(
+          'git',
+          [
+            '-C',
+            w.path,
+            '-c',
+            'core.hooksPath=/dev/null',
+            '-c',
+            'core.fsmonitor=false',
+            'check-ignore',
+            '--stdin',
+            '-z',
+          ],
+          {
+            input: Buffer.from(newFileMountRels.join('\0') + '\0', 'utf8'),
+            env: gitEnv(),
+            timeout: 15000,
+          },
+        )
+        if (ignRes.signal || (ignRes.status !== 0 && ignRes.status !== 1)) {
+          throw Error(
+            'MOUNT_PREPARE_FAILED: git check-ignore failed while filtering writer dependency mounts',
+          )
+        }
+        const ignoredSet = new Set(
+          ignRes.status === 0 && ignRes.stdout ? decodeStrictUtf8Records(ignRes.stdout) : [],
+        )
+        plannedDepMounts = plannedDepMounts.filter((m) => {
+          if (!m.target.startsWith('/work/')) return true
+          const rel = m.target.slice(6)
+          if (!newFileMountRels.includes(rel)) return true
+          return ignoredSet.has(rel)
+        })
+      }
+    } else if (!w.writer || test) {
+      // Linked Git Reader OR Writer `test=true` verification: isolate merged dependency dirs
+      // inside in-memory `--tmpfs /work/<d>` overlays (zero host stubs, zero EROFS!).
+      useOverlayForMergedDeps = true
+    }
+  } else if (isCopyWorkspace) {
+    if (effectiveDeps.length > 0) {
+      const candidateTracked = new Set<string>()
+      const baselineTracked = new Set<string>()
+      const deletedPaths = new Set<string>()
+      const copyAncCache = new Map<string, AncestorKind>()
+      // P1-04 & B5: Strictly load and validate the Copy manifest — NEVER silently degrade to an empty baseline!
+      let manifestEntries
+      try {
+        manifestEntries = loadValidatedCopyManifest(mountWork, job.repo.path, w)
+      } catch (e) {
+        throw Error('MOUNT_PREPARE_FAILED: invalid or corrupt copy manifest: ' + err(e))
+      }
+      const collectCopyPaths = (relPrefix: string) => {
+        const anc = checkWorktreeAncestorBoundarySync(mountWork, relPrefix, copyAncCache)
+        if (!anc.ok) return
+        const full = join(mountWork, relPrefix)
+        const st = lstatSync(full, { throwIfNoEntry: false })
+        if (!st) return
+        if (st.isFile() || st.isSymbolicLink()) {
+          candidateTracked.add(relPrefix)
+        } else if (st.isDirectory()) {
+          for (const name of readDirStrictUtf8Sync(full)) {
+            collectCopyPaths(relPrefix + '/' + name)
+          }
+        }
+      }
+      for (const d of effectiveDeps) {
+        const clean = d.replace(/\/+$/, '')
+        if (!clean || ['.', '..', '.git'].includes(clean)) continue
+        try {
+          collectCopyPaths(clean)
+        } catch (e) {
+          throw Error(
+            'MOUNT_PREPARE_FAILED: failed to enumerate copy paths under dependency "' +
+              clean +
+              '": ' +
+              err(e),
+          )
+        }
+      }
+      for (const f of manifestEntries) {
+        baselineTracked.add(f.path)
+        if (!candidateTracked.has(f.path)) {
+          const anc = checkWorktreeAncestorBoundarySync(mountWork, f.path, copyAncCache)
+          if (!anc.ok) {
+            deletedPaths.add(f.path)
+            if (anc.kind === 'file' || anc.kind === 'symlink') candidateTracked.add(anc.displacedBy)
+          } else if (!existsSync(join(mountWork, f.path))) {
+            deletedPaths.add(f.path)
+          }
+        }
+      }
+      const safePlan = resolveSafeDepMounts(job.repo.path, mountWork, effectiveDeps, {
+        candidateTracked,
+        baselineTracked,
+        deletedPaths,
+      })
+      plannedDepMounts = safePlan.mounts
+      depCacheOverlays = safePlan.allowCacheOverlay
+      if (w.writer && !test) {
+        // Live writable Copy Writer: skip non-existent host file siblings so `bwrap` never creates
+        // 0-byte stubs inside Copy `work/` that `copySnapshot()` would capture!
+        plannedDepMounts = plannedDepMounts.filter((m) => {
+          if (!m.target.startsWith('/work/')) return true
+          const rel = m.target.slice(6)
+          if (
+            !existsSync(join(mountWork, rel)) &&
+            lstatSync(m.src, { throwIfNoEntry: false })?.isFile()
+          ) {
+            return false
+          }
+          return true
+        })
+      } else if (!w.writer || test) {
+        useOverlayForMergedDeps = true
+      }
+    }
+  } else {
+    for (const d of effectiveDeps) {
+      const clean = d.replace(/\/+$/, '')
+      if (!clean) continue
+      const src = join(job.repo.path, clean),
+        dest = join(mountWork, clean)
+      if (!existsSync(src)) continue
+      check(
+        realpathSync(src) === src &&
+          inside(job.repo.path, src) &&
+          !['.git', '.', '..'].includes(clean),
+        'Dependency root changed',
+      )
+      if (lstatSync(dest, { throwIfNoEntry: false })?.isSymbolicLink())
+        throw Error('Dependency destination changed')
+      const venvRoot = clean === '.venv' || clean === 'venv' ? src : undefined
+      if (mountWork !== job.repo.path || w.writer) {
+        plannedDepMounts.push({
+          src,
+          target: '/work/' + clean,
+          ...(venvRoot ? { venvRoot } : {}),
+        })
+      } else if (venvRoot) {
+        args.push('--setenv', 'VIRTUAL_ENV', '/work/' + clean)
+        if (!inside('/usr', src)) args.push('--ro-bind', src, src)
+      }
+    }
+  }
+
+  // Group planned dependency mounts into whole-dep-dir binds vs merged-sibling overlays!
+  const cleanDepsSet = new Set(
+    effectiveDeps.map((d) => d.replace(/\/+$/, '')).filter((d) => d && !['.', '..', '.git'].includes(d)),
+  )
+  const mergedMountsByDep = new Map<string, { src: string; target: string; venvRoot?: string }[]>()
+  const directDepMounts: { src: string; target: string; venvRoot?: string }[] = []
+  for (const m of plannedDepMounts) {
+    if (!m.target.startsWith('/work/')) {
+      directDepMounts.push(m)
+      continue
+    }
+    const rel = m.target.slice(6)
+    const matchedRoot = [...cleanDepsSet].find((d) => rel.startsWith(d + '/'))
+    if (useOverlayForMergedDeps && matchedRoot) {
+      const list = mergedMountsByDep.get(matchedRoot) ?? []
+      list.push(m)
+      mergedMountsByDep.set(matchedRoot, list)
+    } else {
+      directDepMounts.push(m)
+    }
+  }
+
+  const danglingGit = Boolean(!w.writer && meta && !meta.isDirectory() && !meta.isFile())
+  const readerNeedsWorkTmpfs =
+    !w.writer &&
+    (danglingGit ||
+      mergedMountsByDep.size > 0 ||
+      directDepMounts.some((m) => m.target.startsWith('/work/') && !existsSync(join(mountWork, m.target.slice(6)))))
+
+  if (readerNeedsWorkTmpfs) {
+    // Compose read-only `/work` on an in-memory `--tmpfs /work` so bwrap NEVER attempts to create
+    // missing mount-point directories/files inside a `--ro-bind`ed host directory (zero EROFS!).
+    args.push('--tmpfs', '/work')
+    const skipExact = new Set<string>(['.git'])
+    const recurseAncestors = new Set<string>()
+    const registerTarget = (rel: string) => {
+      skipExact.add(rel)
+      let idx = rel.indexOf('/')
+      while (idx !== -1) {
+        recurseAncestors.add(rel.slice(0, idx))
+        idx = rel.indexOf('/', idx + 1)
+      }
+    }
+    for (const d of mergedMountsByDep.keys()) registerTarget(d)
+    for (const m of directDepMounts) {
+      if (m.target.startsWith('/work/')) registerTarget(m.target.slice(6))
+    }
+    const walkReaderRoot = (dirFull: string, relPrefix: string, depth: number) => {
+      if (depth > MAX_SAFE_DEP_MERGE_DEPTH) {
+        throw Error('VERIFY_DEPENDENCY_COLLISION: reader workspace overlay exceeded safe depth')
+      }
+      let names: string[]
+      try {
+        names = readDirStrictUtf8Sync(dirFull)
+      } catch (e) {
+        throw Error(
+          'MOUNT_PREPARE_FAILED: failed to enumerate reader workspace directory "' +
+            (relPrefix || '.') +
+            '": ' +
+            err(e),
+        )
+      }
+      for (const name of names) {
+        const rel = relPrefix ? relPrefix + '/' + name : name
+        if (skipExact.has(rel)) continue
+        const src = join(dirFull, name)
+        const target = '/work/' + rel
+        const st = lstatSync(src)
+        if (st.isSymbolicLink()) {
+          let linkTarget: string
+          try {
+            linkTarget = decodeStrictUtf8Path(readlinkSync(src, { encoding: 'buffer' }))
+          } catch (e) {
+            throw Error(
+              'MOUNT_PREPARE_FAILED: non-UTF-8 symlink target in reader workspace "' +
+                rel +
+                '": ' +
+                err(e),
+            )
+          }
+          args.push('--symlink', linkTarget, target)
+        } else if (st.isDirectory()) {
+          if (recurseAncestors.has(rel)) walkReaderRoot(src, rel, depth + 1)
+          else args.push('--ro-bind', src, target)
+        } else if (st.isFile()) {
+          args.push('--ro-bind', src, target)
+        }
+      }
+    }
+    walkReaderRoot(mountWork, '', 0)
+  } else {
+    args.push(w.writer ? '--bind' : '--ro-bind', mountWork, '/work')
+  }
+
+  const pendingRemountRo: string[] = []
+  for (const m of directDepMounts) {
+    args.push('--ro-bind', m.src, m.target)
+    if (m.venvRoot) {
+      args.push('--setenv', 'VIRTUAL_ENV', m.target)
+      if (!inside('/usr', m.venvRoot)) args.push('--ro-bind', m.venvRoot, m.venvRoot)
+    }
+  }
+  for (const [depRoot, depList] of mergedMountsByDep) {
+    const ov = buildMergedDepOverlayArgs(mountWork, depRoot, depList, !w.writer)
+    args.push(...ov.args)
+    if (ov.remountRoTarget) pendingRemountRo.push(ov.remountRoTarget)
+  }
+  args.push(
+    '--setenv',
+    'PATH',
+    [
+      '/work/.venv/bin',
+      '/work/venv/bin',
+      '/work/node_modules/.bin',
+      ...paths,
+      '/opt/omen-bin',
+      '/usr/local/bin',
+      '/usr/bin',
+      '/bin',
+    ].join(':'),
+  )
+  args.push(
+    '--setenv',
+    'PYTHONDONTWRITEBYTECODE',
+    '1',
+    '--setenv',
+    'CARGO_TARGET_DIR',
+    '/tmp/target',
+    '--setenv',
+    'PIP_CACHE_DIR',
+    '/tmp/pip-cache',
+  )
+  for (const k of [
+    'npm',
+    'pnpm',
+    'vite',
+    'jest',
+    'eslint',
+    'python',
+    'cargo',
+    'go',
+    'uv',
+    'gomod',
+    'tmp',
+  ])
+    args.push('--dir', '/tmp/omen-cache/' + k)
+  args.push('--dir', '/tmp/target', '--dir', '/tmp/pip-cache')
+  for (const [k, v] of Object.entries({
+    XDG_CACHE_HOME: '/tmp/omen-cache',
+    npm_config_cache: '/tmp/omen-cache/npm',
+    npm_config_store_dir: '/tmp/omen-cache/pnpm',
+    UV_CACHE_DIR: '/tmp/omen-cache/uv',
+    GOCACHE: '/tmp/omen-cache/go',
+    GOMODCACHE: '/tmp/omen-cache/gomod',
+    TMPDIR: '/tmp/omen-cache/tmp',
+    PYTHONPYCACHEPREFIX: '/tmp/omen-cache/python',
+    GIT_CONFIG_NOSYSTEM: '1',
+    GIT_CONFIG_GLOBAL: '/dev/null',
+    GIT_OPTIONAL_LOCKS: '0',
+  }))
+    args.push('--setenv', k, v)
+  if (depCacheOverlays) {
+    for (const name of DEP_CACHE_SUBDIRS) {
+      if (depCacheOverlays[name]) args.push('--tmpfs', '/work/node_modules/' + name)
+    }
+  } else {
+    const modRoot = join(
+      effectiveDeps.includes('node_modules') ? job.repo.path : mountWork,
+      'node_modules',
+    )
+    for (const name of DEP_CACHE_SUBDIRS) {
+      let hasTracked = false
+      if (git === 'VALID') {
+        try {
+          hasTracked =
+            decodeStrictUtf8Records(
+              gitRaw(w.path, 'ls-files', '-z', '--', 'node_modules/' + name),
+            ).length > 0
+        } catch (e) {
+          throw Error(
+            'MOUNT_PREPARE_FAILED: failed to inspect tracked files under node_modules/' +
+              name +
+              ': ' +
+              err(e),
+          )
+        }
+      }
+      if (
+        !hasTracked &&
+        lstatSync(modRoot, { throwIfNoEntry: false })?.isDirectory() &&
+        lstatSync(join(modRoot, name), { throwIfNoEntry: false })?.isDirectory()
+      )
+        args.push('--tmpfs', '/work/node_modules/' + name)
+    }
+  }
+  let projection
+  if (frozenGit) {
+    // P0-02: Build read-only Git projection DIRECTLY from frozen (commitOid, treeOid) — NEVER mutable HEAD!
+    projection = gitViewFromCommit({
+      ...frozenGit,
+      projectionRoot: dir(job.attempt),
+    })
+  } else if (git === 'VALID') {
+    try {
+      projection = gitView(w, dir(job.attempt))
+    } catch (e) {
+      if (w.writer) throw e
+    } // A broken object graph must not expose host metadata.
+  }
+  // P2-03: Verify actual mounted Git projection & tool/dep identities match the frozen
+  // environment fingerprint so a warm Host can NEVER launch with stale/mismatched mounts!
+  if (!test && !w.writer && w.path === job.repo.path && job.facts?.envFingerprint) {
+    const mountedGit: GitProjectionIdentity = projection
+      ? {
+          state: 'VALID',
+          commonIdentity: projection.commonIdentity,
+          headOid: projection.oid,
+          symbolicHead: projection.symbolicHead,
+        }
+      : gitProjectionIdentity(w.path)
+    const actualFp = computeEnvFingerprint(
+      job.repo.path,
+      effectiveDeps,
+      effectiveToolDirs,
+      w.path,
+      mountedGit,
+    )
+    check(
+      actualFp === job.facts.envFingerprint,
+      'ENV_FINGERPRINT_CHANGED: repository environment or Git projection changed before sandbox launch',
+    )
+  }
+  if (projection) {
+    const usePointer = isolatedVerifyWork || frozenGit ? true : Boolean(meta?.isFile())
+    const location = usePointer ? '/run/omen/git' : '/work/.git'
+    args.push(
+      '--ro-bind',
+      projection.view,
+      location,
+      '--ro-bind',
+      projection.objects,
+      location + '/objects',
+    )
+    if (usePointer) args.push('--ro-bind', join(projection.view, 'pointer'), '/work/.git')
+  } else if (meta?.isDirectory()) args.push('--tmpfs', '/work/.git', '--remount-ro', '/work/.git')
+  else if (meta?.isFile()) args.push('--ro-bind', '/dev/null', '/work/.git')
+  for (const roTarget of pendingRemountRo) args.push('--remount-ro', roTarget)
+  if (readerNeedsWorkTmpfs) args.push('--remount-ro', '/work')
+  args.push('--chdir', '/work')
+  if (test) {
+    const facts = job.facts ?? resolveFacts(job.repo, true)
+    const verifyCmd = facts.scopedVerify ?? facts.verify
+    check(verifyCmd.length > 0, 'Missing verification command')
+    return [...args, '--', ...verifyCmd]
+  }
+  // Never expose an authenticated profile or egress proxy to offline tasks or verification commands.
+  if (job.repo.network) {
+    args.push(...injectFiles(seed))
+    if (egress) {
+      args.push(
+        '--dir',
+        '/run/omen',
+        '--bind',
+        egress.egressSocket,
+        '/run/omen/egress.sock',
+        '--setenv',
+        'OMEN_EGRESS_SOCK',
+        '/run/omen/egress.sock',
+      )
+      if (egress.localPorts.length)
+        args.push('--setenv', 'OMEN_LOCAL_PORTS', egress.localPorts.join(','))
+    }
+  }
+  // Codex can start shell snapshot validation before its background mkdir finishes.
+  if (e.engine === 'codex') args.push('--dir', '/home/omen/.codex/shell_snapshots')
+  if (job.session) {
+    check(job.resumeFrom && /^[0-9a-f-]{36}$/.test(job.resumeFrom), 'Missing session checkpoint')
+    const archive = join(dir(job.resumeFrom), 'native-session')
+    check(
+      lstatSync(archive).isFile() && realpathSync(archive) === archive,
+      'Invalid session checkpoint',
+    )
+    args.push('--ro-bind', archive, archivePath)
+  }
+  args.push(
+    ...engineMounts(e.engine),
+    '--ro-bind',
+    dist,
+    '/opt/omen',
+    '--',
+    '/opt/omen-bin/node',
+    '/opt/omen/engine.js',
+  )
+  return args
+}
+
+export async function execute(
+  job: Job,
+  test: boolean,
+  signal: AbortSignal,
+  ready?: () => void,
+  onOutcome?: (outcome: Outcome) => void,
+  onArchived?: (resumable: boolean, warning?: string) => void,
+): Promise<Outcome> {
+  const out = dir(job.attempt)
+  let box: StartedBox
+  try {
+    box = await startBox(job, test, signal)
+  } catch (e) {
+    if (test) throw e
+    return prepareFailure(e)
+  }
+  const child = box.process
+  const log = createWriteStream(join(out, test ? 'verify' : 'events'), { flags: 'a', mode: 0o600 })
+  const stderr = createWriteStream(join(out, 'stderr'), { flags: 'a', mode: 0o600 })
+  child.stderr.pipe(stderr)
+  child.stdin.on('error', () => {})
+  let dispatched = false
+  if (test) child.stdin.end()
+  const exit = new Promise<number | null>((resolve, reject) => {
+    child.once('error', reject)
+    child.once('close', resolve)
+  })
+  const observe = journal(job)
+  const tempArchive = join(out, 'archive.partial')
+  let archiveStream: WriteStream | undefined,
+    archiveSize = 0,
+    archiveFailed = false,
+    archiveFinalized = false
+  let result: Outcome | undefined,
+    seq = 0,
+    startedAt: number | undefined,
+    firstEventAt: number | undefined,
+    firstTextAt: number | undefined
+  const tDispatch = Date.now()
+  const finalizeArchive = async (resumable: boolean, warning?: string) => {
+    if (archiveFinalized) return
+    archiveFinalized = true
+    if (archiveStream) {
+      archiveStream.end()
+      try {
+        await finished(archiveStream)
+        if (!archiveFailed && resumable && archiveSize > 0) {
+          await rename(tempArchive, join(out, 'native-session'))
+          onArchived?.(true)
+          return
+        }
+        await unlink(tempArchive).catch(() => {})
+      } catch {
+        await unlink(tempArchive).catch(() => {})
+      }
+    }
+    onArchived?.(false, warning ?? 'Session archive unavailable')
+  }
+  const collect = (async () => {
+    for await (const line of createInterface({ input: child.stdout, crlfDelay: Infinity })) {
+      if (line.length > 8e6) {
+        child.kill('SIGKILL')
+        throw Error('Output limit')
+      }
+      if (test) {
+        log.write(line + '\n')
+        continue
+      }
+      const x = JSON.parse(line)
+      if (!dispatched) {
+        check(x.ready === true, 'Missing engine handshake')
+        dispatched = true
+        child.stdin.end(JSON.stringify(job) + '\n')
+        continue
+      }
+      if (x.drain || x.archiving) continue
+      if (x.started) {
+        startedAt = Date.now()
+        ready?.()
+        continue
+      }
+      if (typeof x.archive === 'string') {
+        if (!archiveFailed && !job.workspace.writer) {
+          const chunk = Buffer.from(x.archive, 'base64')
+          archiveSize += chunk.length
+          if (archiveSize > 96 * 1024 * 1024) archiveFailed = true
+          else {
+            if (!archiveStream) {
+              archiveStream = createWriteStream(tempArchive, { flags: 'wx', mode: 0o600 })
+              archiveStream.on('error', () => {
+                archiveFailed = true
+              })
+            }
+            archiveStream.write(chunk)
+          }
+        }
+        continue
+      }
+      if (x.archiveDone) {
+        await finalizeArchive(Boolean(x.resumable), x.sessionWarning)
+        continue
+      }
+      if (x.event) {
+        const now = Date.now()
+        if (firstEventAt === undefined) firstEventAt = now
+        if (firstTextAt === undefined && isModelTextEvent(x.event)) firstTextAt = now
+        observe(x.event)
+      }
+      if (
+        !log.write(JSON.stringify({ seq: ++seq, at: Date.now(), event: x.event ?? 'end' }) + '\n')
+      )
+        await once(log, 'drain')
+      if (x.outcome) {
+        const now = Date.now()
+        const enriched: Outcome = {
+          ...x.outcome,
+          generation: box.generation,
+          ...(x.outcome.fault && observe.possiblyExternal && job.repo.network
+            ? { uncertain: true }
+            : {}),
+          timings: {
+            ...(x.outcome.timings ?? {}),
+            engineStartMs: startedAt ? Math.max(0, startedAt - tDispatch) : undefined,
+            firstEventMs: firstEventAt ? Math.max(0, firstEventAt - (startedAt ?? tDispatch)) : undefined,
+            ttftMs: firstTextAt ? Math.max(0, firstTextAt - (startedAt ?? tDispatch)) : undefined,
+            runMs: Math.max(0, now - (startedAt ?? tDispatch)),
+          },
+        }
+        result = enriched
+        onOutcome?.(enriched)
+      }
+    }
+  })()
+  try {
+    const [code] = await Promise.all([exit, collect])
+    if (test)
+      return {
+        answer: '',
+        verified: code === 0,
+        ...(code === 0 ? {} : { fault: 'task', reason: 'Verification failed' }),
+      }
+    if (!dispatched) return prepareFailure('Sandbox closed before handshake. See stderr')
+    if (code !== 0 || !result || typeof result.answer !== 'string')
+      return { answer: '', fault: 'crash', uncertain: true, reason: 'Engine process failed' }
+    if (!archiveFinalized && archiveStream) await finalizeArchive(Boolean(result.resumable))
+    return result
+  } catch (e) {
+    child.kill('SIGKILL')
+    if (!dispatched && !test) return prepareFailure(e)
+    return { answer: '', fault: 'crash', uncertain: true, reason: err(e) }
+  } finally {
+    await observe.close()
+    log.end()
+    await finished(log).catch(() => {})
+    stderr.end()
+    await box.egress?.close()
+  }
+}
+
+export function isModelTextEvent(event: any): boolean {
+  if (!event || typeof event !== 'object') return false
+  if (typeof event.step_update?.text_delta === 'string' && event.step_update.text_delta.length > 0)
+    return true
+  if (
+    event.method === 'item/agentMessage/delta' ||
+    (event.method === 'item/completed' && event.params?.item?.type === 'agentMessage')
+  )
+    return true
+  const t = String(event.type ?? '')
+  const d = event.data ?? event.properties ?? {}
+  if (
+    (t === 'message.part.updated' || t === 'session.message.part.updated' || t.includes('text.delta')) &&
+    (d.part?.type === 'text' || typeof d.delta === 'string' || typeof d.text === 'string')
+  )
+    return true
+  return false
+}
+
+export function journal(j: Job) {
+  let seq = 0
+  function record(event: any) {
+    const d = event.data ?? event.properties ?? {}
+    const a =
+      event.params?.item ??
+      event.step_update?.tool_info ??
+      d.part ??
+      (typeof d.tool === 'object' ? d.tool : d)
+    const kind = String(
+      a?.name ??
+        a?.toolName ??
+        (typeof d.tool === 'string' ? d.tool : null) ??
+        a?.tool ??
+        a?.type ??
+        event.type ??
+        '',
+    )
+    const operation = String(event.method ?? event.type ?? event.step_update?.state ?? '')
+    const label = [kind, operation, a?.type, a?.toolID].join(' ')
+    // Under kernel --unshare-net + host EgressProxy, local shell commands cannot reach
+    // external hosts. Only cloud-side/remote tools can perform external side effects.
+    const remote =
+      /mcp|browser|external|plugin|web[_.-]?(?:fetch|search)|read_url|search_web/i.test(label)
+    if (
+      !remote &&
+      !/fileChange|tool|command|edit|shell|write|patch|search|read|glob|grep/i.test(label)
+    )
+      return
+    const terminal = /completed|failed|done|finished/i.test(operation)
+    const key = a?.id ?? a?.callID ?? d.callID ?? d.toolCallID ?? event.step_update?.step_index
+    if (j.repo.network && !/tool\.input\./.test(operation) && remote) record.possiblyExternal = true
+    const data = JSON.stringify({
+      possiblyExternal: record.possiblyExternal,
+      seq: ++seq,
+      attempt: j.attempt,
+      id: key,
+      kind,
+      operation,
+      terminal,
+      at: Date.now(),
+    })
+    // Buffered OS page-cache append (no per-event fsync) for immediate visibility with zero FD/sync overhead.
+    appendFileSync(join(dir(j.attempt), 'operations'), data + '\n', { mode: 0o600 })
+  }
+  record.possiblyExternal = false
+  record.close = async () => {}
+  return record
+}
