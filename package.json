@@ -1,10 +1,32 @@
 {
-  "name": "omen",
+  "name": "omen-mcp",
   "version": "3.0.1",
   "description": "Local headless multi-engine AI agent scheduler and MCP server with Linux bubblewrap and macOS Apple Seatbelt kernel isolation (inspired by WncFht/codex-run-mcp)",
+  "license": "MIT",
+  "author": "Zephyrion-Yuan",
+  "homepage": "https://github.com/Zephyrion-Yuan/omen#readme",
+  "bugs": {
+    "url": "https://github.com/Zephyrion-Yuan/omen/issues"
+  },
   "repository": {
     "type": "git",
-    "url": "https://github.com/Zephyrion-Yuan/omen.git"
+    "url": "git+https://github.com/Zephyrion-Yuan/omen.git"
+  },
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "ai-agents",
+    "codex",
+    "opencode",
+    "antigravity",
+    "claude-code",
+    "sandbox",
+    "bubblewrap",
+    "seatbelt",
+    "scheduler"
+  ],
+  "publishConfig": {
+    "access": "public"
   },
   "type": "module",
   "engines": {
@@ -17,6 +39,7 @@
   },
   "files": [
     "dist",
+    "LICENSE",
     "README.md",
     "GUIDE.md",
     "AUDIT.md",
@@ -26,7 +49,7 @@
     "pinitial/SKILL.md"
   ],
   "scripts": {
-    "build": "tsc -p tsconfig.json && chmod +x dist/cli.js dist/daemon.js dist/mcp.js",
+    "build": "tsc -p tsconfig.json && node scripts/write-version.mjs && chmod +x dist/cli.js dist/daemon.js dist/mcp.js",
     "sync:skills": "npm run build && node scripts/sync-skills.mjs",
     "typecheck": "tsc --noEmit",
     "test": "npm run build && node --test tests/*.test.mjs",

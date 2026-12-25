@@ -2,6 +2,7 @@ import type { ChildProcessWithoutNullStreams } from 'node:child_process'
 import { createInterface } from 'node:readline'
 import type { Job, Outcome } from '../types.js'
 import { prepareFailure, check } from '../paths.js'
+import { VERSION } from '../version.js'
 import { buildReaderProfile, readerSandboxMatches } from '../policy.js'
 import { quotaFor } from '../accounting.js'
 import { classify, serverRequest } from './engines.js'
@@ -52,7 +53,7 @@ export class CodexMux {
       this.calls.set(j.attempt, c)
       if (this.initialized) this.begin(c)
       else if (!this.sequence) {
-        this.rpc('initialize', { clientInfo: { name: 'omen', version: '3.0.1' } }, (x) => {
+        this.rpc('initialize', { clientInfo: { name: 'omen', version: VERSION } }, (x) => {
           check(!x.error, 'Codex initialization failed')
           this.initialized = true
           this.send({ method: 'initialized', params: {} })

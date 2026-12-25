@@ -5,6 +5,7 @@ import { darwinAccountSpawn, darwinAccountSync } from './sandbox-darwin.js'
 import { projectProfile, ProfileBusy, type Scope, type Identity } from './profiles.js'
 import { childEnv } from './network.js'
 import { check } from './paths.js'
+import { VERSION } from './version.js'
 
 type AuthState =
   | 'signed_in'
@@ -118,7 +119,7 @@ export async function refreshCodex(scope: Scope, e: Identity) {
     send({
       id: 1,
       method: 'initialize',
-      params: { clientInfo: { name: 'omen-refresh', version: '3.0.1' } },
+      params: { clientInfo: { name: 'omen-refresh', version: VERSION } },
     })
     for await (const line of input) {
       const v = JSON.parse(line)

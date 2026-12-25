@@ -6,7 +6,8 @@ import { tools } from './tools.js'
 import { Client } from './ipc.js'
 import { collectCallerMeta } from './caller.js'
 import { err } from './paths.js'
-const server = new Server({ name: 'omen', version: '3.0.1' }, { capabilities: { tools: {} } })
+import { VERSION } from './version.js'
+const server = new Server({ name: 'omen', version: VERSION }, { capabilities: { tools: {} } })
 const client = new Client(false, () => {
   const info = server.getClientVersion()
   return collectCallerMeta({

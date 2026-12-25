@@ -1,6 +1,6 @@
 # Omen 完整使用与运维手册（GUIDE）
 
-本手册面向 **Omen 3.0.1** 的日常使用者、团队维护者与高级运维人员，涵盖从零部署、**Linux / macOS 原生运行与远程 SSH 接入**、模型路由、账号安全、多写手并行合入到故障恢复的全部操作细节。
+本手册面向 **Omen 3.x** 的日常使用者、团队维护者与高级运维人员，涵盖从零部署、**Linux / macOS 原生运行与远程 SSH 接入**、模型路由、账号安全、多写手并行合入到故障恢复的全部操作细节。
 
 > 想先快速了解核心能力与实测性能，请先阅读 [README.md](./README.md)；想查阅底层架构改造与百路验收原始数据，请查看 [AUDIT.md](./AUDIT.md)。
 
@@ -29,12 +29,14 @@
 - 底层引擎按需安装：`codex`、`opencode`、`agy`
 
 ```bash
+# 推荐：直接通过 npm 全局安装
+npm install -g omen-mcp
+
+# 或从源码构建并软链到 ~/.local/bin
 git clone https://github.com/Zephyrion-Yuan/omen.git
 cd omen
 npm ci --ignore-scripts
 npm run build
-
-# 链接全局命令入口
 mkdir -p ~/.local/bin
 ln -sf "$PWD/dist/cli.js" ~/.local/bin/omen
 ln -sf "$PWD/dist/daemon.js" ~/.local/bin/omend
@@ -48,11 +50,10 @@ omen doctor
 关键目录与文件（全部与代码仓解耦，绝不提交进 Git）：
 - **用户配置**：`${XDG_CONFIG_HOME:-~/.config}/omen/models.jsonc`（以及 `proxy.env`，权限 `0600`）
 - **运行状态与数据库**：`${XDG_STATE_HOME:-~/.local/state}/omen/`（含 `omen.db`、`omend.sock`、`admin.sock`、`accounts/`、`runs/`）
-- **同一用户、同一个状态目录只能运行一个 `omend` 实例**。升级或更换安装目录前请确认无在途任务，随后在新位置执行 `omen init --offline` 并重启服务：
+- **同一用户、同一个状态目录只能运行一个 `omend` 实例**。升级或更换安装目录前请确认无在途任务，随后在新位置执行 `omen init --offline --preserve-proxy`（保留既有 `proxy.env`）并重启服务：
 
 ```bash
-omen init --offline
-systemctl --user restart omend.service
+omen init --offline --preserve-proxy && systemctl --user restart omend.service
 ```
 
 > 若希望仅在前台调试、不安装 systemd 服务，可执行：`omen init --offline --no-service && omend`。
@@ -79,12 +80,14 @@ Omen 3.0.1 原生支持 macOS（Apple Silicon & Intel），使用 macOS 内置 *
 - 底层引擎按需安装：`codex`、`opencode`、`agy`
 
 ```bash
+# 推荐：直接通过 npm 全局安装
+npm install -g omen-mcp
+
+# 或从源码构建并软链到 ~/.local/bin
 git clone https://github.com/Zephyrion-Yuan/omen.git ~/.local/lib/omen
 cd ~/.local/lib/omen
 npm ci --ignore-scripts
 npm run build
-
-# 链接全局命令入口（确保 ~/.local/bin 在 PATH 中）
 mkdir -p ~/.local/bin
 ln -sf "$PWD/dist/cli.js" ~/.local/bin/omen
 ln -sf "$PWD/dist/daemon.js" ~/.local/bin/omend
@@ -167,6 +170,312 @@ ssh -NT -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 \
 - MCP 进程只是轻量级请求转发层，客户端断开连接**不会**中止已提交的后台任务；
 - MCP 客户端、CLI 与守护进程必须使用一致的 `XDG_CONFIG_HOME` / `XDG_STATE_HOME`；
 - 仓库自带 `squad-omen`、`swarm-omen`、`roster-omen`、`pinitial` 四个 `SKILL.md`，可按需软链到各 Agent 的全局技能目录（如 `~/.gemini/skills/`、`~/.codex/skills/`、`~/.claude/skills/`、`~/.config/opencode/skills/`），指导主 Agent 始终通过 Omen 派发多模型任务而非直接裸调子 CLI。
+
+### 1.6 无缝升级与现有机器迁移
+
+Omen 的程序文件与核心用户数据**解耦存放**：
+- 用户配置：`models.jsonc` 保存在 `${XDG_CONFIG_HOME:-~/.config}/omen/`（注意：Linux 下执行 `omen init` 会根据当前 shell 环境变量重新生成同目录的 `proxy.env`）
+- 历史数据库、Socket 与沙箱凭据保存在 `${XDG_STATE_HOME:-~/.local/state}/omen/`（`omen.db`、`accounts/`、`runs/`）
+
+操作时请始终遵守两条原则：**先用 `omen ps` 确认无活跃在途任务，再重启后台守护进程 `omend`；跨版本升级前使用 SQLite `VACUUM INTO` 生成包含全部 WAL 事务的完整备份**（`omen.db` 运行在 WAL 模式，单纯 `cp omen.db` 在未强制 checkpoint 时会遗漏仍在 `omen.db-wal` 中已提交的事务；详见 [8.4 数据库升级](#84-数据库升级与常见报错速查)）。
+
+#### A. 已通过 npm 安装的日常无缝升级
+
+```bash
+# 1. 确认当前没有正在执行的后台 Agent（active: 0）
+omen ps
+
+# 2. 校验源库存在且包含完整 Omen 表结构后，使用 node:sqlite 执行 VACUUM INTO（原子包含全部 WAL 事务，兼容 XDG_STATE_HOME）
+#    仅当输出 "Backup OK" 时再继续执行下一步升级！
+CONF_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/omen"
+STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/omen"
+BAK="$STATE_DIR/omen.db.bak.$(date +%Y%m%d-%H%M%S)"
+node -e '
+  const fs = require("node:fs");
+  const { DatabaseSync } = require("node:sqlite");
+  const [src, dst] = process.argv.slice(1);
+  if (!fs.existsSync(src)) throw new Error("Database not found: " + src);
+  const db = new DatabaseSync(src);
+  db.exec("PRAGMA busy_timeout=5000");
+  const uv = db.prepare("PRAGMA user_version").get().user_version;
+  const tables = db.prepare("SELECT count(*) AS n FROM sqlite_master WHERE type=\x27table\x27 AND name IN (\x27runs\x27,\x27tasks\x27,\x27events\x27,\x27attempts\x27)").get().n;
+  if (!uv || uv <= 0 || tables !== 4) throw new Error(`Not a valid Omen DB (user_version=${uv}, tables=${tables})`);
+  db.exec("VACUUM INTO \x27" + dst.replaceAll("\x27", "\x27\x27") + "\x27");
+  db.close();
+' "$STATE_DIR/omen.db" "$BAK" && test -s "$BAK" && echo "Backup OK: $BAK"
+```
+
+确认上方输出 `Backup OK` 后，更新全局包：
+```bash
+# 若改用 GitHub Releases 下载的 tarball（npm install -g ./omen-mcp-X.Y.Z.tgz），
+# 仍需可访问 npm registry 或已具备完整依赖缓存以解析 package.json 中的 4 个运行期依赖。
+npm install -g omen-mcp@latest
+```
+
+**第 4 步：按操作系统刷新并重启后台守护进程**
+- **Linux（systemd）**：加上 `--preserve-proxy` 可原样保留既有 `$CONF_DIR/proxy.env` 不被当前 shell 覆盖（若尚未存在则会正常创建），随后显式 `restart` 切换到新进程：
+  ```bash
+  omen init --offline --preserve-proxy && systemctl --user restart omend.service
+  ```
+  > 若你正是要按当前 shell 新导出的代理变量刷新 `proxy.env`，去掉 `--preserve-proxy` 即可：`omen init --offline && systemctl --user restart omend.service`。
+- **macOS（launchd）**：`omen init --offline` 内部已自动执行 `launchctl bootout` + 等待退出 + `bootstrap` 重载，直接运行：
+  ```bash
+  omen init --offline
+  ```
+
+**第 5 步：验证 CLI 与运行中的守护进程版本一致**
+```bash
+omen doctor   # 确认输出的 version 与 daemonVersion 一致，且 service 为 "connected"
+omen ps -a -n 5
+```
+
+> **提示**：已经打开的 MCP 客户端会话（Agy / Codex / Claude Code / OpenCode）内的旧 `omen-mcp` 子进程仍保留启动时加载的旧代码；重连或新开会话后即可自动切换到新版 `omen-mcp` 入口。
+
+#### B. 现有机器从源码目录迁移至 npm 全局包（配置与凭据无损保留）
+
+如果你此前是把源码放在 `~/.local/lib/omen-core/3.0.1/` 或 `~/.local/lib/omen/`，并通过 `~/.local/bin/{omen,omend,omen-mcp}` 软链运行，请按以下步骤安全迁移（特别兼容 `npm prefix -g` 本身就是 `~/.local` 的环境）：
+
+```bash
+# 1. 确认无活跃任务、用 VACUUM INTO 备份数据库，并核对旧源码路径与当前软链目标
+omen ps
+CONF_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/omen"
+STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/omen"
+OLD_OMEN_DIR="$HOME/.local/lib/omen"   # 按本机实际旧目录修改，例如 "$HOME/.local/lib/omen-core/3.0.1"
+BAK="$STATE_DIR/omen.db.bak.$(date +%Y%m%d-%H%M%S)"
+node -e '
+  const fs = require("node:fs");
+  const { DatabaseSync } = require("node:sqlite");
+  const [src, dst] = process.argv.slice(1);
+  if (!fs.existsSync(src)) throw new Error("Database not found: " + src);
+  const db = new DatabaseSync(src);
+  db.exec("PRAGMA busy_timeout=5000");
+  const uv = db.prepare("PRAGMA user_version").get().user_version;
+  const tables = db.prepare("SELECT count(*) AS n FROM sqlite_master WHERE type=\x27table\x27 AND name IN (\x27runs\x27,\x27tasks\x27,\x27events\x27,\x27attempts\x27)").get().n;
+  if (!uv || uv <= 0 || tables !== 4) throw new Error(`Not a valid Omen DB (user_version=${uv}, tables=${tables})`);
+  db.exec("VACUUM INTO \x27" + dst.replaceAll("\x27", "\x27\x27") + "\x27");
+  db.close();
+' "$STATE_DIR/omen.db" "$BAK" && test -s "$BAK" && echo "Backup OK: $BAK"
+npm prefix -g
+ls -l "$HOME/.local/bin/omen" "$HOME/.local/bin/omend" "$HOME/.local/bin/omen-mcp" 2>/dev/null || true
+```
+
+确认上方输出 `Backup OK` 后，安全移除指向旧源码目录的软链并安装全局包（若 `npm install -g` 因网络或源站故障失败，会自动恢复原有软链，不会让本机丢失 CLI 入口）：
+```bash
+# 2. 先强校验 OLD_OMEN_DIR 为已存在的非根目录，移除指向该目录的旧软链并立刻安装全局 npm 包；
+#    若 npm install -g 失败则自动恢复原软链！
+node -e '
+  const fs = require("node:fs"), path = require("node:path");
+  const { execFileSync } = require("node:child_process");
+  const oldArg = process.argv[1];
+  const binDir = path.join(process.env.HOME, ".local", "bin");
+  if (!oldArg || !fs.existsSync(oldArg) || !fs.statSync(oldArg).isDirectory()) {
+    throw new Error("Invalid OLD_OMEN_DIR: " + oldArg);
+  }
+  const oldReal = fs.realpathSync.native(oldArg);
+  if (oldReal === "/") throw new Error("Refusing root directory");
+  const binReal = fs.existsSync(binDir) ? fs.realpathSync.native(binDir) : binDir;
+  const isUnder = (p, base) => p === base || p.startsWith(base + path.sep);
+  const removed = [];
+  try {
+    const candidates = [];
+    for (const b of ["omen", "omend", "omen-mcp"]) {
+      const linkPath = path.join(binDir, b);
+      let st;
+      try { st = fs.lstatSync(linkPath); } catch (e) {
+        if (e?.code === "ENOENT") continue;
+        throw e;
+      }
+      if (!st.isSymbolicLink()) continue;
+      const rawTarget = fs.readlinkSync(linkPath);
+      let resolved;
+      let isDangling = false;
+      try {
+        resolved = fs.realpathSync.native(linkPath);
+      } catch (e) {
+        if (e?.code !== "ENOENT" && e?.code !== "ENOTDIR") throw e;
+        isDangling = true;
+        resolved = path.resolve(binReal, rawTarget);
+      }
+      const oldLex = path.resolve(oldArg);
+      const match = isDangling
+        ? (isUnder(resolved, oldReal) || isUnder(resolved, oldLex))
+        : isUnder(resolved, oldReal);
+      if (match) candidates.push({ linkPath, rawTarget });
+    }
+    for (const item of candidates) {
+      fs.unlinkSync(item.linkPath);
+      removed.push(item);
+      console.log("Removed old symlink:", item.linkPath, "->", item.rawTarget);
+    }
+    execFileSync("npm", ["install", "-g", "omen-mcp"], { stdio: "inherit" });
+  } catch (err) {
+    for (const { linkPath, rawTarget } of removed) {
+      try {
+        fs.lstatSync(linkPath);
+        console.error("Skipped restoring symlink (path already occupied):", linkPath);
+      } catch (statErr) {
+        if (statErr?.code === "ENOENT") {
+          try {
+            fs.symlinkSync(rawTarget, linkPath);
+            console.error("Restored symlink:", linkPath, "->", rawTarget);
+          } catch (symErr) {
+            console.error("Failed to restore symlink:", linkPath, symErr.message);
+          }
+        } else {
+          console.error("Could not inspect symlink path during restore:", linkPath, statErr.message);
+        }
+      }
+    }
+    throw err;
+  }
+' "$OLD_OMEN_DIR" && hash -r && which -a omen omend omen-mcp && omen --version
+```
+
+随后按 **第 4 步（Linux `omen init --offline --preserve-proxy && systemctl --user restart omend.service` / macOS `omen init --offline`）** 切到新守护进程，并验证：
+
+```bash
+omen doctor   # 确认 version 与 daemonVersion 一致且 service 为 "connected"
+omen models table
+omen auth status
+```
+
+**第 5 步：更新 MCP 客户端与清理旧源码目录前的三项必查**
+1. 若各 MCP 客户端配置此前写死了旧源码 `dist/mcp.js` 或已移除的 `~/.local/bin/omen-mcp`，更新为 `which omen-mcp` 输出的新路径。
+2. 全面检查 `$STATE_DIR`、`$CONF_DIR`、新安装的 npm 全局包目录（`$(npm root -g)/omen-mcp`）、`repos[*].path`、`repos[*].toolDirs` 以及 `autoGrant.roots` 是否落在 `$OLD_OMEN_DIR` 内（避免误删自定义状态/配置目录或新安装的全局包，也避免删除后导致 `registry.ts` 校验失败）：
+   ```bash
+   NPM_ROOT="$(npm root -g)" &&
+     test -n "$NPM_ROOT" &&
+     test -d "$NPM_ROOT/omen-mcp" &&
+     omen models show | node -e '
+       const fs = require("node:fs"), path = require("node:path");
+       const [oldArg, confDir, stateDir, npmPkgDir] = process.argv.slice(1);
+       if (!npmPkgDir || !fs.existsSync(npmPkgDir) || !fs.statSync(npmPkgDir).isDirectory()) {
+         throw new Error("Unable to locate installed global omen-mcp package: " + npmPkgDir);
+       }
+       const oldReal = fs.realpathSync.native(oldArg);
+       const isUnder = (p, base) => p === base || p.startsWith(base + path.sep);
+       const canon = (p) => { try { return fs.realpathSync.native(p); } catch { return path.resolve(p); } };
+       const hits = [];
+       for (const [label, dir] of [
+         ["XDG_CONFIG_HOME/omen", confDir],
+         ["XDG_STATE_HOME/omen", stateDir],
+         ["npm global omen-mcp", npmPkgDir],
+       ]) {
+         if (dir && isUnder(canon(dir), oldReal)) hits.push(`${label} (${dir})`);
+       }
+       const cfg = JSON.parse(fs.readFileSync(0, "utf8"));
+       for (const [k, r] of Object.entries(cfg.repos || {})) {
+         if (r?.path && isUnder(canon(r.path), oldReal)) hits.push(`repos.${k}.path (${r.path})`);
+         for (const td of r?.toolDirs || []) {
+           if (td && isUnder(canon(td), oldReal)) hits.push(`repos.${k}.toolDirs (${td})`);
+         }
+       }
+       for (const rt of cfg.autoGrant?.roots || []) {
+         if (rt && isUnder(canon(rt), oldReal)) hits.push(`autoGrant.roots (${rt})`);
+       }
+       if (hits.length) {
+         console.error("ACTION REQUIRED: migrate or remove these references before deleting old checkout:\n - " + hits.join("\n - "));
+         process.exit(2);
+       }
+       console.log("OK: no state/config/npm-package/repo/toolDir/autoGrant references inside old checkout");
+     ' "$OLD_OMEN_DIR" "$CONF_DIR" "$STATE_DIR" "$NPM_ROOT/omen-mcp"
+   ```
+3. 将指向 `$OLD_OMEN_DIR` 的全局 `SKILL.md` 软链（如 `~/.gemini/skills/`、`~/.codex/skills/`、`~/.claude/skills/`、`~/.config/opencode/skills/`）改链到新包目录 `$(npm root -g)/omen-mcp/<skill>/SKILL.md`。
+
+全部确认无误后，再清理旧源码目录（`rm -rf "$OLD_OMEN_DIR"`）。
+
+#### C. 版本回滚与数据库兼容性说明
+
+- **同 Schema 版本内回滚**（例如均使用 SQLite Schema v17 的 `3.0.x` 小版本之间）可直接切换：
+  ```bash
+  omen ps                                # 确认无活跃任务
+  npm install -g omen-mcp@<旧版本号>      # 例如 omen-mcp@3.0.1
+  ```
+  安装成功后按平台重启守护进程并验证：
+  - Linux：
+    ```bash
+    omen init --offline --preserve-proxy && systemctl --user restart omend.service && omen doctor
+    ```
+  - macOS：
+    ```bash
+    omen init --offline && omen doctor
+    ```
+- **跨 Schema 升级后的回滚**：如果未来新版升级了 SQLite `user_version` Schema，旧版二进制会显式拒绝打开更新后的 `omen.db`（fail-closed）。此时需严格按顺序执行：
+  1. 先停止当前 `omend` 并确认进程已退出：
+     - Linux：`systemctl --user stop omend.service`
+     - macOS：`launchctl bootout "gui/$(id -u)/io.omen.omend"` 后等待 `launchctl print "gui/$(id -u)/io.omen.omend"` 返回退出
+  2. 安装目标旧版并确认 CLI 已切换成功（若安装失败，严禁执行下一步数据库替换！）：
+     ```bash
+     npm install -g omen-mcp@<旧版本号> && omen --version
+     ```
+  3. 校验 `$BAK` 确为有效且与目标旧版兼容的 Omen 数据库；若现网 `omen.db` 存在则先用 `VACUUM INTO` 生成单文件快照 `$PRE_BAK`（若无 `omen.db` 但存在孤立 `-wal`/`-shm` 则先移入留存目录而非盲删），确认保全完成后再原子替换 `omen.db`：
+     ```bash
+     STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/omen"
+     BAK="$STATE_DIR/omen.db.bak.<时间戳>"   # 替换为升级前 VACUUM INTO 生成的实际备份文件
+     TS="$(date +%Y%m%d-%H%M%S)"
+     PRE_BAK="$STATE_DIR/omen.db.pre-rollback.$TS"
+     ORPHAN_DIR="$STATE_DIR/omen.db.orphan-wal.$TS"
+     TMP_DB="$STATE_DIR/omen.db.restore.tmp"
+     # 校验目标备份包含 Omen 核心表结构，且其 user_version <= 目标旧版支持的最高 Schema 版本（3.0.x 为 17）
+     TARGET_MAX_SCHEMA=17
+     node -e '
+       const fs = require("node:fs"), path = require("node:path");
+       const { DatabaseSync } = require("node:sqlite");
+       const [bak, live, preBak, orphanDir, maxSchema] = process.argv.slice(1);
+       if (!bak || !fs.existsSync(bak)) throw new Error("Missing backup: " + bak);
+       const bdb = new DatabaseSync(bak);
+       const uv = bdb.prepare("PRAGMA user_version").get().user_version;
+       const tables = bdb.prepare("SELECT count(*) AS n FROM sqlite_master WHERE type=\x27table\x27 AND name IN (\x27runs\x27,\x27tasks\x27,\x27events\x27,\x27attempts\x27)").get().n;
+       bdb.close();
+       if (!uv || uv <= 0 || uv > Number(maxSchema) || tables !== 4) {
+         throw new Error(`Backup DB incompatible with target version (user_version=${uv}, max=${maxSchema}, tables=${tables})`);
+       }
+       if (fs.existsSync(live)) {
+         const ldb = new DatabaseSync(live);
+         ldb.exec("PRAGMA busy_timeout=5000");
+         ldb.exec("VACUUM INTO \x27" + preBak.replaceAll("\x27", "\x27\x27") + "\x27");
+         ldb.close();
+         if (!fs.statSync(preBak).size) throw new Error("Empty pre-rollback snapshot: " + preBak);
+         console.log("Pre-rollback snapshot saved:", preBak);
+       } else {
+         const sidecars = [live + "-wal", live + "-shm"].filter((p) => fs.existsSync(p));
+         if (sidecars.length) {
+           fs.mkdirSync(orphanDir, { recursive: true });
+           for (const sc of sidecars) fs.renameSync(sc, path.join(orphanDir, path.basename(sc)));
+           console.log("Preserved orphan WAL/SHM files in:", orphanDir);
+         } else {
+           console.log("No prior omen.db found; proceeding to restore.");
+         }
+       }
+     ' "$BAK" "$STATE_DIR/omen.db" "$PRE_BAK" "$ORPHAN_DIR" "$TARGET_MAX_SCHEMA" &&
+       cp -p "$BAK" "$TMP_DB" && test -s "$TMP_DB" &&
+       rm -f "$STATE_DIR/omen.db-wal" "$STATE_DIR/omen.db-shm" &&
+       mv -f "$TMP_DB" "$STATE_DIR/omen.db" &&
+       echo "Restored OK"
+     ```
+  4. 启动旧版守护进程并核对 `omen doctor`：
+     - Linux：`omen init --offline --preserve-proxy && systemctl --user restart omend.service && omen doctor`
+     - macOS：`omen init --offline && omen doctor`
+
+### 1.7 开源发版流程（npm + GitHub Release）
+
+仓库已内置 [.github/workflows/release.yml](./.github/workflows/release.yml) 自动化发版流水线：
+1. 在 GitHub 仓库 `Settings -> Secrets and variables -> Actions` 中配置具备发布权限的 `NPM_TOKEN`（npm Automation Token）。
+2. 本地更新版本号、同步技能文档并核验打包白名单：
+   ```bash
+   npm version patch --no-git-tag-version   # 或 minor / major（同步更新 package.json 与 package-lock.json）
+   npm run sync:skills                      # 同步更新生成的 SKILL.md 标题版本与工具 schema
+   npm pack --dry-run                       # 发包前本地核验打包白名单
+   VER="$(node -p 'require("./package.json").version')"
+   git add package.json package-lock.json squad-omen/SKILL.md swarm-omen/SKILL.md roster-omen/SKILL.md
+   git commit -m "chore(release): v${VER}"
+   git tag -a "v${VER}" -m "Release v${VER}"
+   git push origin main "v${VER}"
+   ```
+3. 推送 `v*` 附注 Tag 后，Workflow 自动执行两阶段流水线：
+   - **`verify` 阶段（`ubuntu-latest` + `macos-latest`，只读 `contents: read`）**：校验 npm 发布用 SemVer 规范（严格 SemVer 2.0.0 子集，禁止 npm 不允许的 `+build` 元数据且主/次/修订号不超过 `Number.MAX_SAFE_INTEGER`）与锁文件一致性、密钥/宿主路径防泄密检查、`npm ci --ignore-scripts`、类型检查与构建（生成 `dist/version.json`）、`SKILL.md` 一致性校验、跨平台单测（含 macOS Apple Seatbelt 实测），以及**双平台 `npm pack` + 隔离安装 `omen --version` 冒烟校验**。
+   - **`publish` 阶段（仅 Tag 触发，按需授予 `actions: read` + `contents: write` + `id-token: write`）**：下载并校验 `verify` 阶段同一份 `.tgz` 产物与 `SHA256SUMS.txt` / `sha512` 完整性；按 `(run_started_at, run_id)` 票据序分页检查全部活跃 `push` 运行实现串行发布（45 分钟等待上限，不取消并发推送的多个 Tag，同时消除并发修改 npm dist-tag 竞争）；先发布至哈希隔离临时 dist-tag，再基于 npm 已发布全集做 `BigInt` SemVer 比较以单调推进 `latest`/`next`/`maintenance-vN`（自动补齐缺失 channel，并在重跑时校验 `dist.integrity` 一致性），最后幂等创建或恢复（同步 `draft`/`prerelease` 状态）GitHub Release。
+4. 也可以在 GitHub Actions 页面手动触发 `workflow_dispatch` 执行纯 Dry-Run 演练（全程仅使用 `contents: read` 权限，不发布 npm、不创建 Release，仅上传可下载校验的 tarball 构建产物）。
 
 ---
 
@@ -653,7 +962,7 @@ omen reconcile <ATTEMPT> <TASK_ID>
 
 ### 8.4 数据库升级与常见报错速查
 
-- 升级 Omen 版本前，先确认无活跃运行、停止旧 `omend.service` 并备份 `~/.local/state/omen/omen.db`；首次启动新版会自动完成 SQLite schema 平滑迁移。
+- 升级 Omen 版本前，先通过 `omen ps` 确认无活跃运行，使用 [1.6 无缝升级与现有机器迁移](#16-无缝升级与现有机器迁移) 中的 SQLite `VACUUM INTO` 命令备份 `${XDG_STATE_HOME:-~/.local/state}/omen/omen.db`（确保包含全部未落盘 WAL 事务），再升级并重启守护进程；首次启动新版会自动完成 SQLite schema 平滑迁移。
 
 | 常见错误 | 原因与处理方式 |
 |---|---|

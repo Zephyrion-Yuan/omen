@@ -1,9 +1,10 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { setTimeout as sleep } from 'node:timers/promises'
 
 // P1-02: Never inherit an external forwarded OMEN_SOCKET in tests!
@@ -14,6 +15,7 @@ process.env.XDG_STATE_HOME = join(root, 'state')
 process.on('exit', () => rmSync(root, { recursive: true, force: true }))
 
 const { collectCallerMeta, sanitizeText, sliceSafeLength } = await import('../dist/caller.js')
+const { VERSION } = await import('../dist/version.js')
 const { formatPs, formatDuration, displayWidth, truncateWidth } = await import('../dist/ps-ui.js')
 const { Store } = await import('../dist/storage/store.js')
 const { Router, initial } = await import('../dist/registry.js')
@@ -1029,7 +1031,38 @@ test('daemon IPC & CLI: ps requires admin socket, stays queued under memory budg
       }
       assert.equal(flipped, true, 'closing caller socket must flip caller.connected to false')
 
-      // 4. CLI `omen ps --json`, `--repo=...` syntax, and R2 P3-01 strict flag rejection
+      // 4. CLI `omen --version`, `omen doctor.daemonVersion`, sandboxed `dist/version.json`,
+      //    `omen ps --json`, `--repo=...` syntax, and strict flag rejection
+      const pkgVersion = JSON.parse(readFileSync(join(process.cwd(), 'package.json'), 'utf8')).version
+      assert.equal(VERSION, pkgVersion, 'dist/version.js VERSION must match package.json version')
+      // Simulate Linux bwrap `/opt/omen` & macOS Seatbelt where ONLY `dist/` is mounted/readable
+      // (no parent `package.json` exists): `dist/version.js` MUST still resolve `VERSION` via `dist/version.json`!
+      const isolatedDist = join(root, 'isolated-opt-omen')
+      mkdirSync(isolatedDist, { recursive: true })
+      copyFileSync(join(process.cwd(), 'dist/version.js'), join(isolatedDist, 'version.js'))
+      copyFileSync(join(process.cwd(), 'dist/version.json'), join(isolatedDist, 'version.json'))
+      const isolatedMod = await import(pathToFileURL(join(isolatedDist, 'version.js')).href)
+      assert.equal(
+        isolatedMod.VERSION,
+        pkgVersion,
+        'sandboxed dist/version.js without parent package.json must resolve VERSION via dist/version.json',
+      )
+
+      const cliVersion = execFileSync(process.execPath, [cliPath, '--version'], {
+        env,
+        encoding: 'utf8',
+      }).trim()
+      assert.equal(cliVersion, pkgVersion, 'omen --version must print package.json version')
+      const doctorOut = JSON.parse(
+        execFileSync(process.execPath, [cliPath, 'doctor'], { env, encoding: 'utf8' }),
+      )
+      assert.equal(doctorOut.version, pkgVersion, 'omen doctor.version must match package.json version')
+      assert.equal(
+        doctorOut.daemonVersion,
+        pkgVersion,
+        'omen doctor.daemonVersion must report live running daemon version',
+      )
+
       const outJson = execFileSync(process.execPath, [cliPath, 'ps', '--repo=repo-alpha', '--json'], {
         env,
         encoding: 'utf8',

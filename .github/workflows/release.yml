@@ -1,0 +1,504 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: Verify (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Verify package metadata, npm SemVer tag (no +build), and lockfile consistency
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            // Strict npm release SemVer subset: SemVer 2.0.0 without +build metadata,
+            // length <= 256, and core numeric components <= Number.MAX_SAFE_INTEGER (matching npm node-semver).
+            const NPM_SEMVER_RE = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-(?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*)(?:\.(?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*))*)?$/;
+            const MAX_CORE = BigInt(Number.MAX_SAFE_INTEGER);
+            const isValidNpmSemver = (v) => {
+              if (typeof v !== "string" || v.length > 256 || !NPM_SEMVER_RE.test(v)) return false;
+              if (Buffer.byteLength(`omen-mcp-${v}.tgz`, "utf8") > 255) return false;
+              const dash = v.indexOf("-");
+              const core = (dash === -1 ? v : v.slice(0, dash)).split(".");
+              return core.every((part) => BigInt(part) <= MAX_CORE);
+            };
+            const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+            const lock = JSON.parse(fs.readFileSync("package-lock.json", "utf8"));
+            if (pkg.name !== "omen-mcp") throw new Error("Expected package.json name to be omen-mcp");
+            if (pkg.license !== "MIT") throw new Error("Expected package.json license to be MIT");
+            if (!isValidNpmSemver(pkg.version)) throw new Error("Invalid npm release SemVer package.json version: " + pkg.version);
+            if (!fs.existsSync("LICENSE")) throw new Error("Missing LICENSE file");
+            if (lock.name !== pkg.name || lock.packages?.[""]?.name !== pkg.name) {
+              throw new Error("package-lock.json name does not match package.json");
+            }
+            if (lock.version !== pkg.version || lock.packages?.[""]?.version !== pkg.version) {
+              throw new Error("package-lock.json version does not match package.json");
+            }
+            if (process.env.EVENT_NAME === "push") {
+              const ref = process.env.REF_NAME || "";
+              if (!ref.startsWith("v") || !isValidNpmSemver(ref.slice(1))) {
+                throw new Error("Invalid npm release SemVer tag (no +build metadata): " + ref);
+              }
+              if (ref !== "v" + pkg.version) {
+                throw new Error(`Tag ${ref} does not match package.json version v${pkg.version}`);
+              }
+            }
+            console.log("Metadata OK:", pkg.name + "@" + pkg.version, "(" + pkg.license + ")");
+          '
+
+      - name: Secret and host-path leak guard
+        run: |
+          set +e
+          MATCHES="$(git grep -l -E '(/(home|Users)/[A-Za-z0-9._-]+/(ai-system|Desktop|Documents|Library)|sk-[A-Za-z0-9]{20,}|ghp_[A-Za-z0-9]{30,}|npm_[A-Za-z0-9]{30,})' -- . ':!tests/' ':!.github/')"
+          RC=$?
+          set -e
+          if [ "$RC" -eq 0 ]; then
+            echo "::error::Potential credential or machine-specific host path detected in tracked files:"
+            printf '%s\n' "$MATCHES"
+            exit 1
+          elif [ "$RC" -ne 1 ]; then
+            echo "::error::git grep failed with exit code $RC"
+            exit "$RC"
+          fi
+
+      - name: Install dependencies (no lifecycle scripts)
+        run: npm ci --ignore-scripts
+
+      - name: Typecheck and build
+        run: npm run typecheck && npm run build
+
+      - name: Verify SKILL.md files match dist/tools.js and package.json version
+        run: |
+          npm run sync:skills
+          git diff --exit-code squad-omen/SKILL.md swarm-omen/SKILL.md roster-omen/SKILL.md
+
+      - name: Run cross-platform test suites
+        env:
+          XDG_CONFIG_HOME: ${{ runner.temp }}/omen-conf
+          XDG_STATE_HOME: ${{ runner.temp }}/omen-state
+        run: |
+          mkdir -p "$XDG_CONFIG_HOME" "$XDG_STATE_HOME"
+          node --test tests/core.test.mjs tests/grants.test.mjs tests/ps.test.mjs tests/auth-import.test.mjs tests/darwin.test.mjs tests/unit-file.test.mjs
+
+      - name: Pack tarball, validate manifest, and smoke-test isolated install
+        id: pack
+        run: |
+          PACK_JSON="$(npm pack --json)"
+          TARBALL="$(printf '%s' "$PACK_JSON" | node -e '
+            const fs = require("node:fs");
+            const data = JSON.parse(fs.readFileSync(0, "utf8"));
+            const files = new Set(data[0].files.map((f) => f.path));
+            for (const req of [
+              "package.json",
+              "LICENSE",
+              "README.md",
+              "GUIDE.md",
+              "dist/cli.js",
+              "dist/daemon.js",
+              "dist/mcp.js",
+              "dist/version.js",
+              "dist/version.json",
+            ]) {
+              if (!files.has(req)) throw new Error("Missing required tarball entry: " + req);
+            }
+            for (const f of files) {
+              if (f.startsWith(".scratch/") || f.startsWith("tests/") || f.endsWith(".db") || f.endsWith(".env")) {
+                throw new Error("Forbidden file included in npm tarball: " + f);
+              }
+            }
+            process.stdout.write(data[0].filename);
+          ')"
+          INTEGRITY="$(printf '%s' "$PACK_JSON" | node -e 'const d = JSON.parse(require("node:fs").readFileSync(0, "utf8")); process.stdout.write(d[0].integrity)')"
+          echo "tarball=$TARBALL" >> "$GITHUB_OUTPUT"
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum "$TARBALL" > SHA256SUMS.txt
+          else
+            shasum -a 256 "$TARBALL" > SHA256SUMS.txt
+          fi
+          printf '%s\n' "$INTEGRITY" > TARBALL_INTEGRITY.txt
+          cat SHA256SUMS.txt
+
+          PREFIX="$RUNNER_TEMP/omen-tarball-smoke"
+          rm -rf "$PREFIX"
+          mkdir -p "$PREFIX"
+          npm install --ignore-scripts --prefix "$PREFIX" "./$TARBALL"
+          EXPECTED="$(node -p 'require("./package.json").version')"
+          ACTUAL="$("$PREFIX/node_modules/.bin/omen" --version)"
+          if [ "$ACTUAL" != "$EXPECTED" ]; then
+            echo "::error::Installed omen --version mismatch: expected=$EXPECTED actual=$ACTUAL"
+            exit 1
+          fi
+          for bin in omen omend omen-mcp; do
+            test -x "$PREFIX/node_modules/.bin/$bin"
+          done
+          echo "Tarball smoke test OK ($RUNNER_OS): omen $ACTUAL"
+
+      - name: Upload verified release tarball artifact
+        if: matrix.os == 'ubuntu-latest'
+        uses: actions/upload-artifact@v4
+        with:
+          name: omen-mcp-release-artifact
+          path: |
+            ${{ steps.pack.outputs.tarball }}
+            SHA256SUMS.txt
+            TARBALL_INTEGRITY.txt
+          retention-days: 7
+
+  publish:
+    name: Publish to npm & Create GitHub Release
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      actions: read
+      contents: write
+      id-token: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          registry-url: 'https://registry.npmjs.org'
+
+      - name: Download and verify exact tarball artifact from verify job
+        uses: actions/download-artifact@v4
+        with:
+          name: omen-mcp-release-artifact
+          path: release-dist
+
+      - name: Verify tarball checksum and integrity metadata
+        id: check_artifact
+        run: |
+          cd release-dist
+          sha256sum -c SHA256SUMS.txt
+          TARBALL="$(awk '{print $2}' SHA256SUMS.txt | head -n 1)"
+          INTEGRITY="$(cat TARBALL_INTEGRITY.txt)"
+          EXPECTED_TARBALL="$(node -e 'const p=require("../package.json"); process.stdout.write(`${p.name}-${p.version}.tgz`)')"
+          if [ "$TARBALL" != "$EXPECTED_TARBALL" ]; then
+            echo "::error::Tarball name mismatch: expected=$EXPECTED_TARBALL actual=$TARBALL"
+            exit 1
+          fi
+          COMPUTED_INTEGRITY="sha512-$(openssl dgst -sha512 -binary "$TARBALL" | openssl base64 -A)"
+          if [ "$COMPUTED_INTEGRITY" != "$INTEGRITY" ]; then
+            echo "::error::Tarball integrity mismatch: expected=$INTEGRITY actual=$COMPUTED_INTEGRITY"
+            exit 1
+          fi
+          # Emit an explicit local path (`./...`) so npm never interprets `dir/file` as GitHub shorthand.
+          echo "tarball=./release-dist/$TARBALL" >> "$GITHUB_OUTPUT"
+          echo "sums=./release-dist/SHA256SUMS.txt" >> "$GITHUB_OUTPUT"
+          echo "integrity=$INTEGRITY" >> "$GITHUB_OUTPUT"
+
+      - name: Serialize tag publication by (run_started_at, run_id) ticket order
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          MY_RUN_ID: ${{ github.run_id }}
+        run: |
+          node -e '
+            const repo = process.env.REPO;
+            const myId = BigInt(process.env.MY_RUN_ID);
+            const token = process.env.GH_TOKEN;
+            const deadline = Date.now() + 45 * 60 * 1000;
+            const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+            const headers = {
+              authorization: `Bearer ${token}`,
+              accept: "application/vnd.github+json",
+              "x-github-api-version": "2022-11-28",
+            };
+            const ghGet = async (url) => {
+              const res = await fetch(url, { headers });
+              if (!res.ok) throw new Error(`GitHub API ${url} failed: HTTP ${res.status}`);
+              return { data: await res.json(), link: res.headers.get("link") || "" };
+            };
+            const nextUrl = (link) => {
+              const m = link.match(/<([^>]+)>;\s*rel="next"/);
+              return m ? m[1] : null;
+            };
+            const scanStatusOnce = async (st, myStart) => {
+              const ids = [];
+              const blockers = new Map();
+              let pageCount = 0;
+              let url = `https://api.github.com/repos/${repo}/actions/workflows/release.yml/runs?event=push&status=${st}&per_page=100`;
+              while (url) {
+                pageCount++;
+                const { data, link } = await ghGet(url);
+                for (const r of data.workflow_runs || []) {
+                  ids.push(String(r.id));
+                  const rid = BigInt(r.id);
+                  if (rid === myId || r.status === "completed") continue;
+                  const rStart = Date.parse(r.run_started_at || "");
+                  const earlier = Number.isFinite(rStart)
+                    ? (rStart < myStart || (rStart === myStart && rid < myId))
+                    : rid < myId;
+                  if (earlier) blockers.set(String(r.id), { id: r.id, status: r.status });
+                }
+                url = nextUrl(link);
+              }
+              ids.sort();
+              return { sig: ids.join(","), blockers, pageCount };
+            };
+            const listActivePushRuns = async (myStart) => {
+              const blockers = new Map();
+              for (const st of ["queued", "in_progress", "waiting", "pending"]) {
+                let first = await scanStatusOnce(st, myStart);
+                // If >1 page existed with zero blockers, require two identical consecutive snapshots
+                // so a run completing mid-pagination cannot shift an earlier publisher across a page boundary.
+                while (first.pageCount > 1 && first.blockers.size === 0) {
+                  if (Date.now() >= deadline) {
+                    throw new Error(`Timed out stabilizing multi-page scan for workflow status=${st}`);
+                  }
+                  await sleep(2000);
+                  const second = await scanStatusOnce(st, myStart);
+                  if (second.blockers.size > 0 || second.pageCount === 1 || second.sig === first.sig) {
+                    first = second;
+                    break;
+                  }
+                  first = second;
+                }
+                for (const [k, v] of first.blockers) blockers.set(k, v);
+              }
+              return [...blockers.values()];
+            };
+            (async () => {
+              const { data: myRun } = await ghGet(`https://api.github.com/repos/${repo}/actions/runs/${myId}`);
+              const myStart = Date.parse(myRun.run_started_at || "");
+              if (!Number.isFinite(myStart)) {
+                throw new Error(`Unable to determine run_started_at for current run ${myId}`);
+              }
+              while (true) {
+                const blockers = await listActivePushRuns(myStart);
+                if (!blockers.length) {
+                  console.log(`Serialization lock acquired for run ${myId} (started ${myRun.run_started_at}).`);
+                  return;
+                }
+                if (Date.now() >= deadline) {
+                  throw new Error(
+                    `Timed out waiting for earlier release runs to finish: ${blockers.map((r) => r.id).join(", ")}`
+                  );
+                }
+                console.log(
+                  `Waiting for earlier release run(s) [${blockers.map((r) => `${r.id}(${r.status})`).join(", ")}] before npm publication...`
+                );
+                await sleep(10000);
+              }
+            })().catch((e) => {
+              console.error(e.message || e);
+              process.exit(1);
+            });
+          '
+
+      - name: Publish to npm (hash-scoped staging tag + SemVer dist-tag reconciliation)
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          TARBALL: ${{ steps.check_artifact.outputs.tarball }}
+          TARBALL_INTEGRITY: ${{ steps.check_artifact.outputs.integrity }}
+        run: |
+          if [ -z "$NODE_AUTH_TOKEN" ]; then
+            echo "::error::NPM_TOKEN secret is not configured. Add an npm automation token in Repository Settings -> Secrets and variables -> Actions."
+            exit 1
+          fi
+          node -e '
+            const { execFileSync } = require("node:child_process");
+            const { createHash } = require("node:crypto");
+            const fs = require("node:fs");
+            const path = require("node:path");
+            const NPM_SEMVER_RE = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-(?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*)(?:\.(?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*))*)?$/;
+            const MAX_CORE = BigInt(Number.MAX_SAFE_INTEGER);
+            const isValidNpmSemver = (v) => {
+              if (typeof v !== "string" || v.length > 256 || !NPM_SEMVER_RE.test(v)) return false;
+              const dash = v.indexOf("-");
+              const core = (dash === -1 ? v : v.slice(0, dash)).split(".");
+              return core.every((part) => BigInt(part) <= MAX_CORE);
+            };
+            const parse = (v) => {
+              const dash = v.indexOf("-");
+              const core = dash === -1 ? v : v.slice(0, dash);
+              const pre = dash === -1 ? "" : v.slice(dash + 1);
+              return { nums: core.split(".").map((n) => BigInt(n)), pre: pre ? pre.split(".") : [] };
+            };
+            const cmp = (a, b) => {
+              const pa = parse(a), pb = parse(b);
+              for (let i = 0; i < 3; i++) {
+                if (pa.nums[i] !== pb.nums[i]) return pa.nums[i] < pb.nums[i] ? -1 : 1;
+              }
+              if (!pa.pre.length && !pb.pre.length) return 0;
+              if (!pa.pre.length) return 1;
+              if (!pb.pre.length) return -1;
+              const len = Math.max(pa.pre.length, pb.pre.length);
+              for (let i = 0; i < len; i++) {
+                if (i >= pa.pre.length) return -1;
+                if (i >= pb.pre.length) return 1;
+                const ia = pa.pre[i], ib = pb.pre[i];
+                const na = /^\d+$/.test(ia), nb = /^\d+$/.test(ib);
+                if (na && nb) {
+                  const ba = BigInt(ia), bb = BigInt(ib);
+                  if (ba !== bb) return ba < bb ? -1 : 1;
+                } else if (na !== nb) {
+                  return na ? -1 : 1;
+                } else if (ia !== ib) {
+                  return ia < ib ? -1 : 1;
+                }
+              }
+              return 0;
+            };
+            const fetchMeta = async (pkgName) => {
+              const res = await fetch(`https://registry.npmjs.org/${encodeURIComponent(pkgName)}`, {
+                headers: {
+                  accept: "application/vnd.npm.install-v1+json",
+                  authorization: `Bearer ${process.env.NODE_AUTH_TOKEN}`,
+                  "cache-control": "no-cache",
+                },
+              });
+              if (res.status === 404) return null;
+              if (!res.ok) throw new Error(`npm registry query failed: HTTP ${res.status}`);
+              return await res.json();
+            };
+            const listDistTags = (pkgName) => {
+              const out = execFileSync("npm", ["dist-tag", "ls", pkgName], { encoding: "utf8" });
+              const tags = {};
+              for (const line of out.split(/\r?\n/)) {
+                const m = line.match(/^([^:\s]+):\s*(\S+)$/);
+                if (m) tags[m[1]] = m[2];
+              }
+              return tags;
+            };
+            const runNpm = (args) => execFileSync("npm", args, { stdio: "inherit" });
+
+            (async () => {
+              const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+              const pkgName = pkg.name;
+              const ver = pkg.version;
+              const tarballAbs = path.resolve(process.env.TARBALL);
+              if (!fs.existsSync(tarballAbs)) throw new Error("Verified tarball missing: " + tarballAbs);
+              const localIntegrity = process.env.TARBALL_INTEGRITY;
+              const isPre = ver.includes("-");
+              const major = ver.split(".")[0];
+              // Hash-scoped staging tag avoids collisions between e.g. 3.0.1-rc.1 and 3.0.1-rc-1.
+              const tempTag = `staging-${createHash("sha256").update(ver).digest("hex").slice(0, 16)}`;
+
+              // 1. Check whether this version is already published (fail closed if integrity differs).
+              let meta = await fetchMeta(pkgName);
+              const existing = meta?.versions?.[ver];
+              if (existing) {
+                const remoteIntegrity = existing?.dist?.integrity;
+                if (!remoteIntegrity || remoteIntegrity !== localIntegrity) {
+                  throw new Error(
+                    `Refusing recovery: ${pkgName}@${ver} is already on npm with integrity ${remoteIntegrity || "unknown"}, which does not match verified tarball ${localIntegrity}.`
+                  );
+                }
+                console.log(`${pkgName}@${ver} already exists on npm with matching integrity; reconciling dist-tags.`);
+              } else {
+                // Publish to a collision-free temporary dist-tag so upload never regresses latest/next/maintenance-vN.
+                console.log(`Publishing ${pkgName}@${ver} from ${tarballAbs} via temporary tag ${tempTag}...`);
+                runNpm(["publish", "--provenance", "--access", "public", "--tag", tempTag, tarballAbs]);
+                meta = await fetchMeta(pkgName);
+              }
+
+              // 2. Reconcile public dist-tags against ALL published npm versions (including repairing missing channels).
+              const liveTags = listDistTags(pkgName);
+              const published = new Set(Object.keys(meta?.versions || {}).filter((v) => isValidNpmSemver(v)));
+              published.add(ver);
+              for (const v of Object.values(liveTags)) {
+                if (isValidNpmSemver(v)) published.add(v);
+              }
+              const all = [...published];
+              const ensureMaxTag = (tagName, targetVer) => {
+                const curTagged = liveTags[tagName];
+                if (isValidNpmSemver(curTagged) && cmp(targetVer, curTagged) <= 0) {
+                  return;
+                }
+                console.log(`Setting dist-tag ${tagName} -> ${pkgName}@${targetVer}`);
+                runNpm(["dist-tag", "add", `${pkgName}@${targetVer}`, tagName]);
+                liveTags[tagName] = targetVer;
+              };
+
+              if (isPre) {
+                const pres = all.filter((v) => v.includes("-"));
+                const maxPre = pres.reduce((best, cur) => (cmp(cur, best) > 0 ? cur : best), ver);
+                ensureMaxTag("next", maxPre);
+              } else {
+                const stables = all.filter((v) => !v.includes("-"));
+                const maxStable = stables.reduce((best, cur) => (cmp(cur, best) > 0 ? cur : best), ver);
+                ensureMaxTag("latest", maxStable);
+                if (cmp(ver, maxStable) < 0) {
+                  const maintTag = `maintenance-v${major}`;
+                  const majorStables = stables.filter((v) => v.split(".")[0] === major);
+                  const maxMajor = majorStables.reduce((best, cur) => (cmp(cur, best) > 0 ? cur : best), ver);
+                  ensureMaxTag(maintTag, maxMajor);
+                }
+              }
+
+              // 3. Remove the temporary staging tag only if it still points to `ver` and another dist-tag exists.
+              const afterTags = listDistTags(pkgName);
+              if (afterTags[tempTag] === ver && Object.keys(afterTags).length > 1) {
+                runNpm(["dist-tag", "rm", pkgName, tempTag]);
+              }
+            })().catch((e) => {
+              console.error(e.message || e);
+              process.exit(1);
+            });
+          '
+
+      - name: Create or recover GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REF_NAME: ${{ github.ref_name }}
+          TARBALL: ${{ steps.check_artifact.outputs.tarball }}
+          SUMS: ${{ steps.check_artifact.outputs.sums }}
+        run: |
+          WANT_PRE="false"
+          PRERELEASE_FLAG=""
+          case "$REF_NAME" in
+            *-*)
+              WANT_PRE="true"
+              PRERELEASE_FLAG="--prerelease"
+              ;;
+          esac
+          if gh release view "$REF_NAME" >/dev/null 2>&1; then
+            echo "GitHub Release $REF_NAME already exists; ensuring release assets and publish flags are up to date."
+            gh release upload "$REF_NAME" "$TARBALL" "$SUMS" --clobber
+            IS_DRAFT="$(gh release view "$REF_NAME" --json isDraft --jq .isDraft)"
+            IS_PRE="$(gh release view "$REF_NAME" --json isPrerelease --jq .isPrerelease)"
+            if [ "$IS_DRAFT" = "true" ] || [ "$IS_PRE" != "$WANT_PRE" ]; then
+              gh release edit "$REF_NAME" --draft=false --prerelease="$WANT_PRE"
+            fi
+          else
+            gh release create "$REF_NAME" "$TARBALL" "$SUMS" \
+              --title "$REF_NAME" \
+              --generate-notes \
+              --verify-tag \
+              $PRERELEASE_FLAG
+          fi

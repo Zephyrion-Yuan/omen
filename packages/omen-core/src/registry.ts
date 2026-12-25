@@ -1,5 +1,6 @@
 import { inside, repoAllowsSource, toolRoot } from './project.js'
 import { expireGrants, policyRoot } from './auto.js'
+import { VERSION } from './version.js'
 import { normalizeVerify } from './facts.js'
 import { watch, readFileSync, existsSync, realpathSync, statSync } from 'node:fs'
 import { execFile, spawn } from 'node:child_process'
@@ -67,7 +68,7 @@ export async function codexCatalog() {
     send({
       id: 1,
       method: 'initialize',
-      params: { clientInfo: { name: 'omen-discovery', version: '3.0.1' } },
+      params: { clientInfo: { name: 'omen-discovery', version: VERSION } },
     })
     let next = 2
     for await (const line of input) {
@@ -448,7 +449,7 @@ export function init() {
   if (!existsSync(configPath))
     atomic(
       configPath,
-      '// Omen 3.0.1. Review source defaults before granting repository access. Costs are reservation units.\n' +
+      `// Omen ${VERSION}. Review source defaults before granting repository access. Costs are reservation units.\n` +
         JSON.stringify(initial(), null, 2) +
         '\n',
     )

@@ -10,6 +10,7 @@ import { integrateRun, reconcileIntegration, recoverIntegrations } from './integ
 import { recoverGcReclaims, restoreQuarantinedForRetryAsync, runGcAsync } from './gc.js'
 import { memoryAvailable, type Charge } from './resources.js'
 import { Store, type Task } from './storage/store.js'
+import { VERSION } from './version.js'
 import { workerData, parentPort, Worker } from 'node:worker_threads'
 import { closeSync, readFileSync, existsSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -539,6 +540,7 @@ async function roster(a: Roster, session: string, admin: boolean, cwd?: string) 
   }
   if (a.op === 'list')
     return {
+      version: VERSION,
       rev: current.rev,
       repos: grants(c),
       autoGrant: c.autoGrant ? (c.autoGrant.byName ? 'cwd-or-name' : 'cwd') : false,

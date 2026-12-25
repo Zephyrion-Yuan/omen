@@ -65,6 +65,42 @@ test(
   },
 )
 
+test(
+  'init --preserve-proxy keeps existing proxy.env and still creates it when absent',
+  { skip: process.platform !== 'linux' },
+  (t) => {
+    const root = mkdtempSync(join(tmpdir(), 'omen-unit-preserve-'))
+    t.after(() => rmSync(root, { recursive: true, force: true }))
+    writeFileSync(join(root, 'systemctl'), '#!/bin/sh\nexit 0\n', { mode: 0o700 })
+    const cfg = join(root, 'cfg')
+    const state = join(root, 'state')
+    const envFile = join(cfg, 'omen/proxy.env')
+    // 1. Fresh install with --preserve-proxy still creates proxy.env so EnvironmentFile exists
+    execFileSync(process.execPath, ['dist/cli.js', 'init', '--offline', '--preserve-proxy'], {
+      env: {
+        HOME: root,
+        PATH: root,
+        XDG_CONFIG_HOME: cfg,
+        XDG_STATE_HOME: state,
+        http_proxy: 'http://127.0.0.1:7890',
+      },
+      stdio: 'pipe',
+    })
+    assert.match(readFileSync(envFile, 'utf8'), /^http_proxy="http:\/\/127\.0\.0\.1:7890"$/m)
+    // 2. Subsequent upgrade in clean shell (no proxy env) preserves existing proxy.env verbatim
+    execFileSync(process.execPath, ['dist/cli.js', 'init', '--offline', '--preserve-proxy'], {
+      env: {
+        HOME: root,
+        PATH: root,
+        XDG_CONFIG_HOME: cfg,
+        XDG_STATE_HOME: state,
+      },
+      stdio: 'pipe',
+    })
+    assert.match(readFileSync(envFile, 'utf8'), /^http_proxy="http:\/\/127\.0\.0\.1:7890"$/m)
+  },
+)
+
 if (process.env.OMEN_SYSTEM_TEST && process.env.OMEN_SUPERVISION !== 'process') {
   test('a temporary service loads proxy.env and the loopback exceptions', (t) => {
     const { unit } = generateUnit(t)

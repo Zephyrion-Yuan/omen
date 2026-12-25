@@ -26,11 +26,12 @@ import { privateDir, atomic, configPath, check, err, conf, state } from './paths
 import { gcOptions, requests, name, endpoint, sourceId, engine } from './types.js'
 import { accountArgs } from './sandbox.js'
 import { darwinAccountSync } from './sandbox-darwin.js'
+import { VERSION } from './version.js'
 process.umask(0o077)
 const client = new Client(true)
 const [op, arg, ...args] = process.argv.slice(2)
 const print = (value: unknown) => console.log(JSON.stringify(value, null, 2))
-function install() {
+function install(preserveProxy = false) {
   const daemon = fileURLToPath(new URL('./daemon.js', import.meta.url))
   const path = join(dirname(conf), 'systemd/user')
   mkdirSync(path, { recursive: true })
@@ -45,7 +46,7 @@ function install() {
   }
   const privateProxy = join(conf, 'proxy.env')
   const proxyDirective = environmentFileDirective(privateProxy)
-  atomic(privateProxy, proxyFile())
+  if (!preserveProxy || !existsSync(privateProxy)) atomic(privateProxy, proxyFile())
   const unit = [
     '# Omen managed',
     '[Unit]',
@@ -169,21 +170,27 @@ ${envEntries}
   }
 }
 async function main() {
+  if (op === '--version' || op === '-v' || op === 'version') {
+    return console.log(VERSION)
+  }
   if (op === 'doctor') {
     const bin = (cmd: string) =>
       process.env.PATH?.split(':').some((path) => existsSync(join(path, cmd))) ?? false
     const transport = process.env.OMEN_SOCKET ? 'forwarded' : 'local'
     let service = 'unavailable'
+    let daemonVersion: string | undefined
     try {
-      await client.call('roster', { op: 'list' }, AbortSignal.timeout(2500))
+      const info = await client.call('roster', { op: 'list' }, AbortSignal.timeout(2500))
       service = 'connected'
+      if (typeof info?.version === 'string' && info.version) daemonVersion = info.version
     } catch {}
     const checkedBins =
       process.platform === 'darwin'
         ? ['sandbox-exec', 'python3', 'git', 'codex', 'opencode', 'agy']
         : ['bwrap', 'flock', 'git', 'systemd-run', 'codex', 'opencode', 'agy']
     return print({
-      version: '3.0.1',
+      version: VERSION,
+      ...(daemonVersion ? { daemonVersion } : {}),
       platform: process.platform,
       node: process.execPath,
       transport,
@@ -205,7 +212,8 @@ async function main() {
       !process.argv.includes('--no-service') &&
       process.env.OMEN_SUPERVISION !== 'process'
     ) {
-      if (process.platform === 'linux') install()
+      const preserveProxy = process.argv.includes('--preserve-proxy')
+      if (process.platform === 'linux') install(preserveProxy)
       else if (process.platform === 'darwin') await installDarwin()
     }
     print({ configPath, state, sources: Object.keys(cfg.sources).length, warnings: d.warnings })
@@ -627,7 +635,7 @@ async function main() {
     }
   } else
     console.log(
-      'omen init [--offline] [--no-service]\nomen ps [-a|--all] [-n|--limit N] [--repo FILTER] [--caller FILTER] [--hosts] [-w|--wide] [--json] [-W|--watch]\nomen models [list|table|sync|configure|validate|enable|disable|prefer|add|remove|bind|chain]\nomen auto [off|ROOT [SOURCE...|*] [--write] [--network] [--web] [--by-name]]\nomen repo [NAME [--write]]\nomen repo NAME PATH [SOURCE...|*] [--network] [--web] [--egress-host HOST] [--isolated] [--tool-dir DIR] [--deps DIR] [--write] [--verify COMMAND ...]\nomen run|wait|read|control|roster JSON|-\nomen auth status [ENGINE | REPO SOURCE] [--account NAME] [--offline]\nomen auth import [all | ENGINE [PROVIDER] | REPO SOURCE] [--account NAME] [--from DIR] [--offline]\nomen auth login|path ENGINE [PROVIDER] [--account NAME]\nomen auth login|path REPO SOURCE\nomen auth refresh codex [--account NAME]\nomen apply TASK\nomen integrate RUN [--merge]\nomen gc [--ttl-hours HOURS] [--dry-run] [--prune-objects]\nomen receipt ATTEMPT MICRO_USD\nomen usage [refresh|set REPO SOURCE PERCENT]\nomen reconcile ATTEMPT TASK | --integration INTEGRATION_ID RUN_ID [--accept-published|--abort]\nomen watch|attach RUN\nomen logs ATTEMPT [--follow]',
+      'omen --version\nomen doctor\nomen init [--offline] [--no-service] [--preserve-proxy]\nomen ps [-a|--all] [-n|--limit N] [--repo FILTER] [--caller FILTER] [--hosts] [-w|--wide] [--json] [-W|--watch]\nomen models [list|table|sync|configure|validate|enable|disable|prefer|add|remove|bind|chain]\nomen auto [off|ROOT [SOURCE...|*] [--write] [--network] [--web] [--by-name]]\nomen repo [NAME [--write]]\nomen repo NAME PATH [SOURCE...|*] [--network] [--web] [--egress-host HOST] [--isolated] [--tool-dir DIR] [--deps DIR] [--write] [--verify COMMAND ...]\nomen run|wait|read|control|roster JSON|-\nomen auth status [ENGINE | REPO SOURCE] [--account NAME] [--offline]\nomen auth import [all | ENGINE [PROVIDER] | REPO SOURCE] [--account NAME] [--from DIR] [--offline]\nomen auth login|path ENGINE [PROVIDER] [--account NAME]\nomen auth login|path REPO SOURCE\nomen auth refresh codex [--account NAME]\nomen apply TASK\nomen integrate RUN [--merge]\nomen gc [--ttl-hours HOURS] [--dry-run] [--prune-objects]\nomen receipt ATTEMPT MICRO_USD\nomen usage [refresh|set REPO SOURCE PERCENT]\nomen reconcile ATTEMPT TASK | --integration INTEGRATION_ID RUN_ID [--accept-published|--abort]\nomen watch|attach RUN\nomen logs ATTEMPT [--follow]',
     )
 }
 try {

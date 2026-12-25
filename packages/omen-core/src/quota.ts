@@ -3,6 +3,7 @@ import { quotaFor } from './accounting.js'
 import type { Endpoint, Quota, Repo } from './types.js'
 import { accountArgs, spawnBox } from './sandbox.js'
 import { darwinAccountSpawn } from './sandbox-darwin.js'
+import { VERSION } from './version.js'
 import { generation, profileKey, projectProfile, type Projection } from './profiles.js'
 import { check, hash, stable } from './paths.js'
 export function accountKey(repo: Repo, e: Endpoint) {
@@ -58,7 +59,7 @@ async function readProbe(repo: Repo, e: Endpoint, args: string[], seed: Projecti
       send({
         id: 1,
         method: 'initialize',
-        params: { clientInfo: { name: 'omen-quota', version: '3.0.1' } },
+        params: { clientInfo: { name: 'omen-quota', version: VERSION } },
       })
     else child.stdin.end()
     let text = ''

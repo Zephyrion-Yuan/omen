@@ -3,7 +3,8 @@
 > **把 Codex、OpenCode、Antigravity（Agy）拧成一股绳的无头多引擎 AI Agent 调度器与 MCP Server。**  
 > 一句话下单，百路模型并行干活、自动防撞车、自动换源兜底、**Linux（`bwrap`）与 macOS（Apple Seatbelt）双平台内核级防泄密**，全程**零弹窗、免人工点确认**。
 
-[![Version](https://img.shields.io/badge/version-3.0.1-6366f1.svg)](./package.json)
+[![npm](https://img.shields.io/npm/v/omen-mcp?color=6366f1)](https://www.npmjs.com/package/omen-mcp)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
 [![Node](https://img.shields.io/badge/node-22.13%2B%20%7C%2023.5%2B%20%7C%2024%2B-339933.svg)](./package.json)
 [![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20Native-0ea5e9.svg)](#平台支持矩阵)
 [![Sandbox](https://img.shields.io/badge/sandbox-bwrap%20%7C%20Apple%20Seatbelt-f59e0b.svg)](#内核级无感沙箱与安全边界)
@@ -15,7 +16,7 @@
 
 以前同时驱使多个 AI 模型协作写代码、做交叉审计，就像在工地上**手动开十几个终端窗口当监工**：
 
-| 以前的痛点 | 现在的 Omen 3.0.1 |
+| 以前的痛点 | 现在的 Omen |
 |---|---|
 | 开一堆 TUI 终端窗口，动不动卡住等你手动点 `Allow / Trust` | **纯无头后台执行**，通过原生 MCP 协议直连，**零弹窗、免人工确认** |
 | 某家模型额度用光、限流或宕机，整条任务直接中断白跑 | **多源池化路由 + 自动换源**：按优先级、剩余额度与历史延迟择优，故障自动切换同级/上位替代 |
@@ -139,7 +140,20 @@ flowchart LR
 - **macOS 系统依赖**：系统自带 `sandbox-exec`、`python3`（`/usr/bin/python3`，用于 BSD `flock`）、`lsof`、`vm_stat`、`git`、`launchctl`（零额外 root/内核扩展依赖）
 - **至少一个底层引擎 CLI**：`codex`、`opencode` 或 `agy`
 
-### 2. 克隆、构建并初始化服务
+### 2. 安装并初始化服务
+
+**方式 A（推荐）：通过 npm 全局安装**
+
+```bash
+npm install -g omen-mcp
+
+# 自动发现本机可用模型并安装/启动后台守护进程
+# Linux 自动注册 systemd 用户服务 omend.service；macOS 自动注册 ~/Library/LaunchAgents/io.omen.omend.plist
+omen init
+omen doctor
+```
+
+**方式 B：从源码构建安装（或从 GitHub Releases 下载 `.tgz` 包后安装）**
 
 ```bash
 git clone https://github.com/Zephyrion-Yuan/omen.git
@@ -147,14 +161,12 @@ cd omen
 npm ci --ignore-scripts
 npm run build
 
-# 可选：将可执行入口链接到 ~/.local/bin（确保已在 PATH 中）
+# 将可执行入口链接到 ~/.local/bin（确保已在 PATH 中）
 mkdir -p ~/.local/bin
 ln -sf "$PWD/dist/cli.js" ~/.local/bin/omen
 ln -sf "$PWD/dist/daemon.js" ~/.local/bin/omend
 ln -sf "$PWD/dist/mcp.js" ~/.local/bin/omen-mcp
 
-# 自动发现本机可用模型并安装/启动后台守护进程
-# Linux 自动注册 systemd 用户服务 omend.service；macOS 自动注册 ~/Library/LaunchAgents/io.omen.omend.plist
 omen init
 omen doctor
 ```
@@ -222,6 +234,52 @@ omen ps -a -w      # 含历史运行、完整路径与目标摘要
 omen ps --watch    # 实时刷新面板
 ```
 
+### 7. 无缝升级（配置、凭据与历史数据库平滑保留）
+
+用户配置（`${XDG_CONFIG_HOME:-~/.config}/omen/models.jsonc`）与运行状态/数据库/沙箱凭据（`${XDG_STATE_HOME:-~/.local/state}/omen/`）与程序目录解耦。日常升级步骤如下：
+
+```bash
+# 1. 确认当前无在途任务（active: 0），校验 Omen 数据库后用 SQLite VACUUM INTO 生成含全部 WAL 事务的一致性备份
+omen ps
+STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/omen"
+BAK="$STATE_DIR/omen.db.bak.$(date +%Y%m%d-%H%M%S)"
+node -e '
+  const fs = require("node:fs");
+  const { DatabaseSync } = require("node:sqlite");
+  const [src, dst] = process.argv.slice(1);
+  if (!fs.existsSync(src)) throw new Error("Database not found: " + src);
+  const db = new DatabaseSync(src);
+  db.exec("PRAGMA busy_timeout=5000");
+  const uv = db.prepare("PRAGMA user_version").get().user_version;
+  const tables = db.prepare("SELECT count(*) AS n FROM sqlite_master WHERE type=\x27table\x27 AND name IN (\x27runs\x27,\x27tasks\x27,\x27events\x27,\x27attempts\x27)").get().n;
+  if (!uv || uv <= 0 || tables !== 4) throw new Error(`Not a valid Omen DB (user_version=${uv}, tables=${tables})`);
+  db.exec("VACUUM INTO \x27" + dst.replaceAll("\x27", "\x27\x27") + "\x27");
+  db.close();
+' "$STATE_DIR/omen.db" "$BAK" && test -s "$BAK" && echo "Backup OK: $BAK"
+```
+
+确认上方输出 `Backup OK` 后，再更新全局包：
+```bash
+npm install -g omen-mcp@latest
+```
+
+按操作系统刷新守护进程并重启：
+- **Linux（systemd）**（`--preserve-proxy` 保留既有 `proxy.env` 不被覆盖）：
+  ```bash
+  omen init --offline --preserve-proxy && systemctl --user restart omend.service
+  ```
+- **macOS（launchd）**（`omen init --offline` 内部已自动 `bootout` + 等待退出 + `bootstrap` 重载）：
+  ```bash
+  omen init --offline
+  ```
+
+最后校验版本与连通性：
+```bash
+omen doctor   # 核对输出的 version 与 daemonVersion 一致，且 service 为 "connected"
+```
+
+> 若现有机器此前是从源码软链安装（如 `~/.local/lib/omen*` + `~/.local/bin/omen*`），完整迁移步骤（含 `~/.local` prefix 避坑、技能软链更新、WAL 备份与跨 Schema 回滚）详见 [GUIDE.md](./GUIDE.md#16-无缝升级与现有机器迁移)。
+
 ---
 
 ## 文档与配套技能导航
@@ -251,3 +309,7 @@ Omen 致力于最小权限与默认安全（Fail-Closed），同时坦诚说明�
 ## 致谢与灵感来源（Acknowledgments）
 
 Omen 最初的构想受到 [**WncFht/codex-run-mcp**](https://github.com/WncFht/codex-run-mcp) 的启发——它展示了通过 MCP 让主规划 Agent 无头调用独立审校/验证模型的极高协作效率。在此基础上，Omen 以 TypeScript 从零独立设计并实现了面向多引擎（Codex / OpenCode / Agy）、百路复用调度、双平台内核沙箱（Linux `bwrap --unshare-all` / macOS Apple Seatbelt + `EgressProxy`）、多写手 Git Worktree 隔离合入与 SQLite WAL 断电持久化的完整本地调度引擎。
+
+## 开源许可（License）
+
+本项目采用 [MIT License](./LICENSE) 开源。
