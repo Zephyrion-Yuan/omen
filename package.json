@@ -1,7 +1,7 @@
 {
   "name": "omen",
   "version": "3.0.1",
-  "description": "Local headless multi-engine AI agent scheduler and MCP server with Linux bubblewrap and macOS Apple Seatbelt kernel isolation",
+  "description": "Local headless multi-engine AI agent scheduler and MCP server with Linux bubblewrap and macOS Apple Seatbelt kernel isolation (inspired by WncFht/codex-run-mcp)",
   "repository": {
     "type": "git",
     "url": "https://github.com/Zephyrion-Yuan/omen.git"

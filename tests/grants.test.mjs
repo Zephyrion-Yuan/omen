@@ -77,6 +77,72 @@ test('manual grants pin the access ceiling even under a different name', () => {
   assert.throws(() => resolveProject(c, 'current', sub, 'rw'), /REPO_READ_ONLY/)
   assert.throws(() => resolveProject(c, 'example_repo', repo, 'rw'), /REPO_READ_ONLY/)
   assert.equal(resolveProject(c, 'current', sub, 'ro').key, 'alias')
+  // Absolute path to a manually registered repo resolves even with byName=false / outside / remote cwd
+  assert.equal(resolveProject(c, repo, sub, 'ro').key, 'alias')
+  assert.equal(resolveProject(c, repo + '/', outside, 'ro').key, 'alias')
+  assert.equal(resolveProject(c, repo, undefined, 'ro').key, 'alias')
+  assert.throws(() => resolveProject(c, repo, sub, 'rw'), /REPO_READ_ONLY/)
+  assert.throws(() => resolveProject(c, repo, outside, 'rw'), /REPO_READ_ONLY/)
+  // Subdirectory of a manual grant must still be blocked by REPO_PARENT_GRANT
+  assert.throws(() => resolveProject(c, sub, sub, 'ro'), /REPO_PARENT_GRANT/)
+  // Duplicate manual aliases binding the same canonical path fail closed with REPO_AMBIGUOUS
+  c.repos.alias2 = repository(cfg, repo, ['fixture', '--write'])
+  assert.throws(() => resolveProject(c, repo, sub, 'ro'), /REPO_AMBIGUOUS/)
+})
+test('absolute repo path resolves calling project under byName=false without cross-project escape', () => {
+  const c = structuredClone(cfg)
+  c.autoGrant.byName = false
+  // Own Git project (from root or subdir, with or without trailing slash) succeeds under byName=false
+  for (const req of [repo, repo + '/']) {
+    const b1 = resolveProject(c, req, repo, 'rw')
+    assert.equal(b1.key, 'example_repo')
+    assert.equal(b1.repo.path, repo)
+    const b2 = resolveProject(c, req, sub, 'rw')
+    assert.equal(b2.key, 'example_repo')
+    assert.equal(b2.repo.path, repo)
+  }
+  // Sibling Git project, outside dir, root itself, container dir, and broken symlink stay blocked!
+  const sibling = git(join(root, 'group-container', 'sibling_repo'))
+  const container = join(root, 'group-container')
+  assert.throws(() => resolveProject(c, sibling, sub, 'ro'), /REPO_NOT_REGISTERED/)
+  assert.throws(() => resolveProject(c, repo, sibling, 'ro'), /REPO_NOT_REGISTERED/)
+  assert.throws(() => resolveProject(c, repo, outside, 'ro'), /REPO_NOT_REGISTERED/)
+  assert.throws(() => resolveProject(c, repo, undefined, 'ro'), /REPO_NOT_REGISTERED/)
+  assert.throws(() => resolveProject(c, root, sub, 'ro'), /REPO_NOT_REGISTERED/)
+  assert.throws(() => resolveProject(c, container, sibling, 'ro'), /REPO_NOT_REGISTERED/)
+  assert.throws(() => resolveProject(c, join(root, 'nonexistent-dir'), sub, 'ro'), /REPO_NOT_REGISTERED/)
+  symlinkSync(join(root, 'does-not-exist-target'), join(root, 'broken-link'))
+  assert.throws(() => resolveProject(c, join(root, 'broken-link'), sub, 'ro'), /REPO_NOT_REGISTERED/)
+  // Automatic grant cannot be accessed from outside via absolute path when byName=false
+  c.repos.example_repo = { ...resolveProject(c, repo, sub, 'ro').repo, automatic: true }
+  assert.throws(() => resolveProject(c, repo, outside, 'ro'), /REPO_NOT_REGISTERED/)
+  // Non-Git project with marker resolved from its own subdirectory by absolute path
+  const marked = join(root, 'marked-proj')
+  const markedSub = join(marked, 'pkg')
+  mkdirSync(markedSub, { recursive: true })
+  writeFileSync(join(marked, 'package.json'), '{}\n')
+  assert.equal(resolveProject(c, marked, markedSub, 'ro').repo.path, marked)
+  assert.throws(() => resolveProject(c, marked, sub, 'ro'), /REPO_NOT_REGISTERED/)
+  // Tilde path with symlink + `..` must resolve symlink before collapsing `..`
+  const fakeHome = join(tmp, 'fake-home')
+  const decoyRepo = git(join(fakeHome, 'example_repo'))
+  const anchorDir = join(root, 'link-anchor')
+  mkdirSync(anchorDir, { recursive: true })
+  symlinkSync(anchorDir, join(fakeHome, 'link-anchor'))
+  const manualWithDecoy = structuredClone(c)
+  manualWithDecoy.repos = {
+    real_target: repository(cfg, repo, ['fixture']),
+    decoy: repository(cfg, decoyRepo, ['fixture']),
+  }
+  const tildeResolved = resolveProject(
+    manualWithDecoy,
+    '~/link-anchor/../example_repo',
+    outside,
+    'ro',
+    fakeHome,
+  )
+  assert.equal(tildeResolved.key, 'real_target')
+  assert.equal(tildeResolved.repo.path, repo)
 })
 test('unambiguous named matching is opt-in and non-Git writers get a lease', () => {
   const c = structuredClone(cfg)

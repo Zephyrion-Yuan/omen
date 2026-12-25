@@ -45,12 +45,20 @@ function projectMarker(p: string) {
     existsSync(join(p, marker)),
   )
 }
-function fromCwd(root: string, cwd: string, key: string, current: boolean) {
+function fromCwd(
+  root: string,
+  cwd: string,
+  key: string,
+  current: boolean,
+  explicitPath: boolean,
+  realTarget?: string,
+) {
   if (!approved(root, cwd)) return
   for (let p = cwd; p !== root; p = dirname(p)) {
+    const matchesName = !current && !explicitPath && norm(basename(p)) === norm(key)
+    const matchesPath = Boolean(realTarget && p === realTarget)
     if (
-      !current &&
-      norm(basename(p)) === norm(key) &&
+      (matchesName || matchesPath) &&
       (p === cwd || existsSync(join(p, '.git')) || projectMarker(p))
     )
       return p
@@ -94,6 +102,7 @@ export function resolveProject(
   requested: string,
   cwd: string | undefined,
   access: 'ro' | 'rw',
+  home = homedir(),
 ): {
   key: string
   repo: Repo
@@ -102,6 +111,35 @@ export function resolveProject(
   const exact = cfg.repos[requested]
   if (Object.hasOwn(cfg.repos, requested) && !exact.automatic)
     return { key: requested, repo: requireGrant(cfg, requested, access), register: false }
+  const isPathRequest =
+    !requested.startsWith('agent:') && (requested.startsWith('~/') || isAbsolute(requested))
+  let realTarget: string | undefined
+  if (isPathRequest) {
+    // Concatenate without `path.join()` so `..` segments are resolved by the OS AFTER symlinks
+    // (e.g. `~/link/../repo` follows `~/link` first instead of lexically collapsing to `~/repo`).
+    const candidate = requested.startsWith('~/')
+      ? `${home.replace(/\/+$/, '')}/${requested.slice(2)}`
+      : requested
+    try {
+      const resolved = realpathSync.native(candidate)
+      if (statSync(resolved).isDirectory()) realTarget = resolved
+    } catch {}
+  }
+  // An explicit absolute (or ~/) path that canonically matches an already manually registered
+  // repository always resolves to that manual grant (preserving its access ceiling & ambiguity checks).
+  if (realTarget) {
+    const exactManual = Object.entries(cfg.repos).filter(
+      ([, r]) => !r.automatic && r.path === realTarget,
+    )
+    if (exactManual.length) {
+      check(exactManual.length === 1, 'REPO_AMBIGUOUS: 请选择已登记的仓库 ID')
+      return {
+        key: exactManual[0][0],
+        repo: requireGrant(cfg, exactManual[0][0], access),
+        register: false,
+      }
+    }
+  }
   const current = ['current', '.'].includes(requested)
   const key = requested.startsWith('agent:')
     ? requested.split(':')[2].replace(/-[a-f0-9]{8}$/i, '')
@@ -112,7 +150,7 @@ export function resolveProject(
   let path: string | undefined
   if (real) {
     for (const root of roots) {
-      path = fromCwd(root, real, key, current)
+      path = fromCwd(root, real, key, current, isPathRequest, realTarget)
       if (path) break
     }
     if (!path && current) {
@@ -123,12 +161,8 @@ export function resolveProject(
         return { key: known[0][0], repo: requireGrant(cfg, known[0][0], access), register: false }
     }
   }
-  if (!path && policy?.byName && (key.startsWith('~/') || isAbsolute(key))) {
-    const candidate = key.startsWith('~/') ? join(homedir(), key.slice(2)) : key
-    if (existsSync(candidate) && statSync(candidate).isDirectory()) {
-      const realTarget = realpathSync(candidate)
-      if (roots.some((root) => approved(root, realTarget))) path = realTarget
-    }
+  if (!path && policy?.byName && realTarget) {
+    if (roots.some((root) => approved(root, realTarget))) path = realTarget
   }
   // A confirmed auto-registration has a canonical path, even without a Git checkout.
   if (
