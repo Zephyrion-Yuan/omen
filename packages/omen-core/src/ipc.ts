@@ -1,10 +1,18 @@
 import { createConnection } from 'node:net'
 import { createInterface } from 'node:readline'
+import { collectCallerMeta } from './caller.js'
 import { socket, adminSocket, id } from './paths.js'
+import type { CallerMeta } from './types.js'
 export class Client {
   private pending = new Map<string, { resolve: (v: any) => void; reject: (e: Error) => void }>()
   private conn?: ReturnType<typeof createConnection>
-  constructor(readonly admin = false) {}
+  private callerProvider: () => CallerMeta | undefined
+  constructor(
+    readonly admin = false,
+    callerProvider?: () => CallerMeta | undefined,
+  ) {
+    this.callerProvider = callerProvider ?? (() => collectCallerMeta({ via: 'cli' }))
+  }
   private connect() {
     // SSH stream-local forwarding exposes the routine socket only.
     const path = process.env.OMEN_SOCKET || (this.admin ? adminSocket : socket)
@@ -53,12 +61,19 @@ export class Client {
       signal?.throwIfAborted()
       this.pending.set(rid, { resolve, reject })
       signal?.addEventListener('abort', cancel, { once: true })
+      let caller: CallerMeta | undefined
+      if (op === 'run') {
+        try {
+          caller = this.callerProvider()
+        } catch {}
+      }
       c.write(
         JSON.stringify({
           id: rid,
           op,
           args,
           cwd: process.env.OMEN_SOCKET ? undefined : process.cwd(),
+          ...(caller ? { caller } : {}),
         }) + '\n',
       )
     }).finally(() => signal?.removeEventListener('abort', cancel))

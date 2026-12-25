@@ -47,6 +47,7 @@ function listener(admin: boolean) {
             session,
             args: req.args,
             cwd: typeof req.cwd === 'string' ? req.cwd : undefined,
+            caller: req.caller && typeof req.caller === 'object' ? req.caller : undefined,
             op: req.op,
             admin,
           })

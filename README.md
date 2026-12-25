@@ -4,7 +4,7 @@
 > 一句话下单，百路模型并行干活、自动防撞车、自动换源兜底、**Linux（`bwrap`）与 macOS（Apple Seatbelt）双平台内核级防泄密**，全程**零弹窗、免人工点确认**。
 
 [![Version](https://img.shields.io/badge/version-3.0.1-6366f1.svg)](./package.json)
-[![Node](https://img.shields.io/badge/node-22.13%2B%20%7C%2023.4%2B%20%7C%2024%2B-339933.svg)](./package.json)
+[![Node](https://img.shields.io/badge/node-22.13%2B%20%7C%2023.5%2B%20%7C%2024%2B-339933.svg)](./package.json)
 [![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20Native-0ea5e9.svg)](#平台支持矩阵)
 [![Sandbox](https://img.shields.io/badge/sandbox-bwrap%20%7C%20Apple%20Seatbelt-f59e0b.svg)](#内核级无感沙箱与安全边界)
 [![Protocol](https://img.shields.io/badge/protocol-MCP%20Stdio-10b981.svg)](#五工具极简-mcp-接口)
@@ -134,7 +134,7 @@ flowchart LR
 ## 5 分钟快速上手（Linux & macOS）
 
 ### 1. 环境准备
-- **Node.js**：`22.13+`（22.x）或 `23.4+` / `24.x` / `25.x` / `26.x`（均内置无须 flag 的 `node:sqlite`）
+- **Node.js**：`22.13+`（22.x）或 `23.5+` / `24.x` / `25.x` / `26.x`（均内置无须 flag 的 `node:sqlite`）
 - **Linux 系统依赖**：`bubblewrap`（`bwrap`）、`flock`、`git`、`diff`、`systemd`（或容器进程组模式）
 - **macOS 系统依赖**：系统自带 `sandbox-exec`、`python3`（`/usr/bin/python3`，用于 BSD `flock`）、`lsof`、`vm_stat`、`git`、`launchctl`（零额外 root/内核扩展依赖）
 - **至少一个底层引擎 CLI**：`codex`、`opencode` 或 `agy`
@@ -210,11 +210,16 @@ omen auto "$HOME/repos" --network --write
 
 > **远程算力机模式（可选）**：如果希望把多路任务卸载到远端 Linux 算力机，只需通过 SSH 转发远端普通 `omend.sock` 并给 `omen-mcp` 注入 `OMEN_SOCKET` 环境变量即可。详见 [GUIDE.md](./GUIDE.md#14-远程-ssh-接入模式可选)。
 
-### 6. 试跑第一单
+### 6. 试跑第一单与实时查看后台 Agent
 
 ```bash
 # CLI 直调或让已接入 MCP 的主 Agent 调用 omen_run
 omen run '{"key":"hello-001","repo":"/path/to/my-app","role":"scout","goal":"概览仓库结构与测试覆盖情况","waitMs":30000}'
+
+# 随时查看后台跑着哪些 Agent、分别被哪个目录的哪个会话调用
+omen ps            # 当前活跃 Agent + 调用方会话/目录分组 + 宿主容器概览
+omen ps -a -w      # 含历史运行、完整路径与目标摘要
+omen ps --watch    # 实时刷新面板
 ```
 
 ---

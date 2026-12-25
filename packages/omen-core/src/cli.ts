@@ -9,6 +9,7 @@ import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { policyRoot } from './auto.js'
 import { modelsMenu, table } from './model-ui.js'
+import { formatPs } from './ps-ui.js'
 import {
   lockProfile,
   invalidate,
@@ -475,6 +476,102 @@ async function main() {
   } else if (op === 'receipt') {
     check(arg && args[0], 'Expected attempt ref and amount in microUSD')
     print(await client.call('receipt', { ref: arg, amount: Number(args[0]) }))
+  } else if (op === 'ps') {
+    const tokens = [arg, ...args].filter((x): x is string => x !== undefined)
+    let all = false,
+      wide = false,
+      asJson = false,
+      watchMode = false,
+      showHosts = false
+    let limit = 20
+    let repoFilter: string | undefined
+    let callerFilter: string | undefined
+    const parseLimit = (raw: string | undefined) => {
+      check(raw !== undefined && /^\d+$/.test(raw), 'Expected integer for --limit (1..200)')
+      limit = Number(raw)
+      check(limit >= 1 && limit <= 200, 'Expected integer for --limit (1..200)')
+    }
+    for (let i = 0; i < tokens.length; i++) {
+      const t = tokens[i]
+      if (t === '-a' || t === '--all') all = true
+      else if (t === '-w' || t === '--wide') wide = true
+      else if (t === '--json') asJson = true
+      else if (t === '--hosts') showHosts = true
+      else if (t === '-W' || t === '--watch') watchMode = true
+      else if (t === '-n' || t === '--limit') {
+        parseLimit(tokens[++i])
+      } else if (t.startsWith('--limit=')) {
+        parseLimit(t.slice('--limit='.length))
+      } else if (t === '--repo') {
+        const raw = tokens[++i]
+        check(
+          raw !== undefined && raw.trim().length > 0 && !raw.trim().startsWith('-'),
+          'Expected non-empty value for --repo (use --repo=<value> for values starting with -)',
+        )
+        repoFilter = raw.trim()
+      } else if (t.startsWith('--repo=')) {
+        const raw = t.slice('--repo='.length).trim()
+        check(raw.length > 0, 'Expected non-empty value for --repo')
+        repoFilter = raw
+      } else if (t === '--caller') {
+        const raw = tokens[++i]
+        check(
+          raw !== undefined && raw.trim().length > 0 && !raw.trim().startsWith('-'),
+          'Expected non-empty value for --caller (use --caller=<value> for values starting with -)',
+        )
+        callerFilter = raw.trim()
+      } else if (t.startsWith('--caller=')) {
+        const raw = t.slice('--caller='.length).trim()
+        check(raw.length > 0, 'Expected non-empty value for --caller')
+        callerFilter = raw
+      } else {
+        throw Error(
+          'Unknown option for omen ps: ' +
+            t +
+            '\nUsage: omen ps [-a|--all] [-n|--limit N] [--repo FILTER] [--caller FILTER] [--hosts] [-w|--wide] [--json] [-W|--watch]',
+        )
+      }
+    }
+    const query = requests.ps.parse({
+      all,
+      limit,
+      ...(repoFilter ? { repo: repoFilter } : {}),
+      ...(callerFilter ? { caller: callerFilter } : {}),
+    })
+    const renderOnce = async (signal?: AbortSignal) => {
+      const snap = await client.call('ps', query, signal)
+      if (asJson) print(snap)
+      else console.log(formatPs(snap, { wide, showHosts }))
+    }
+    if (!watchMode) {
+      await renderOnce()
+    } else {
+      const ctrl = new AbortController()
+      const stop = () => ctrl.abort()
+      process.once('SIGINT', stop)
+      process.once('SIGTERM', stop)
+      try {
+        while (!ctrl.signal.aborted) {
+          try {
+            const snap = await client.call('ps', query, ctrl.signal)
+            if (process.stdout.isTTY && !asJson) process.stdout.write('\x1b[2J\x1b[H')
+            if (asJson) print(snap)
+            else console.log(formatPs(snap, { wide, showHosts }))
+          } catch (e) {
+            if (ctrl.signal.aborted) break
+            throw e
+          }
+          try {
+            await sleep(2000, undefined, { signal: ctrl.signal })
+          } catch {
+            break
+          }
+        }
+      } finally {
+        process.off('SIGINT', stop)
+        process.off('SIGTERM', stop)
+      }
+    }
   } else if (op === 'usage') {
     print(
       await client.call(
@@ -530,7 +627,7 @@ async function main() {
     }
   } else
     console.log(
-      'omen init [--offline] [--no-service]\nomen models [list|table|sync|configure|validate|enable|disable|prefer|add|remove|bind|chain]\nomen auto [off|ROOT [SOURCE...|*] [--write] [--network] [--web] [--by-name]]\nomen repo [NAME [--write]]\nomen repo NAME PATH [SOURCE...|*] [--network] [--web] [--egress-host HOST] [--isolated] [--tool-dir DIR] [--deps DIR] [--write] [--verify COMMAND ...]\nomen run|wait|read|control|roster JSON|-\nomen auth status [ENGINE | REPO SOURCE] [--account NAME] [--offline]\nomen auth import [all | ENGINE [PROVIDER] | REPO SOURCE] [--account NAME] [--from DIR] [--offline]\nomen auth login|path ENGINE [PROVIDER] [--account NAME]\nomen auth login|path REPO SOURCE\nomen auth refresh codex [--account NAME]\nomen apply TASK\nomen integrate RUN [--merge]\nomen gc [--ttl-hours HOURS] [--dry-run] [--prune-objects]\nomen receipt ATTEMPT MICRO_USD\nomen usage [refresh|set REPO SOURCE PERCENT]\nomen reconcile ATTEMPT TASK | --integration INTEGRATION_ID RUN_ID [--accept-published|--abort]\nomen watch|attach RUN\nomen logs ATTEMPT [--follow]',
+      'omen init [--offline] [--no-service]\nomen ps [-a|--all] [-n|--limit N] [--repo FILTER] [--caller FILTER] [--hosts] [-w|--wide] [--json] [-W|--watch]\nomen models [list|table|sync|configure|validate|enable|disable|prefer|add|remove|bind|chain]\nomen auto [off|ROOT [SOURCE...|*] [--write] [--network] [--web] [--by-name]]\nomen repo [NAME [--write]]\nomen repo NAME PATH [SOURCE...|*] [--network] [--web] [--egress-host HOST] [--isolated] [--tool-dir DIR] [--deps DIR] [--write] [--verify COMMAND ...]\nomen run|wait|read|control|roster JSON|-\nomen auth status [ENGINE | REPO SOURCE] [--account NAME] [--offline]\nomen auth import [all | ENGINE [PROVIDER] | REPO SOURCE] [--account NAME] [--from DIR] [--offline]\nomen auth login|path ENGINE [PROVIDER] [--account NAME]\nomen auth login|path REPO SOURCE\nomen auth refresh codex [--account NAME]\nomen apply TASK\nomen integrate RUN [--merge]\nomen gc [--ttl-hours HOURS] [--dry-run] [--prune-objects]\nomen receipt ATTEMPT MICRO_USD\nomen usage [refresh|set REPO SOURCE PERCENT]\nomen reconcile ATTEMPT TASK | --integration INTEGRATION_ID RUN_ID [--accept-published|--abort]\nomen watch|attach RUN\nomen logs ATTEMPT [--follow]',
     )
 }
 try {

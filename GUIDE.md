@@ -24,7 +24,7 @@
 
 系统要求：
 - Linux（内核支持 unprivileged user namespaces / `bubblewrap`、`cgroup v2`）
-- Node.js `22.13+`（22.x）或 `23.4+` / `24.x` / `25.x` / `26.x`（Node 路径取自 `process.execPath`）
+- Node.js `22.13+`（22.x）或 `23.5+` / `24.x` / `25.x` / `26.x`（Node 路径取自 `process.execPath`）
 - 必需系统命令：`bwrap`、`flock`、`git`、`diff`、`systemd-run`
 - 底层引擎按需安装：`codex`、`opencode`、`agy`
 
@@ -75,7 +75,7 @@ Omen 3.0.1 原生支持 macOS（Apple Silicon & Intel），使用 macOS 内置 *
 
 系统要求：
 - macOS（自带 `/usr/bin/sandbox-exec`、`/usr/bin/python3`、`/usr/sbin/lsof`、`/usr/bin/vm_stat`、`launchctl`）
-- Node.js `22.13+`（22.x）或 `23.4+` / `24.x` / `25.x` / `26.x`（例如 Homebrew `brew install node`）
+- Node.js `22.13+`（22.x）或 `23.5+` / `24.x` / `25.x` / `26.x`（例如 Homebrew `brew install node`）
 - 底层引擎按需安装：`codex`、`opencode`、`agy`
 
 ```bash
@@ -614,6 +614,13 @@ omen control '{"op":"accept","target":"<RUN_ID>","epoch":1,"key":"accept-01"}'
 ### 8.1 实时观察命令
 
 ```bash
+omen ps                         # 查看当前后台活跃 Agent、所属调用方会话/目录与宿主容器（人类友好总览）
+omen ps -a                      # 包含最近已结束的运行记录（默认最近 20 个，可用 -n/--limit N 调整）
+omen ps -w                      # 宽屏模式：展开完整 Run/Attempt/Host ID、路径与目标摘要
+omen ps --repo my-app           # 按目标仓库或路径过滤
+omen ps --caller agy            # 按调用方客户端、窗格、会话 ID、PID 或调用目录过滤
+omen ps --watch                 # 每 2 秒自动刷新实时视图（Ctrl+C 退出）
+omen ps --json                  # 输出结构化 JSON 供脚本消费
 omen doctor                     # 检查版本、daemon 连接、监管模式与依赖命令
 omen usage                      # 查看内存准入、Host 复用槽位、AIMD 窗口、各源计费与热命中率
 omen usage refresh              # 立即触发后台原生额度刷新

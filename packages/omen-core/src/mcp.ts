@@ -4,9 +4,17 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js'
 import { tools } from './tools.js'
 import { Client } from './ipc.js'
+import { collectCallerMeta } from './caller.js'
 import { err } from './paths.js'
 const server = new Server({ name: 'omen', version: '3.0.1' }, { capabilities: { tools: {} } })
-const client = new Client()
+const client = new Client(false, () => {
+  const info = server.getClientVersion()
+  return collectCallerMeta({
+    via: 'mcp',
+    client: info?.name,
+    clientVersion: info?.version,
+  })
+})
 server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools }))
 server.setRequestHandler(CallToolRequestSchema, async (req, extra) => {
   let heartbeat: NodeJS.Timeout | undefined

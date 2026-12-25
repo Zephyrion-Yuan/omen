@@ -42,9 +42,11 @@ import {
 } from './registry.js'
 import { inspect, verifyWorkspace, kernelLock, overlap, resources } from './work.js'
 import {
+  callerMeta,
   gcOptions,
   requests,
   type Job,
+  type PersistedCaller,
   type WorkspaceLease,
   type Query,
   type RepoFacts,
@@ -54,6 +56,7 @@ import {
   type Repo,
   type Endpoint,
 } from './types.js'
+import { sanitizePathText } from './caller.js'
 import { host, unit } from './pool.js'
 import { profileKey, ProfileBusy } from './profiles.js'
 import { probeProfile, quotaKey } from './quota.js'
@@ -66,6 +69,7 @@ let current = loadCached(),
 const manager = new HostManager(db, schedule)
 const waits = new Map<string, { args: Query; timer: NodeJS.Timeout; inline?: boolean }>()
 const overrides = new Map<string, Record<string, string[]>>()
+const liveSessions = new Set<string>()
 const launching = new Set<string>()
 const verifyCharges = new Map<string, Charge>()
 const scanState: ScanState = { cursor: 0, sweepScanned: 0 }
@@ -587,12 +591,14 @@ async function roster(a: Roster, session: string, admin: boolean, cwd?: string) 
   refresh()
   return { rev: current.rev, warnings }
 }
-port.on('message', async ({ id, op, args, session, admin, cwd }) => {
+port.on('message', async ({ id, op, args, session, admin, cwd, caller }) => {
   try {
     if (op === 'disconnect') {
       overrides.delete(session)
+      liveSessions.delete(session)
       return
     }
+    if (session) liveSessions.add(session)
     if (op === 'abort') {
       clearTimeout(waits.get(id)?.timer)
       waits.delete(id)
@@ -741,6 +747,11 @@ port.on('message', async ({ id, op, args, session, admin, cwd }) => {
         ),
       })
     }
+    if (op === 'ps') {
+      check(admin, 'Local operator required')
+      refresh(true)
+      return reply(id, db.ps(current.cfg, requests.ps.parse(args ?? {}), liveSessions))
+    }
     if (op === 'roster')
       return reply(id, await roster(requests.roster.parse(args), session, !!admin, cwd))
     if (op === 'wait') return wait(id, requests.wait.parse(args))
@@ -778,7 +789,25 @@ port.on('message', async ({ id, op, args, session, admin, cwd }) => {
           }
         } catch {}
       }
-      const res = db.submit(a, router)
+      const parsedCaller = caller !== undefined ? callerMeta.safeParse(caller) : undefined
+      const baseCaller = parsedCaller?.success ? parsedCaller.data : undefined
+      const remote = cwd === undefined || Boolean(baseCaller?.remote)
+      const persistedCaller: PersistedCaller = {
+        via: baseCaller?.via ?? (admin ? 'cli' : 'unknown'),
+        ...(baseCaller?.client ? { client: baseCaller.client } : {}),
+        ...(baseCaller?.clientVersion ? { clientVersion: baseCaller.clientVersion } : {}),
+        ...(!remote && (baseCaller?.cwd || cwd)
+          ? { cwd: baseCaller?.cwd ?? sanitizePathText(cwd, 4096) }
+          : {}),
+        ...(!remote && baseCaller?.pid ? { pid: baseCaller.pid } : {}),
+        ...(!remote && baseCaller?.ppid ? { ppid: baseCaller.ppid } : {}),
+        ...(baseCaller?.conversationId ? { conversationId: baseCaller.conversationId } : {}),
+        ...(baseCaller?.paneId ? { paneId: baseCaller.paneId } : {}),
+        remote,
+        session,
+        reqKey: a.key,
+      }
+      const res = db.submit(a, router, persistedCaller)
       schedule()
       if (a.waitMs) return wait(id, { run: res.run, after: 0, mode: 'all', ms: a.waitMs }, true)
       return reply(id, res)

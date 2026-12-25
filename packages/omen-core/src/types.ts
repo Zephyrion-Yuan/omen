@@ -172,6 +172,214 @@ const repoId = z.union([
   z.literal('.'),
   z.string().regex(/^agent:[\w.-]+:[\w.-]+$/),
 ])
+const C1_ESCAPE_RE = /[\u0090\u0098\u009b\u009d\u009e\u009f]/
+
+// Single-pass O(N) ECMA-48 + tmux DCS passthrough escape stripper.
+// Never backtracks (even on repeated unterminated openers) and discards incomplete
+// trailing sequences (e.g. OSC/DCS/CSI truncated by SQL substr()).
+export function stripTerminalEscapes(s: string): string {
+  if (s.indexOf('\x1b') === -1 && !C1_ESCAPE_RE.test(s)) return s
+  const n = s.length
+  let out = ''
+  let chunkStart = 0
+  let i = 0
+  const skipOsc = (start: number): number => {
+    let j = start
+    while (j < n) {
+      const ch = s.charCodeAt(j)
+      if (ch === 0x07 || ch === 0x9c) return j + 1
+      if (ch === 0x1b && j + 1 < n && s.charCodeAt(j + 1) === 0x5c) return j + 2
+      j++
+    }
+    return n
+  }
+  const skipStringSeq = (start: number): number => {
+    let j = start
+    while (j < n) {
+      const ch = s.charCodeAt(j)
+      if (ch === 0x9c) return j + 1
+      if (ch === 0x1b) {
+        if (j + 1 < n && s.charCodeAt(j + 1) === 0x1b) {
+          // tmux passthrough doubles embedded ESC bytes inside DCS
+          j += 2
+          continue
+        }
+        if (j + 1 < n && s.charCodeAt(j + 1) === 0x5c) return j + 2
+      }
+      j++
+    }
+    return n
+  }
+  const skipCsi = (start: number): number => {
+    let j = start
+    while (j < n && s.charCodeAt(j) >= 0x30 && s.charCodeAt(j) <= 0x3f) j++
+    while (j < n && s.charCodeAt(j) >= 0x20 && s.charCodeAt(j) <= 0x2f) j++
+    if (j >= n) return n
+    const fin = s.charCodeAt(j)
+    return fin >= 0x40 && fin <= 0x7e ? j + 1 : j
+  }
+  while (i < n) {
+    const ch = s.charCodeAt(i)
+    if (ch === 0x1b) {
+      if (i > chunkStart) out += s.slice(chunkStart, i)
+      if (i + 1 >= n) {
+        i = n
+        chunkStart = n
+        break
+      }
+      const next = s.charCodeAt(i + 1)
+      if (next === 0x5d) {
+        i = skipOsc(i + 2)
+      } else if (next === 0x50 || next === 0x58 || next === 0x5e || next === 0x5f) {
+        i = skipStringSeq(i + 2)
+      } else if (next === 0x5b) {
+        i = skipCsi(i + 2)
+      } else {
+        let j = i + 1
+        while (j < n && s.charCodeAt(j) >= 0x20 && s.charCodeAt(j) <= 0x2f) j++
+        if (j >= n) i = n
+        else {
+          const fin = s.charCodeAt(j)
+          i = fin >= 0x30 && fin <= 0x7e ? j + 1 : i + 1
+        }
+      }
+      chunkStart = i
+    } else if (ch === 0x9d) {
+      if (i > chunkStart) out += s.slice(chunkStart, i)
+      i = skipOsc(i + 1)
+      chunkStart = i
+    } else if (ch === 0x90 || ch === 0x98 || ch === 0x9e || ch === 0x9f) {
+      if (i > chunkStart) out += s.slice(chunkStart, i)
+      i = skipStringSeq(i + 1)
+      chunkStart = i
+    } else if (ch === 0x9b) {
+      if (i > chunkStart) out += s.slice(chunkStart, i)
+      i = skipCsi(i + 1)
+      chunkStart = i
+    } else {
+      i++
+    }
+  }
+  if (chunkStart < n) out += s.slice(chunkStart)
+  return out
+}
+const callerStr = (max: number) =>
+  z
+    .string()
+    .max(max)
+    .transform((s) =>
+      stripTerminalEscapes(s)
+        .replace(/[\x00-\x1f\x7f-\x9f]/g, ' ')
+        .trim(),
+    )
+export const callerMeta = z.strictObject({
+  via: z.enum(['mcp', 'cli', 'unknown']).default('unknown'),
+  client: callerStr(128).optional(),
+  clientVersion: callerStr(64).optional(),
+  cwd: callerStr(4096).optional(),
+  pid: z.int().positive().max(2147483647).optional(),
+  ppid: z.int().positive().max(2147483647).optional(),
+  conversationId: callerStr(128).optional(),
+  paneId: callerStr(64).optional(),
+  remote: z.boolean().default(false),
+})
+export type CallerMeta = z.infer<typeof callerMeta>
+export type PersistedCaller = CallerMeta & {
+  session?: string
+  reqKey?: string
+}
+export type PsCallerGroup = {
+  id: string
+  via: CallerMeta['via']
+  client: string
+  clientVersion?: string
+  cwd?: string
+  pid?: number
+  ppid?: number
+  conversationId?: string
+  paneId?: string
+  remote: boolean
+  connected: boolean
+  active: number
+  running: number
+  preparing: number
+  queued: number
+  total: number
+  repos: string[]
+}
+export type PsAgentRow = {
+  run: string
+  reqKey?: string
+  epoch: number
+  paused: boolean
+  task: string
+  name: string
+  role: string
+  workflow: string
+  phase: string
+  active: boolean
+  access: 'ro' | 'rw'
+  source?: string
+  requestedModel?: string
+  repo: string
+  repoPath?: string
+  workspacePath?: string
+  attempt?: string
+  hostId?: string
+  tries: number
+  createdAt: number
+  startedAt?: number
+  endedAt?: number
+  elapsedMs: number
+  goal: string
+  reason?: string
+  callerGroupId: string
+  caller?: {
+    via: CallerMeta['via']
+    client: string
+    clientVersion?: string
+    cwd?: string
+    pid?: number
+    ppid?: number
+    conversationId?: string
+    paneId?: string
+    session?: string
+    remote: boolean
+    connected: boolean
+  }
+}
+export type PsHostRow = {
+  id: string
+  state: string
+  used: number
+  width: number
+  writer: boolean
+  reservedMiB: number
+  source?: string
+  repo?: string
+  createdAt: number
+  ageMs: number
+}
+export type PsSnapshot = {
+  now: number
+  all: boolean
+  filtered: boolean
+  summary: {
+    activeAgents: number
+    runningAgents: number
+    preparingAgents: number
+    queuedAgents: number
+    activeRuns: number
+    activeHosts: number
+    idleHosts: number
+    reservedMiB: number
+    activeCallerSessions: number
+    shownAgents: number
+  }
+  callers: PsCallerGroup[]
+  agents: PsAgentRow[]
+  hosts: PsHostRow[]
+}
 export const requests = {
   run: z.strictObject({
     key,
@@ -251,12 +459,19 @@ export const requests = {
     rev: z.string().optional(),
     scope: z.enum(['session', 'user']).default('session'),
   }),
+  ps: z.strictObject({
+    all: z.boolean().default(false),
+    limit: z.int().min(1).max(200).default(20),
+    repo: z.string().trim().min(1).max(512).optional(),
+    caller: z.string().trim().min(1).max(512).optional(),
+  }),
 }
 export type Submit = z.infer<typeof requests.run>
 export type Control = z.infer<typeof requests.control>
 export type Query = z.infer<typeof requests.wait>
 export type View = z.infer<typeof requests.read>
 export type Roster = z.infer<typeof requests.roster>
+export type PsQuery = z.infer<typeof requests.ps>
 export type WorkspaceLease = { path: string; identity: string } & (
   | { kind: 'preparing'; writer: true }
   | {

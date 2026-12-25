@@ -6,13 +6,21 @@ import { routingFingerprint, securityFingerprint } from '../fingerprints.js'
 import type { Admission } from '../admission.js'
 import { estimate } from '../resources.js'
 import { DatabaseSync, type StatementSync } from 'node:sqlite'
+import { sanitizeText } from '../caller.js'
 import { id, check, stable, hash, dir, state } from '../paths.js'
 import type {
+  CallerMeta,
   Config,
   Control,
   Job,
   NodeSpec,
   Outcome,
+  PersistedCaller,
+  PsAgentRow,
+  PsCallerGroup,
+  PsHostRow,
+  PsQuery,
+  PsSnapshot,
   Query,
   RepoFacts,
   Submit,
@@ -120,6 +128,23 @@ export class Store {
   }
   constructor(path: string) {
     this.db = new DatabaseSync(path)
+    // Deterministic JS Unicode substring matchers for exact single-query `ps` filtering
+    // (handles full Unicode case folding like U+212A and non-ASCII directories without N+1 scans).
+    this.db.function('omen_has', { deterministic: true }, (text: unknown, needle: unknown) =>
+      typeof text === 'string' && typeof needle === 'string' && text.toLowerCase().includes(needle)
+        ? 1
+        : 0,
+    )
+    this.db.function(
+      'omen_path_or_fallback',
+      { deterministic: true },
+      (effPath: unknown, fallbackMatched: unknown, needle: unknown) => {
+        if (typeof effPath === 'string' && effPath.length > 0) {
+          return typeof needle === 'string' && effPath.toLowerCase().includes(needle) ? 1 : 0
+        }
+        return fallbackMatched ? 1 : 0
+      },
+    )
     const schema = this.row('PRAGMA user_version').user_version
     check(
       [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17].includes(schema),
@@ -132,10 +157,13 @@ export class Store {
     this.db.exec(
       [
         'CREATE TABLE IF NOT EXISTS runs(id TEXT PRIMARY KEY,epoch INTEGER,created INTEGER,paused INTEGER DEFAULT 0,access TEXT)',
+        'CREATE INDEX IF NOT EXISTS runs_by_created ON runs(created DESC, id DESC)',
         'CREATE TABLE IF NOT EXISTS tasks(id TEXT PRIMARY KEY,run TEXT REFERENCES runs(id),name TEXT,phase TEXT,data TEXT,UNIQUE(run,name))',
         'CREATE INDEX IF NOT EXISTS queue ON tasks(phase,run)',
+        "CREATE INDEX IF NOT EXISTS tasks_active_by_run ON tasks(run) WHERE phase NOT IN ('succeeded','failed','cancelled','accepted','blocked','reconcile')",
         'CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY,run TEXT,task TEXT,kind TEXT,detail TEXT,at INTEGER)',
         'CREATE INDEX IF NOT EXISTS by_run ON events(run,seq)',
+        "CREATE INDEX IF NOT EXISTS events_timing_by_task ON events(task,kind,at) WHERE kind IN ('preparing','running','succeeded','accepted','failed','cancelled','blocked','reconcile')",
         "CREATE INDEX IF NOT EXISTS events_applied_by_task ON events(task) WHERE kind='applied'",
         'CREATE TABLE IF NOT EXISTS requests(k TEXT PRIMARY KEY,digest TEXT,response TEXT,status TEXT NOT NULL DEFAULT \'completed\')',
         'CREATE TABLE IF NOT EXISTS attempts(id TEXT PRIMARY KEY,task TEXT,n INTEGER,endpoint TEXT,epoch INTEGER,closed INTEGER DEFAULT 0,outcome TEXT,UNIQUE(task,n))',
@@ -150,6 +178,8 @@ export class Store {
         'CREATE INDEX IF NOT EXISTS leases_by_holder ON leases(holder)',
         'CREATE TABLE IF NOT EXISTS slot_counts(bucket TEXT PRIMARY KEY,used INTEGER NOT NULL CHECK(used>=0))',
         'CREATE TABLE IF NOT EXISTS run_specs(run TEXT PRIMARY KEY REFERENCES runs(id),spec TEXT NOT NULL)',
+        'CREATE TABLE IF NOT EXISTS run_callers(run TEXT PRIMARY KEY REFERENCES runs(id),req_key TEXT,repo_path TEXT,session TEXT,via TEXT,client TEXT,client_version TEXT,caller_cwd TEXT,caller_pid INTEGER,caller_ppid INTEGER,conversation_id TEXT,pane_id TEXT,remote INTEGER DEFAULT 0,created INTEGER)',
+        'CREATE INDEX IF NOT EXISTS run_callers_by_session ON run_callers(session)',
         'CREATE TABLE IF NOT EXISTS provider_windows(k TEXT PRIMARY KEY,width INTEGER,successes INTEGER,until_ms INTEGER,epoch INTEGER,probing INTEGER)',
         'CREATE TABLE IF NOT EXISTS funds(k TEXT PRIMARY KEY,spent INTEGER DEFAULT 0,held INTEGER DEFAULT 0,CHECK(held>=0 AND spent>=0))',
         'CREATE TABLE IF NOT EXISTS reserved(attempt TEXT,k TEXT,amount INTEGER,PRIMARY KEY(attempt,k))',
@@ -476,6 +506,10 @@ export class Store {
         DELETE FROM slot_counts;
         INSERT INTO slot_counts SELECT bucket,count(*) FROM leases WHERE bucket IS NOT NULL GROUP BY bucket;
         PRAGMA user_version=17`)
+      const rcCols = new Set(
+        this.rows('PRAGMA table_info(run_callers)').map((r: any) => String(r.name)),
+      )
+      if (!rcCols.has('repo_path')) this.db.exec('ALTER TABLE run_callers ADD COLUMN repo_path TEXT')
     })
   }
   private isAttemptProvenUnstarted(
@@ -1532,16 +1566,29 @@ export class Store {
     this.persist(t)
     return t
   }
-  submit(spec: Submit, router: Router) {
+  submit(spec: Submit, router: Router, caller?: PersistedCaller) {
     return this.tx(() =>
       this.once('run:' + spec.key, spec, () => {
         const repo = requireGrant(router.cfg, spec.repo, spec.access)
         const run = id()
+        const now = Date.now()
+        this.exec('INSERT INTO runs(id,epoch,created,access) VALUES(?,1,?,?)', run, now, spec.access)
         this.exec(
-          'INSERT INTO runs(id,epoch,created,access) VALUES(?,1,?,?)',
+          'INSERT INTO run_callers(run,req_key,repo_path,session,via,client,client_version,caller_cwd,caller_pid,caller_ppid,conversation_id,pane_id,remote,created) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
           run,
-          Date.now(),
-          spec.access,
+          caller?.reqKey ?? spec.key,
+          repo.path,
+          caller?.session ?? null,
+          caller?.via ?? null,
+          caller?.client ?? null,
+          caller?.clientVersion ?? null,
+          caller?.cwd ?? null,
+          caller?.pid ?? null,
+          caller?.ppid ?? null,
+          caller?.conversationId ?? null,
+          caller?.paneId ?? null,
+          caller?.remote ? 1 : 0,
+          now,
         )
         const nodes = compile(spec, router.cfg.maxNodes)
         let resumeSnap:
@@ -3116,6 +3163,661 @@ export class Store {
       pending: tasks
         .filter((t) => !finished.includes(t.phase))
         .map((t) => ({ task: t.id, state: t.phase, ref: t.ref })),
+    }
+  }
+  ps(cfg: Config, q: PsQuery, liveSessions: ReadonlySet<string> = new Set()): PsSnapshot {
+    const now = Date.now()
+    const repoFilter = q.repo?.trim().toLowerCase() || ''
+    const callerFilter = q.caller?.trim().toLowerCase() || ''
+    const filtered = Boolean(repoFilter || callerFilter)
+    const isFinishedPhase = (p: string) => finished.includes(p)
+    const phaseRank = (p: string) =>
+      p === 'running'
+        ? 0
+        : p === 'preparing'
+          ? 1
+          : p === 'cancelling'
+            ? 2
+            : p === 'queued'
+              ? 3
+              : p === 'waiting'
+                ? 4
+                : 10
+
+    const hostRows = this.rows(
+      `SELECT h.*,
+        (SELECT count(*) FROM host_attempts ha WHERE ha.host=h.id AND ha.closed=0) AS used,
+        (SELECT a.endpoint FROM host_attempts ha JOIN attempts a ON a.id=ha.attempt WHERE ha.host=h.id ORDER BY ha.rowid DESC LIMIT 1) AS last_source,
+        (SELECT json_extract(rs.spec, '$.repo') FROM host_attempts ha JOIN attempts a ON a.id=ha.attempt JOIN tasks t ON t.id=a.task LEFT JOIN run_specs rs ON rs.run=t.run WHERE ha.host=h.id ORDER BY ha.rowid DESC LIMIT 1) AS last_repo
+       FROM hosts h
+       WHERE h.state!='dead'
+       ORDER BY h.created DESC`,
+    ) as any[]
+    let activeHosts = 0,
+      idleHosts = 0,
+      reservedMiB = 0
+    const hosts: PsHostRow[] = hostRows.map((h) => {
+      const used = Number(h.used ?? 0)
+      const base = Number(h.base ?? 0)
+      const extra = Number(h.extra ?? 0)
+      const createdAt = Number(h.created ?? now)
+      const rawState = String(h.state)
+      // Match HostManager.reconcile(): non-draining hosts with zero open lanes are idle.
+      const isIdle = rawState !== 'draining' && used === 0
+      const effectiveState = isIdle ? 'idle' : rawState
+      const mem = base + Math.max(0, used - 1) * extra
+      if (isIdle) idleHosts++
+      else activeHosts++
+      reservedMiB += mem
+      return {
+        id: String(h.id),
+        state: effectiveState,
+        used,
+        width: Number(h.width ?? 1),
+        writer: Boolean(h.writer),
+        reservedMiB: mem,
+        ...(typeof h.last_source === 'string' && h.last_source ? { source: h.last_source } : {}),
+        ...(typeof h.last_repo === 'string' && h.last_repo ? { repo: h.last_repo } : {}),
+        createdAt,
+        ageMs: Math.max(0, now - createdAt),
+      }
+    })
+
+    const buildCaller = (rm: any) => {
+      if (!rm) return undefined
+      const hasCaller = Boolean(
+        rm.session ||
+          rm.via ||
+          rm.client ||
+          rm.caller_cwd ||
+          rm.caller_pid ||
+          rm.caller_ppid ||
+          rm.conversation_id ||
+          rm.pane_id ||
+          rm.remote,
+      )
+      if (!hasCaller) return undefined
+      const via: CallerMeta['via'] =
+        rm.via === 'mcp' || rm.via === 'cli' || rm.via === 'unknown' ? rm.via : 'unknown'
+      const client =
+        typeof rm.client === 'string' && rm.client
+          ? rm.client
+          : via === 'cli'
+            ? 'omen-cli'
+            : via === 'mcp'
+              ? 'mcp'
+              : 'unknown'
+      return {
+        via,
+        client,
+        ...(typeof rm.client_version === 'string' && rm.client_version
+          ? { clientVersion: rm.client_version }
+          : {}),
+        ...(typeof rm.caller_cwd === 'string' && rm.caller_cwd ? { cwd: rm.caller_cwd } : {}),
+        ...(typeof rm.caller_pid === 'number' && rm.caller_pid > 0 ? { pid: rm.caller_pid } : {}),
+        ...(typeof rm.caller_ppid === 'number' && rm.caller_ppid > 0
+          ? { ppid: rm.caller_ppid }
+          : {}),
+        ...(typeof rm.conversation_id === 'string' && rm.conversation_id
+          ? { conversationId: rm.conversation_id }
+          : {}),
+        ...(typeof rm.pane_id === 'string' && rm.pane_id ? { paneId: rm.pane_id } : {}),
+        ...(typeof rm.session === 'string' && rm.session ? { session: rm.session } : {}),
+        remote: Boolean(rm.remote),
+        connected: Boolean(typeof rm.session === 'string' && liveSessions.has(rm.session)),
+      }
+    }
+
+    // Bounded, deterministic caller group ID (<= 28 chars) so any generated callerGroupId
+    // can be passed straight back to `--caller`, even with 4096-char working directories.
+    const callerGroupKey = (rm: any, c: PsAgentRow['caller']): string => {
+      if (!c) return 'legacy'
+      const locality = c.remote ? 'remote' : 'local'
+      let prefix: 'conv' | 'sess' | 'meta'
+      let parts: string[]
+      if (c.conversationId) {
+        prefix = 'conv'
+        parts = [locality, c.client, c.conversationId, c.cwd ?? '']
+      } else if (typeof rm?.session === 'string' && rm.session) {
+        prefix = 'sess'
+        parts = [locality, rm.session, c.cwd ?? '']
+      } else {
+        prefix = 'meta'
+        const proc = c.via === 'mcp' ? (c.ppid ?? c.pid ?? '') : (c.pid ?? c.ppid ?? '')
+        parts = [locality, c.via, c.client, String(proc), c.cwd ?? '']
+      }
+      return `${prefix}:${locality}:${hash(parts.join('\0')).slice(0, 16)}`
+    }
+
+    type ProjectedTaskRow = {
+      id: string
+      run: string
+      name: string
+      phase: string
+      node_role: unknown
+      node_access: unknown
+      node_model: unknown
+      node_goal: unknown
+      t_spec_repo: unknown
+      work_writer: unknown
+      work_path: unknown
+      work_origin: unknown
+      work_origin_kind: unknown
+      prev: unknown
+      ref: unknown
+      tries: unknown
+      created_at: unknown
+      reason: unknown
+    }
+
+    // Project only lightweight scalar columns in SQLite so 32KB specs/node goals are never
+    // materialized or retained in scheduler worker memory.
+    const RUN_SELECT_COLS = `
+      r.id, r.epoch, r.created, r.paused, r.access,
+      json_extract(rs.spec, '$.repo') AS spec_repo,
+      json_extract(rs.spec, '$.key') AS spec_key,
+      json_extract(rs.spec, '$.role') AS spec_role,
+      json_extract(rs.spec, '$.workflow') AS spec_workflow,
+      json_extract(rs.spec, '$.model') AS spec_model,
+      substr(json_extract(rs.spec, '$.goal'), 1, 512) AS spec_goal,
+      rc.req_key, rc.repo_path, rc.session, rc.via, rc.client, rc.client_version,
+      rc.caller_cwd, rc.caller_pid, rc.caller_ppid,
+      rc.conversation_id, rc.pane_id, rc.remote
+    `
+    const TASK_SELECT_COLS = `
+      id, run, name, phase,
+      json_extract(data, '$.node.role') AS node_role,
+      json_extract(data, '$.node.access') AS node_access,
+      json_extract(data, '$.node.model') AS node_model,
+      substr(json_extract(data, '$.node.goal'), 1, 512) AS node_goal,
+      json_extract(data, '$.spec.repo') AS t_spec_repo,
+      json_extract(data, '$.work.writer') AS work_writer,
+      json_extract(data, '$.work.path') AS work_path,
+      json_extract(data, '$.work.origin') AS work_origin,
+      json_extract(data, '$.work.originKind') AS work_origin_kind,
+      json_extract(data, '$.prev') AS prev,
+      json_extract(data, '$.ref') AS ref,
+      json_extract(data, '$.tries') AS tries,
+      json_extract(data, '$.createdAt') AS created_at,
+      substr(json_extract(data, '$.reason'), 1, 512) AS reason
+    `
+
+    const strOrUndef = (v: unknown): string | undefined =>
+      typeof v === 'string' && v.length > 0 ? v : undefined
+
+    const matchesCallerFilter = (caller: PsAgentRow['caller'], groupId: string): boolean => {
+      if (!callerFilter) return true
+      const hay = [
+        caller?.client ?? '',
+        caller?.via ?? '',
+        caller?.cwd ?? '',
+        caller?.paneId ?? '',
+        caller?.conversationId ?? '',
+        caller?.session ?? '',
+        groupId,
+        caller?.pid ? String(caller.pid) : '',
+        caller?.ppid ? String(caller.ppid) : '',
+      ]
+        .join(' ')
+        .toLowerCase()
+      return hay.includes(callerFilter)
+    }
+
+    const matchesRepoFilter = (repo: string, repoPath?: string, workspacePath?: string): boolean => {
+      if (!repoFilter) return true
+      return (
+        repo.toLowerCase().includes(repoFilter) ||
+        (repoPath ? repoPath.toLowerCase().includes(repoFilter) : false) ||
+        (workspacePath ? workspacePath.toLowerCase().includes(repoFilter) : false)
+      )
+    }
+
+    const resolveTaskRepo = (
+      rm: any,
+      tr: ProjectedTaskRow,
+      legacyPath: string | undefined,
+    ): { repoKey: string; repoPath?: string; workspacePath?: string } => {
+      const repoKey = strOrUndef(rm?.spec_repo) ?? strOrUndef(tr.t_spec_repo) ?? '—'
+      const workspacePath = strOrUndef(tr.work_path)
+      let repoPath = strOrUndef(rm?.repo_path) ?? legacyPath
+      if (!repoPath) repoPath = strOrUndef(tr.work_origin)
+      if (!repoPath && tr.work_origin_kind === 'repo' && workspacePath) repoPath = workspacePath
+      if (!repoPath) repoPath = cfg.repos[repoKey]?.path
+      return { repoKey, repoPath, workspacePath }
+    }
+
+    const queryChunked = <T>(
+      ids: string[],
+      buildSql: (placeholders: string) => string,
+    ): T[] => {
+      const out: T[] = []
+      const CHUNK = 200
+      for (let i = 0; i < ids.length; i += CHUNK) {
+        const slice = ids.slice(i, i + CHUNK)
+        const placeholders = slice.map(() => '?').join(',')
+        const rows = this.db.prepare(buildSql(placeholders)).all(...slice) as T[]
+        out.push(...rows)
+      }
+      return out
+    }
+
+    const legacyRepoPathCache = new Map<string, string | undefined>()
+    const ensureLegacyRepoPaths = (runIds: string[]) => {
+      const missing = runIds.filter((rid) => !legacyRepoPathCache.has(rid))
+      if (!missing.length) return
+      for (const rid of missing) legacyRepoPathCache.set(rid, undefined)
+      const rows = queryChunked<{ run: string; p: unknown }>(
+        missing,
+        (ph) =>
+          `SELECT t.run AS run, json_extract(o.job, '$.repo.path') AS p
+           FROM tasks t
+           JOIN attempts a ON a.task = t.id
+           JOIN dispatch_outbox o ON o.attempt_id = a.id
+           WHERE t.run IN (${ph}) AND o.job IS NOT NULL
+           ORDER BY t.run, a.n DESC`,
+      )
+      for (const r of rows) {
+        const rid = String(r.run)
+        const p = strOrUndef(r.p)
+        if (p && !legacyRepoPathCache.get(rid)) legacyRepoPathCache.set(rid, p)
+      }
+    }
+
+    // 1. Always load ALL active tasks independently via the partial index `tasks_active_by_run`
+    //    (projected to lightweight scalar fields) so idle `ps` scans zero historical tasks.
+    const activeTaskRows = this.rows(
+      `SELECT ${TASK_SELECT_COLS} FROM tasks WHERE phase NOT IN ('succeeded','failed','cancelled','accepted','blocked','reconcile')`,
+    ) as ProjectedTaskRow[]
+    const activeRunIds = [...new Set(activeTaskRows.map((r) => r.run))]
+
+    const runMeta = new Map<string, any>()
+    if (activeRunIds.length) {
+      const rows = queryChunked<any>(
+        activeRunIds,
+        (ph) =>
+          `SELECT ${RUN_SELECT_COLS}
+           FROM runs r
+           LEFT JOIN run_specs rs ON rs.run = r.id
+           LEFT JOIN run_callers rc ON rc.run = r.id
+           WHERE r.id IN (${ph})`,
+      )
+      for (const r of rows) runMeta.set(String(r.id), r)
+    }
+
+    // 2. When `--all` is requested, select up to `q.limit` COMPLETED runs using ONE exact SQL
+    //    query (matching resolveTaskRepo + JS Unicode `.toLowerCase().includes()` semantics)
+    //    so `--limit N` terminates immediately without batching delays or N+1 scans.
+    const selectedCompletedRunIds: string[] = []
+    if (q.all) {
+      const matchingCfgRepoPathKeys = repoFilter
+        ? Object.entries(cfg.repos)
+            .filter(([, v]) => Boolean(v.path && v.path.toLowerCase().includes(repoFilter)))
+            .map(([k]) => k)
+        : []
+
+      let completedSql = `
+        SELECT ${RUN_SELECT_COLS}
+        FROM runs r
+        LEFT JOIN run_specs rs ON rs.run = r.id
+        LEFT JOIN run_callers rc ON rc.run = r.id
+        WHERE NOT EXISTS (
+          SELECT 1 FROM tasks t
+          WHERE t.run = r.id
+            AND t.phase NOT IN ('succeeded','failed','cancelled','accepted','blocked','reconcile')
+        )`
+      const completedParams: string[] = []
+      if (repoFilter) {
+        const taskRepoKeyExpr =
+          "COALESCE(NULLIF(json_extract(rs.spec, '$.repo'), ''), NULLIF(json_extract(t.data, '$.spec.repo'), ''), '—')"
+        let cfgFallbackExpr = '0'
+        completedParams.push(repoFilter, repoFilter, repoFilter)
+        if (matchingCfgRepoPathKeys.length) {
+          const ph = matchingCfgRepoPathKeys.map(() => '?').join(',')
+          completedParams.push(...matchingCfgRepoPathKeys)
+          cfgFallbackExpr = `(${taskRepoKeyExpr} IN (${ph}))`
+        }
+        completedParams.push(repoFilter, repoFilter)
+        // Evaluate legacy dispatch_outbox repo path AT MOST ONCE per run (outside the per-task
+        // EXISTS loop) so large multi-task legacy runs remain O(tasks) instead of O(tasks^2).
+        completedSql += `
+        AND (
+          EXISTS (
+            SELECT 1 FROM tasks t
+            WHERE t.run = r.id
+              AND (
+                omen_has(${taskRepoKeyExpr}, ?) = 1
+                OR omen_has(NULLIF(rc.repo_path, ''), ?) = 1
+                OR omen_has(json_extract(t.data, '$.work.path'), ?) = 1
+              )
+          )
+          OR (
+            NULLIF(rc.repo_path, '') IS NULL
+            AND omen_path_or_fallback(
+              (SELECT NULLIF(json_extract(o.job, '$.repo.path'), '')
+               FROM tasks t2
+               JOIN attempts a ON a.task = t2.id
+               JOIN dispatch_outbox o ON o.attempt_id = a.id
+               WHERE t2.run = r.id
+                 AND o.job IS NOT NULL
+                 AND NULLIF(json_extract(o.job, '$.repo.path'), '') IS NOT NULL
+               ORDER BY a.n DESC
+               LIMIT 1),
+              EXISTS (
+                SELECT 1 FROM tasks t
+                WHERE t.run = r.id
+                  AND omen_path_or_fallback(
+                    COALESCE(
+                      NULLIF(json_extract(t.data, '$.work.origin'), ''),
+                      CASE WHEN json_extract(t.data, '$.work.originKind') = 'repo'
+                           THEN NULLIF(json_extract(t.data, '$.work.path'), '') END
+                    ),
+                    ${cfgFallbackExpr},
+                    ?
+                  ) = 1
+              ),
+              ?
+            ) = 1
+          )
+        )`
+      }
+      completedSql += ' ORDER BY r.created DESC, r.id DESC'
+
+      const completedIter = this.db
+        .prepare(completedSql)
+        .iterate(...completedParams) as IterableIterator<any>
+      try {
+        for (const rm of completedIter) {
+          const rid = String(rm.id)
+          const caller = buildCaller(rm)
+          const groupId = callerGroupKey(rm, caller)
+          if (!matchesCallerFilter(caller, groupId)) continue
+          runMeta.set(rid, rm)
+          selectedCompletedRunIds.push(rid)
+          if (selectedCompletedRunIds.length >= q.limit) break
+        }
+      } finally {
+        completedIter.return?.()
+      }
+    }
+
+    // 3. Load projected tasks ONLY for active runs (all sibling tasks when `--all`, or active
+    //    tasks only when `!all`) plus the <= `q.limit` selected completed runs.
+    const taskById = new Map<string, ProjectedTaskRow>()
+    for (const r of activeTaskRows) taskById.set(r.id, r)
+    if (q.all) {
+      const fetchRunIds = [...new Set([...activeRunIds, ...selectedCompletedRunIds])]
+      if (fetchRunIds.length) {
+        const runTasks = queryChunked<ProjectedTaskRow>(
+          fetchRunIds,
+          (ph) => `SELECT ${TASK_SELECT_COLS} FROM tasks WHERE run IN (${ph})`,
+        )
+        for (const r of runTasks) taskById.set(r.id, r)
+      }
+    }
+
+    // Compute global active summary BEFORE view filtering, then fetch attempt/event details
+    // ONLY for the tasks that will actually be returned (avoiding unnecessary DB work).
+    let runningAgents = 0,
+      preparingAgents = 0,
+      queuedAgents = 0
+    const activeRunSet = new Set<string>()
+    const activeCallerSet = new Set<string>()
+    for (const tr of activeTaskRows) {
+      activeRunSet.add(tr.run)
+      const rm = runMeta.get(tr.run)
+      activeCallerSet.add(callerGroupKey(rm, buildCaller(rm)))
+      if (tr.phase === 'running' || tr.phase === 'cancelling') runningAgents++
+      else if (tr.phase === 'preparing') preparingAgents++
+      else queuedAgents++
+    }
+
+    // Batch-resolve legacy dispatch_outbox repo paths for any visible candidate runs missing rc.repo_path.
+    const missingLegacyRuns = [
+      ...new Set(
+        [...taskById.values()]
+          .map((tr) => tr.run)
+          .filter((rid) => !strOrUndef(runMeta.get(rid)?.repo_path)),
+      ),
+    ]
+    if (missingLegacyRuns.length) ensureLegacyRepoPaths(missingLegacyRuns)
+
+    // Pre-filter visible tasks before querying attempts & events.
+    const visibleRaw: {
+      tr: ProjectedTaskRow
+      rm: any
+      repoKey: string
+      repoPath?: string
+      workspacePath?: string
+      caller: PsAgentRow['caller']
+      callerGroupId: string
+    }[] = []
+
+    for (const tr of taskById.values()) {
+      const isAct = !isFinishedPhase(tr.phase)
+      if (!q.all && !isAct) continue
+      const rm = runMeta.get(tr.run)
+      const caller = buildCaller(rm)
+      const callerGroupId = callerGroupKey(rm, caller)
+      if (!matchesCallerFilter(caller, callerGroupId)) continue
+
+      const legacyPath = strOrUndef(rm?.repo_path) ? undefined : legacyRepoPathCache.get(tr.run)
+      const { repoKey, repoPath, workspacePath } = resolveTaskRepo(rm, tr, legacyPath)
+      if (!matchesRepoFilter(repoKey, repoPath, workspacePath)) continue
+      visibleRaw.push({
+        tr,
+        rm,
+        repoKey,
+        repoPath,
+        workspacePath,
+        caller,
+        callerGroupId,
+      })
+    }
+
+    // 4. Query attempts & covered event timings ONLY for the final visible tasks!
+    const visibleTaskIds = visibleRaw.map((v) => v.tr.id)
+    const openAttemptByTask = new Map<string, { id: string; endpoint?: string; host?: string }>()
+    const latestAttemptByTask = new Map<string, { id: string; endpoint?: string; host?: string }>()
+    const timingByTask = new Map<string, { startedAt?: number; endedAt?: number }>()
+    if (visibleTaskIds.length) {
+      const attRows = queryChunked<any>(
+        visibleTaskIds,
+        (ph) =>
+          `SELECT a.id, a.task, a.n, a.endpoint, a.closed, ha.host
+           FROM attempts a
+           LEFT JOIN host_attempts ha ON ha.attempt = a.id
+           WHERE a.task IN (${ph})
+           ORDER BY a.task, a.closed ASC, a.n DESC`,
+      )
+      for (const a of attRows) {
+        const tid = String(a.task)
+        const entry = {
+          id: String(a.id),
+          endpoint: typeof a.endpoint === 'string' && a.endpoint ? a.endpoint : undefined,
+          host: typeof a.host === 'string' && a.host ? String(a.host) : undefined,
+        }
+        if (Number(a.closed) === 0 && !openAttemptByTask.has(tid)) {
+          openAttemptByTask.set(tid, entry)
+        }
+        if (!latestAttemptByTask.has(tid)) {
+          latestAttemptByTask.set(tid, entry)
+        }
+      }
+      const evtRows = queryChunked<any>(
+        visibleTaskIds,
+        (ph) =>
+          `SELECT task,
+                  MIN(CASE WHEN kind IN ('preparing','running') THEN at END) AS started_at,
+                  MAX(CASE WHEN kind IN ('succeeded','accepted','failed','cancelled','blocked','reconcile') THEN at END) AS ended_at
+           FROM events
+           WHERE task IN (${ph})
+             AND kind IN ('preparing','running','succeeded','accepted','failed','cancelled','blocked','reconcile')
+           GROUP BY task`,
+      )
+      for (const ev of evtRows) {
+        timingByTask.set(String(ev.task), {
+          startedAt: typeof ev.started_at === 'number' ? ev.started_at : undefined,
+          endedAt: typeof ev.ended_at === 'number' ? ev.ended_at : undefined,
+        })
+      }
+    }
+
+    const agents: PsAgentRow[] = visibleRaw.map(
+      ({ tr, rm, repoKey, repoPath, workspacePath, caller, callerGroupId }) => {
+        const isAct = !isFinishedPhase(tr.phase)
+        const isQueuedLike = tr.phase === 'queued' || tr.phase === 'waiting'
+        // For queued/waiting retries without an open attempt, never display a closed/retired host
+        // or previous attempt as the current assignment!
+        const liveAtt = openAttemptByTask.get(tr.id)
+        const chosenAtt = isQueuedLike
+          ? liveAtt
+          : isAct
+            ? (liveAtt ?? latestAttemptByTask.get(tr.id))
+            : latestAttemptByTask.get(tr.id)
+        const source = isQueuedLike
+          ? liveAtt?.endpoint
+          : (chosenAtt?.endpoint ?? strOrUndef(tr.prev))
+        const attemptId = isQueuedLike
+          ? liveAtt?.id
+          : (chosenAtt?.id ?? strOrUndef(tr.ref))
+        const hostId = chosenAtt?.host
+        const timing = timingByTask.get(tr.id)
+        const createdAt = Number(tr.created_at ?? rm?.created ?? now)
+        const startedAt = timing?.startedAt
+        const endedAt = isAct ? undefined : timing?.endedAt
+        const baseStart = startedAt ?? createdAt
+        const elapsedMs = isAct
+          ? Math.max(0, now - baseStart)
+          : Math.max(0, (endedAt ?? createdAt) - baseStart)
+        const reqKey = strOrUndef(rm?.req_key) ?? strOrUndef(rm?.spec_key)
+        const requestedModel = strOrUndef(tr.node_model) ?? strOrUndef(rm?.spec_model)
+        const goalSummary =
+          sanitizeText(tr.node_goal, 240) ?? sanitizeText(rm?.spec_goal, 240) ?? ''
+        const reasonSummary = sanitizeText(tr.reason, 240)
+        return {
+          run: tr.run,
+          ...(reqKey ? { reqKey } : {}),
+          epoch: Number(rm?.epoch ?? 1),
+          paused: Boolean(rm?.paused),
+          task: tr.id,
+          name: tr.name,
+          role: strOrUndef(tr.node_role) ?? strOrUndef(rm?.spec_role) ?? '—',
+          workflow: strOrUndef(rm?.spec_workflow) ?? 'single',
+          phase: tr.phase,
+          active: isAct,
+          access: tr.node_access === 'rw' || Boolean(tr.work_writer) ? 'rw' : 'ro',
+          ...(source ? { source } : {}),
+          ...(requestedModel ? { requestedModel } : {}),
+          repo: repoKey,
+          ...(repoPath ? { repoPath } : {}),
+          ...(workspacePath ? { workspacePath } : {}),
+          ...(attemptId ? { attempt: attemptId } : {}),
+          ...(hostId ? { hostId } : {}),
+          tries: Number(tr.tries ?? 0),
+          createdAt,
+          ...(startedAt !== undefined ? { startedAt } : {}),
+          ...(endedAt !== undefined ? { endedAt } : {}),
+          elapsedMs,
+          goal: goalSummary,
+          ...(reasonSummary ? { reason: reasonSummary } : {}),
+          callerGroupId,
+          ...(caller ? { caller } : {}),
+        }
+      },
+    )
+
+    agents.sort((a, b) => {
+      const ra = phaseRank(a.phase)
+      const rb = phaseRank(b.phase)
+      if (ra !== rb) return ra - rb
+      return b.createdAt - a.createdAt || a.task.localeCompare(b.task)
+    })
+
+    const applyCallerGroupMeta = (grp: PsCallerGroup, c: NonNullable<PsAgentRow['caller']>) => {
+      grp.via = c.via
+      grp.client = c.client
+      if (c.clientVersion) grp.clientVersion = c.clientVersion
+      else delete grp.clientVersion
+      if (c.cwd) grp.cwd = c.cwd
+      else delete grp.cwd
+      if (c.pid) grp.pid = c.pid
+      else delete grp.pid
+      if (c.ppid) grp.ppid = c.ppid
+      else delete grp.ppid
+      if (c.conversationId) grp.conversationId = c.conversationId
+      else delete grp.conversationId
+      if (c.paneId) grp.paneId = c.paneId
+      else delete grp.paneId
+      grp.remote = c.remote
+      grp.connected = c.connected
+    }
+
+    const callerMap = new Map<string, PsCallerGroup>()
+    for (const row of agents) {
+      let grp = callerMap.get(row.callerGroupId)
+      if (!grp) {
+        const c = row.caller
+        grp = {
+          id: row.callerGroupId,
+          via: c?.via ?? 'unknown',
+          client: c?.client ?? 'legacy/unknown',
+          ...(c?.clientVersion ? { clientVersion: c.clientVersion } : {}),
+          ...(c?.cwd ? { cwd: c.cwd } : {}),
+          ...(c?.pid ? { pid: c.pid } : {}),
+          ...(c?.ppid ? { ppid: c.ppid } : {}),
+          ...(c?.conversationId ? { conversationId: c.conversationId } : {}),
+          ...(c?.paneId ? { paneId: c.paneId } : {}),
+          remote: Boolean(c?.remote),
+          connected: Boolean(c?.connected),
+          active: 0,
+          running: 0,
+          preparing: 0,
+          queued: 0,
+          total: 0,
+          repos: [],
+        }
+        callerMap.set(row.callerGroupId, grp)
+      } else if (!grp.connected && row.caller?.connected) {
+        // Prefer a live connected member's PID/PPID/pane metadata so we never display
+        // a green connected dot beside a disconnected process's PID.
+        applyCallerGroupMeta(grp, row.caller)
+      }
+      grp.total++
+      if (row.active) {
+        grp.active++
+        if (row.phase === 'running' || row.phase === 'cancelling') {
+          grp.running++
+        } else if (row.phase === 'preparing') {
+          grp.preparing++
+        } else {
+          grp.queued++
+        }
+      }
+      if (row.repo && !grp.repos.includes(row.repo)) grp.repos.push(row.repo)
+    }
+    const callers = [...callerMap.values()].sort(
+      (a, b) => b.active - a.active || Number(b.connected) - Number(a.connected) || b.total - a.total,
+    )
+
+    return {
+      now,
+      all: q.all,
+      filtered,
+      summary: {
+        activeAgents: activeTaskRows.length,
+        runningAgents,
+        preparingAgents,
+        queuedAgents,
+        activeRuns: activeRunSet.size,
+        activeHosts,
+        idleHosts,
+        reservedMiB,
+        activeCallerSessions: activeCallerSet.size,
+        shownAgents: agents.length,
+      },
+      callers,
+      agents,
+      hosts,
     }
   }
 }
