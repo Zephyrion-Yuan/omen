@@ -460,8 +460,35 @@ omen auth status
 ### 1.7 开源发版流程（npm + GitHub Release）
 
 仓库已内置 [.github/workflows/release.yml](./.github/workflows/release.yml) 自动化发版流水线：
-1. 在 GitHub 仓库 `Settings -> Secrets and variables -> Actions` 中配置具备发布权限的 `NPM_TOKEN`（npm Automation Token）。
-2. 本地更新版本号、同步技能文档并核验打包白名单：
+
+#### A. 配置 npm 发包凭证（`NPM_TOKEN`）
+
+> **注意**：npm 已淘汰早期的 Classic "Automation" Token，目前首次发包请使用 **Granular Access Token（细粒度访问令牌，最长有效期 90 天）**；首版成功发布后，推荐在包设置页进一步升级为免存长期 Token、永不过期的 **Trusted Publishing（OIDC）**。
+
+1. 登录 [https://www.npmjs.com](https://www.npmjs.com/)（建议已开启账号 2FA）。
+2. 点击右上角头像 → **Access Tokens** → **Generate New Token** → **Granular Access Token**，按以下选项填写：
+   - **Token name**：例如 `github-actions-omen-mcp`
+   - **Expiration**：选 **90 days**（写权限细粒度令牌最长 90 天）
+   - **Allowed IP ranges**：留空（GitHub Actions Runner IP 会变动）
+   - **Packages and scopes**：Permissions 选 **Read and write**；首次发包前因 `omen-mcp` 尚未创建，范围需选 **All packages**（首版发布后可替换为仅限 `omen-mcp` 单包的 Token 或切换 OIDC）
+   - **Bypass two-factor authentication (2FA)**（若界面提供该勾选框）：**勾选**，以允许 GitHub Actions 无人值守 `npm publish`
+   - **Organizations**：保持 `No access`
+3. 点击 **Generate Token**，**立即复制**以 `npm_` 开头的完整令牌（关闭页面后无法再次查看；切勿提交进代码或粘贴到公共日志，若泄露请立刻在 Access Tokens 页面点 **Revoke**）。
+4. 打开 GitHub 仓库 **Settings → Secrets and variables → Actions** → **New repository secret**：
+   - **Name**：`NPM_TOKEN`
+   - **Secret**：粘贴刚才复制的 `npm_...` 整串令牌并保存。
+
+> **首版发布后的免 Token 升级路线（Trusted Publishing / OIDC）**：`omen-mcp` 首版发布到 npm 后，可在 `https://www.npmjs.com/package/omen-mcp/access` → **Trusted Publishing** 绑定仓库 `Zephyrion-Yuan/omen` 与工作流 `release.yml`，并将发版 Workflow 升级到 Node 24 / npm 11.5+ 的 OIDC 无 Token 模式，之后即可删除 `NPM_TOKEN` 彻底免轮换。
+
+#### B. 触发发版与 Dry-Run 演练
+
+1. 如需首次发包（沿用当前 `package.json` 版本号如 `3.0.1`），先可在 GitHub Actions 页面手动点一次 **Run workflow** 执行纯 Dry-Run 校验，确认全绿后直接打附注 Tag 推送：
+   ```bash
+   VER="$(node -p 'require("./package.json").version')"
+   git tag -a "v${VER}" -m "Release v${VER}"
+   git push origin "v${VER}"
+   ```
+2. 后续迭代发版：本地更新版本号、同步技能文档并核验打包白名单：
    ```bash
    npm version patch --no-git-tag-version   # 或 minor / major（同步更新 package.json 与 package-lock.json）
    npm run sync:skills                      # 同步更新生成的 SKILL.md 标题版本与工具 schema

@@ -14,7 +14,9 @@ type Event = Record<string, any>
 type Emit = (e: Event) => void
 export function classify(error: Event): Pick<Outcome, 'fault' | 'reason' | 'delay'> {
   const e = error?.error || error || {}
-  const status = Number(e.httpStatus ?? e.statusCode ?? e.data?.statusCode ?? e.status)
+  const status = Number(
+    e.httpStatus ?? e.statusCode ?? e.data?.statusCode ?? e.status ?? e.data?.status,
+  )
   const info = e.codexErrorInfo ?? e.data?.codexErrorInfo
   const code = [
     e.type,
@@ -49,10 +51,15 @@ export function classify(error: Event): Pick<Outcome, 'fault' | 'reason' | 'dela
     fault = 'quota'
   else if (status === 429 || match(/rate.limit|resource_exhausted|too many requests/))
     fault = 'limit'
-  else if (status === 503 || match(/overloaded/)) fault = 'overload'
+  else if (status === 503 || match(/overloaded|\bservice unavailable\b|\bhttp(?: status)? 503\b/))
+    fault = 'overload'
   else if (
+    status === 500 ||
+    status === 502 ||
+    status === 504 ||
+    (status >= 520 && status <= 524) ||
     match(
-      /econnreset|timedout|connectionfailed|(?:eligibility check|checking eligibility|connect(?:ion)?|transport|network|(?:get|post) ["']?https?:\/\/|request failed|stream closed)[\s\S]*\beof\b/,
+      /econnreset|timedout|connectionfailed|\b(?:econnrefused|etimedout|enotfound|ehostunreach|enetunreach|epipe|bad gateway|gateway timeout|socket hang up|fetch failed|local provider bridge unavailable)\b|\bhttp(?: status)? (?:500|502|504|52[0-4])\b|(?:eligibility check|checking eligibility|connect(?:ion)?|transport|network|(?:get|post) ["']?https?:\/\/|request failed|stream closed)[\s\S]*\beof\b/,
     )
   )
     fault = 'transport'

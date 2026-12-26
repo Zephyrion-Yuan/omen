@@ -212,7 +212,56 @@ test('retry classification and cumulative usage', () => {
   assert.equal(classify({ status: 429 }).fault, 'limit')
   assert.equal(classify({ status: 429, reason: 'billing_exhausted' }).fault, 'billing')
   assert.equal(classify({ message: 'tests produced 429 lines' }).fault, 'unknown')
+  // HTTP 5xx gateway/upstream/socket failures classify as recoverable transport/overload, not unknown.
+  assert.equal(
+    classify({
+      type: 'provider.internal',
+      message: 'Provider request failed with HTTP 502: Bad Gateway',
+      status: 502,
+      response: { body: 'Bad Gateway' },
+    }).fault,
+    'transport',
+  )
+  assert.equal(classify({ message: 'Provider request failed with HTTP 502: Bad Gateway' }).fault, 'transport')
+  assert.equal(classify({ status: 504 }).fault, 'transport')
+  assert.equal(classify({ status: 500 }).fault, 'transport')
+  assert.equal(classify({ status: 522 }).fault, 'transport')
+  assert.equal(classify({ data: { status: 502 } }).fault, 'transport')
+  assert.equal(classify({ code: 'ECONNREFUSED', message: 'connect ECONNREFUSED 127.0.0.1:9999' }).fault, 'transport')
+  assert.equal(classify({ message: 'fetch failed' }).fault, 'transport')
+  assert.equal(classify({ message: 'socket hang up' }).fault, 'transport')
+  assert.equal(classify({ message: 'Local provider bridge unavailable' }).fault, 'transport')
+  assert.equal(classify({ message: 'Provider request failed with HTTP 503: Service Unavailable' }).fault, 'overload')
+  // Precedence and negative false-positive guards.
+  assert.equal(classify({ status: 502, reason: 'billing_exhausted' }).fault, 'billing')
+  assert.equal(classify({ status: 500, type: 'policy_denied' }).fault, 'policy')
+  assert.equal(classify({ message: 'tests produced 502 lines' }).fault, 'unknown')
+  assert.equal(classify({ message: 'pipeline step returned 500 items' }).fault, 'unknown')
+  assert.equal(classify({ message: 'status 5000 ok' }).fault, 'unknown')
   assert.deepEqual(usageDelta({ total_tokens: 50 }, { total_tokens: 73 }), { total_tokens: 23 })
+})
+test('HTTP 502 Bad Gateway cools dead endpoint and fails over to sibling source', () => {
+  const { c, submit, admit, db } = setup()
+  c.repos.demo.network = true
+  const t = submit('gateway-502', { access: 'ro' })
+  const first = admit(t, { writer: false })
+  assert.equal(first.source, 'a')
+  const classified = classify({
+    type: 'provider.internal',
+    message: 'Provider request failed with HTTP 502: Bad Gateway',
+    status: 502,
+    response: { body: 'Bad Gateway' },
+  })
+  assert.equal(classified.fault, 'transport')
+  db.finish(first, { answer: '', ...classified }, c)
+  assert.equal(db.task(t.task).phase, 'queued')
+  assert.ok(db.health().some((h) => h.k === 'e:a' && h.fault === 'transport'))
+  const score = db.score('a', c.repos.demo, c.sources.a)
+  assert.equal(score.attempts, 1)
+  assert.ok(score.success < 0.5)
+  assert.equal(db.sourceStats(c).find((s) => s.source === 'a')?.status, 'transport')
+  const second = admit(t, { writer: false })
+  assert.equal(second.source, 'b')
 })
 test('actual linked checkout required, primary and symlink rejected', (t) => {
   const tmp = realpathSync(mkdtempSync(join(tmpdir(), 'omen-test-')))
