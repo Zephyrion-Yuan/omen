@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import {
   mkdtempSync,
   readFileSync,
+  realpathSync,
   mkdirSync,
   writeFileSync,
   rmSync,
@@ -14,7 +15,7 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 
 import { PassThrough } from 'node:stream'
-const root = mkdtempSync(join(tmpdir(), 'omen-permissions-'))
+const root = realpathSync(mkdtempSync(join(tmpdir(), 'omen-permissions-')))
 after(() => rmSync(root, { recursive: true, force: true }))
 process.env.XDG_STATE_HOME = join(root, 'state')
 process.env.XDG_CONFIG_HOME = join(root, 'config')

@@ -262,7 +262,7 @@ function sweepReaderViewsSync(
       if (isReaderViewProtected(db, viewId)) continue
       const st = lstatSync(full, { throwIfNoEntry: false })
       if (!st || st.isSymbolicLink() || !st.isFile()) continue
-      if (st.mtimeMs >= cutoff || Date.now() - st.ctimeMs < graceMs) continue
+      if (st.mtimeMs >= cutoff || (graceMs > 0 && Date.now() - st.ctimeMs < graceMs)) continue
       if (dryRun) continue
       let lockFd = -1
       try {
@@ -296,7 +296,7 @@ function sweepReaderViewsSync(
       }
       const st = lstatSync(full, { throwIfNoEntry: false })
       if (!st || st.isSymbolicLink() || !st.isFile()) continue
-      if (st.mtimeMs >= cutoff || Date.now() - st.ctimeMs < graceMs) continue
+      if (st.mtimeMs >= cutoff || (graceMs > 0 && Date.now() - st.ctimeMs < graceMs)) continue
       if (dryRun) continue
       let lockFd = -1
       try {
@@ -327,7 +327,7 @@ function sweepReaderViewsSync(
     if (isReaderViewGenProtected(db, canonicalViews, viewId, genId)) continue
     const st = lstatSync(full, { throwIfNoEntry: false })
     if (!st || st.isSymbolicLink() || !st.isDirectory()) continue
-    if (st.mtimeMs >= cutoff || Date.now() - st.ctimeMs < graceMs) continue
+    if (st.mtimeMs >= cutoff || (graceMs > 0 && Date.now() - st.ctimeMs < graceMs)) continue
     const handles = checkOpenHandlesUnder(full)
     if (!handles.ok || handles.handles.length > 0) continue
     if (dryRun) {
@@ -428,7 +428,7 @@ async function sweepReaderViewsAsync(
       if (isReaderViewProtected(db, viewId)) continue
       const st = lstatSync(full, { throwIfNoEntry: false })
       if (!st || st.isSymbolicLink() || !st.isFile()) continue
-      if (st.mtimeMs >= cutoff || Date.now() - st.ctimeMs < graceMs) continue
+      if (st.mtimeMs >= cutoff || (graceMs > 0 && Date.now() - st.ctimeMs < graceMs)) continue
       if (dryRun) continue
       let lockFd = -1
       try {
@@ -462,7 +462,7 @@ async function sweepReaderViewsAsync(
       }
       const st = lstatSync(full, { throwIfNoEntry: false })
       if (!st || st.isSymbolicLink() || !st.isFile()) continue
-      if (st.mtimeMs >= cutoff || Date.now() - st.ctimeMs < graceMs) continue
+      if (st.mtimeMs >= cutoff || (graceMs > 0 && Date.now() - st.ctimeMs < graceMs)) continue
       if (dryRun) continue
       let lockFd = -1
       try {
@@ -493,7 +493,7 @@ async function sweepReaderViewsAsync(
     if (isReaderViewGenProtected(db, canonicalViews, viewId, genId)) continue
     const st = lstatSync(full, { throwIfNoEntry: false })
     if (!st || st.isSymbolicLink() || !st.isDirectory()) continue
-    if (st.mtimeMs >= cutoff || Date.now() - st.ctimeMs < graceMs) continue
+    if (st.mtimeMs >= cutoff || (graceMs > 0 && Date.now() - st.ctimeMs < graceMs)) continue
     const handles = await checkOpenHandlesUnderAsync(full)
     if (!handles.ok || handles.handles.length > 0) continue
     if (dryRun) {
@@ -5674,7 +5674,7 @@ export async function runGcAsync(
           continue
         const st = lstatSync(full, { throwIfNoEntry: false })
         if (!st || st.isSymbolicLink() || !st.isDirectory() || st.mtimeMs >= cutoff) continue
-        if (entry.startsWith('.rm-') && Date.now() - st.ctimeMs < graceMs) continue
+        if (entry.startsWith('.rm-') && graceMs > 0 && Date.now() - st.ctimeMs < graceMs) continue
         const handles = await checkOpenHandlesUnderAsync(full)
         if (!handles.ok || handles.handles.length > 0) continue
         if (activeFrozenVerifyDirs.has(full)) continue
@@ -6836,7 +6836,7 @@ export function runGc(
           continue
         const st = lstatSync(full, { throwIfNoEntry: false })
         if (!st || st.isSymbolicLink() || !st.isDirectory() || st.mtimeMs >= cutoff) continue
-        if (entry.startsWith('.rm-') && Date.now() - st.ctimeMs < graceMs) continue
+        if (entry.startsWith('.rm-') && graceMs > 0 && Date.now() - st.ctimeMs < graceMs) continue
         const handles = checkOpenHandlesUnder(full)
         if (!handles.ok || handles.handles.length > 0) continue
         if (dryRun) {

@@ -14,6 +14,7 @@ import {
   openSync,
   readFileSync,
   readdirSync,
+  realpathSync,
   renameSync,
   rmSync,
   statSync,
@@ -28,7 +29,7 @@ import { tmpdir } from 'node:os'
 import { PassThrough } from 'node:stream'
 import { DatabaseSync } from 'node:sqlite'
 
-const root = mkdtempSync(join(tmpdir(), 'omen-v3-'))
+const root = realpathSync(mkdtempSync(join(tmpdir(), 'omen-v3-')))
 after(() => rmSync(root, { recursive: true, force: true }))
 process.env.XDG_STATE_HOME = join(root, 'state')
 process.env.XDG_CONFIG_HOME = join(root, 'conf')
