@@ -44,6 +44,7 @@ const {
   committedMiB,
   computeCgroupMemoryMiB,
   inspectCgroupLevels,
+  isAdaptiveMemory,
   MemoryMonitor,
   parsePsiMemory,
   readProcessTreePssMiB,
@@ -130,6 +131,28 @@ const mkRepo = (name) => ({
   sources: ['demo-prov/fast-model'],
   verify: ['true'],
   warmMs: 30000,
+})
+
+// High-capacity simulations explicitly replace both parts of the default auto policy.
+const fixedBudget = (workerBudgetMiB) => ({ workerBudgetMiB, workerMaxMiB: undefined })
+
+test('new and partial configs use automatic memory budgets while explicit limits survive', () => {
+  const cfg = initial()
+  const limits = (admission) => config.parse({ ...cfg, admission }).admission
+  for (const l of [cfg.admission, limits({ hostReserveMiB: 4096 })]) {
+    assert.equal(l.workerBudgetMiB, 'auto')
+    assert.equal(l.workerMaxMiB, 12288)
+    assert.equal(isAdaptiveMemory(l), true)
+    assert.equal(effectiveMemoryHeadroom(l, [], 32768).remaining, 12288)
+    assert.equal(effectiveMemoryHeadroom(l, [], 8192).remaining, 4096)
+  }
+  const fixed = limits({ workerBudgetMiB: 6144 })
+  assert.equal(isAdaptiveMemory(fixed), false)
+  assert.equal(effectiveMemoryHeadroom(fixed, [], 16384).remaining, 6144)
+  assert.equal(isAdaptiveMemory(limits({ workerBudgetMiB: 6144, adaptiveMemory: true })), true)
+  assert.equal(effectiveMemoryHeadroom(limits({ workerMaxMiB: 8192 }), [], 16384).remaining, 8192)
+  assert.equal(limits({ workerMaxMiB: 20480 }).workerMaxMiB, 20480)
+  assert.equal(effectiveMemoryHeadroom(limits({ workerBudgetMiB: 16384 }), [], 32768).remaining, 16384)
 })
 
 test('settled dynamic memory charging recovers 6x over-reservation while keeping strict safety fallbacks', () => {
@@ -823,7 +846,7 @@ test('Astra R1 regressions: sliding cursor reset, bounded writer aging, aged-wri
     ],
     20000,
   )
-  const [jr2] = db.admit([{ task: rTasks[2], work: roWork }], router, tightGate)
+  const [jr2] = db.admit([{ task: rTasks[2], work: roWork }], new Router(zeroBudgetCfg), tightGate)
   assert.equal(jr2.hostId, jr1.hostId, 'affordable idle host (0 MiB delta) must be selected when occupied host cannot fit')
   db.db.close()
 })
@@ -10739,7 +10762,7 @@ test('R29 regressions: frozen depPolicy integrity & complete sealed tree enforce
   cfg5.daily = 500
   cfg5.perRun = 500
   cfg5.admission.initialWindow = 128
-  cfg5.admission.workerBudgetMiB = 65536
+  Object.assign(cfg5.admission, fixedBudget(65536))
   cfg5.admission.maxColdStarts = 128
   cfg5.admission.maxMux.opencode = 1
   cfg5.sources['demo-prov/fast-model'] = { ...mkOpencode(1), limit: 128 }
@@ -10984,7 +11007,7 @@ test('R30 regressions: generational immutable frozen reader views (safe rebuild 
   cfg4.daily = 500
   cfg4.perRun = 500
   cfg4.admission.initialWindow = 64
-  cfg4.admission.workerBudgetMiB = 65536
+  Object.assign(cfg4.admission, fixedBudget(65536))
   cfg4.admission.maxColdStarts = 64
   cfg4.admission.maxMux.opencode = 2
   cfg4.sources['demo-prov/fast-model'] = { ...mkOpencode(1), limit: 64 }
@@ -11471,7 +11494,7 @@ test('39. R31 regressions: launcher dependency-drift environment_changed retry c
   cfg5.daily = 5000
   cfg5.perRun = 5000
   cfg5.admission.initialWindow = 256
-  cfg5.admission.workerBudgetMiB = 262144
+  Object.assign(cfg5.admission, fixedBudget(262144))
   cfg5.admission.maxColdStarts = 256
   cfg5.admission.maxMux.opencode = 2
   cfg5.admission.opencodeSessionMiB = 128
@@ -13837,7 +13860,7 @@ test('44. R36 regressions: single-snapshot verify discovery, strict Copy baselin
   }
   // Delete the healthy seed host so only the 100 rejecting hosts exist:
   db6.exec("UPDATE hosts SET state='dead' WHERE id=?", seed6.hostId)
-  const satGate6 = new Admission({ ...cfg6.admission, workerBudgetMiB: 200000 }, rejectCharges6, 200000)
+  const satGate6 = new Admission({ ...cfg6.admission, ...fixedBudget(200000) }, rejectCharges6, 200000)
   // Force cold starts full (`maxColdStarts` reached) while mux increment fits:
   satGate6.startingTotal = cfg6.admission.maxColdStarts
   let attachCalls6 = 0

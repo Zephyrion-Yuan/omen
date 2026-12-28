@@ -76,7 +76,7 @@ const repo = z.strictObject({
 })
 const admission = z.strictObject({
   hostReserveMiB: z.int().min(512).max(1048576).default(4096),
-  workerBudgetMiB: z.union([z.int().min(256).max(1048576), z.literal('auto')]).default(6144),
+  workerBudgetMiB: z.union([z.int().min(256).max(1048576), z.literal('auto')]).default('auto'),
   workerMaxMiB: z.int().min(256).max(1048576).optional(),
   adaptiveMemory: z.boolean().default(false),
   writerOvercommitRatio: z.number().min(1).max(4).default(1),
@@ -102,6 +102,10 @@ const admission = z.strictObject({
   codexMiB: z.int().min(256).max(65536).default(384),
   opencodeMiB: z.int().min(384).max(65536).default(640),
   agyMiB: z.int().min(256).max(65536).default(512),
+}).transform((limits) => {
+  // Keep explicit numeric budgets independent of the default 12 GiB auto ceiling.
+  if (limits.workerBudgetMiB === 'auto') limits.workerMaxMiB ??= 12 * 1024
+  return limits
 })
 export type Limits = z.infer<typeof admission>
 export const config = z.strictObject({

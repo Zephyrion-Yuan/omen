@@ -13,10 +13,12 @@ Submit one `review4` request to review correctness, tests, concurrency and maint
 - **Fair access to capacity.** Long-waiting writers can accumulate headroom. Reserve slots and memory for readers and verification. Compatible read-only Codex and OpenCode sessions share a Host, with 8 lanes by default and up to 64.
 - **Actionable role errors.** Single tasks can omit `role`. A rejected role comes back with the configured names. Use `omen_roster` with `{"op":"list"}` to inspect them.
 
-To opt in, merge these fields into `admission` in `~/.config/omen/models.jsonc` and run `omen models validate`. The default fixed worker budget remains 6144 MiB.
+**The main branch defaults to an adaptive budget capped at 12 GiB across workers**, with 4 GiB reserved for the host. Available memory and cgroup limits can reduce admission further. Explicit numeric budgets and custom ceilings are preserved.
+
+The published v3.1.0 package still defaults to a fixed 6144 MiB budget. To use the new defaults with an existing installation, merge these fields into `admission` in `~/.config/omen/models.jsonc` and run `omen models validate`.
 
 ```json
-{"workerBudgetMiB":"auto","hostReserveMiB":4096}
+{"workerBudgetMiB":"auto","workerMaxMiB":12288,"hostReserveMiB":4096}
 ```
 
 ### One signature check for 100 readers
@@ -70,7 +72,9 @@ Once the required model pools are enabled, call `omen_run` with the following re
 
 ## Beyond reviews
 
-Route by role or select a model pool. Omen can retry recoverable failures on eligible sources. Use `plan` for a dependency graph or `implement-audit` for one writer followed by two reviewers. Explicitly authorized Git writers work in separate worktrees. `omen integrate <RUN>` checks conflicts and verifies the combined tree on a dedicated branch.
+Route by role or select a model pool. Omen can retry recoverable failures on eligible sources. Use `plan` for a dependency graph or `implement-audit` for one writer followed by two reviewers.
+
+**Ten agents, two new Git worktrees.** In a repository with a commit, two writers get one linked worktree each. Eight read-only reviewers can inspect their respective writers’ frozen snapshots without adding worktrees or task branches. `omen integrate <RUN>` verifies the combined snapshot without registering another worktree and publishes a dedicated branch on success. Background cleanup checks every six hours for eligible task worktrees and branches past the default seven-day retention period. Preview with `omen gc --dry-run`.
 
 Use `omen_wait` with the original key after a disconnect, `omen_read` for evidence and `omen_control` for lifecycle operations. Inspect uncertain side effects before reconciling.
 

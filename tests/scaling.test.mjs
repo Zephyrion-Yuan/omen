@@ -278,6 +278,8 @@ test('memory headroom, cost ledger, writer/cold caps defer without leases or pre
   const { cfg, db, submit, router } = setup(t)
   assert.equal(memoryAvailable('MemAvailable:   1048576 kB'), 1024)
   const { admission: l } = cfg
+  // The 5200 MiB measurement plus the next 1536 MiB writer must exceed a real cap.
+  l.workerMaxMiB = 6144
   const intent = { ...ro, kind: 'preparing', writer: true }
   const item = { task: submit({ access: 'rw' }).task, work: intent }
   const cost = { reserved: 1536, measured: 500, writer: true, starting: false }

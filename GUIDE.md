@@ -895,7 +895,11 @@ omen control '{"op":"accept","target":"<RUN_ID>","epoch":1,"key":"accept-01"}'
 
 ### 7.1 并发与内存准入默认值（`models.jsonc`）
 
-新建配置使用以下默认值（已有配置的显式自定义会被保留）：
+当前主分支新建配置或省略 `admission.workerBudgetMiB` 时默认使用自动预算。自动模式下省略 `workerMaxMiB` 时，所有任务共享 12 GiB（12288 MiB）预算上限。升级保留显式的数值预算和自定义上限。
+
+已发布的 v3.1.0 安装包仍默认使用 6144 MiB 固定预算。要在该版本使用新默认值，在 `admission` 内同时设置 `"workerBudgetMiB": "auto"` 和 `"workerMaxMiB": 12288`，再运行 `omen models validate`。
+
+以下为当前主分支的默认值。
 
 ```json
 {
@@ -904,7 +908,8 @@ omen control '{"op":"accept","target":"<RUN_ID>","epoch":1,"key":"accept-01"}'
   "perRun": 512,
   "admission": {
     "hostReserveMiB": 4096,
-    "workerBudgetMiB": 6144,
+    "workerBudgetMiB": "auto",
+    "workerMaxMiB": 12288,
     "adaptiveMemory": false,
     "maxColdStarts": 4,
     "maxWriters": 3,
@@ -924,7 +929,7 @@ omen control '{"op":"accept","target":"<RUN_ID>","epoch":1,"key":"accept-01"}'
 
 关键机制：
 - **内存准入**结合 Linux 可用内存或 macOS 系统采样与任务承诺量。余量不足时排队，自动预算的配置方法见下节。
-- **硬件级上限**：`systemd` 监管下每个 Host 单元自动绑定 `MemoryMax` 与 `MemorySwapMax=0`（禁止把重型编译挤进 swap 拖垮整机）。跑大型 Rust/C++ 编译时可按项目实测调高 `writerMiB` 与 `workerBudgetMiB`。
+- **硬件级上限**：`systemd` 监管下每个 Host 单元自动绑定 `MemoryMax` 与 `MemorySwapMax=0`（禁止把重型编译挤进 swap 拖垮整机）。跑大型 Rust/C++ 编译时可按项目实测调整 `writerMiB` 与总预算上限。
 - **同域进程复用（`maxMux`）**：Codex 与 OpenCode 同域只读会话支持单进程多路复用（默认 8 路，可配 `1–64`），空闲默认保活 `warmMs: 30000`；Agy、Writer、显式 `resume` 与依赖上游工作树的审查节点始终独占 Host。
 - **AIMD 动态限流窗口**：每个联网源与上游账号维护独立 AIMD 窗口（初始宽度 `4`），稳定完成一窗则 `+1`，遇 HTTP 429 或过载立即减半并尊重 `Retry-After`（默认退避 3 秒），到期先放单路探针恢复。
 
@@ -952,9 +957,11 @@ omen control '{"op":"accept","target":"<RUN_ID>","epoch":1,"key":"accept-01"}'
 
 | 模式 | 配置 | 适用场景 |
 | --- | --- | --- |
-| 固定预算 | `workerBudgetMiB: 6144`，`adaptiveMemory: false` | 希望保留默认行为，按预留和实测值保守计费 |
+| 固定预算 | `workerBudgetMiB: 6144`，`adaptiveMemory: false` | 使用固定上限，按预留和实测值保守估算 |
 | 固定上限内动态估算 | 数值预算加 `adaptiveMemory: true` | 给 Omen 固定份额，允许稳定后的轻量进程释放部分预留 |
-| 自动预算 | `workerBudgetMiB: "auto"` | 直接启用动态估算，可额外设 `workerMaxMiB` 限制总预算 |
+| 自动预算（默认） | `workerBudgetMiB: "auto"` | 直接启用动态估算，可用 `workerMaxMiB` 调整默认 12 GiB 上限 |
+
+`"auto"` 自带动态估算，即使 `adaptiveMemory` 为 `false` 也会生效。该开关用于在数值预算下单独启用动态估算。
 
 调度器同时检查主机可用内存、`hostReserveMiB`、适用的 cgroup 余量和已承诺的容量。数值预算与 `workerMaxMiB` 同时存在时取较小值。进程刚启动或测量不可靠时保留保守预估，稳定后参考近期峰值、会话增量和安全余量。验证进程仍保守计入。预算用于判断能否派工，无法保证外部进程突然抢占内存时系统永远不发生 OOM。
 
@@ -964,7 +971,7 @@ omen control '{"op":"accept","target":"<RUN_ID>","epoch":1,"key":"accept-01"}'
 | 32 GiB | 6144 | 20480 | 4 / 2 |
 | 64 GiB | 8192 | 45056 | 6 / 3 |
 
-这些是调优起点。先固定同一份工作负载，再逐项调整。大型编译先看单个 Writer 峰值，再增加并发。
+以上是按机器调整上限的示例，Omen 不会按机器容量自动选择表中的上限。先固定同一份工作负载，再逐项调整。大型编译先看单个 Writer 峰值，再增加并发。
 
 | 压力 | 新任务的处理方式 |
 | --- | --- |
