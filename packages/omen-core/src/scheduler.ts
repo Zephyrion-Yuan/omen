@@ -18,6 +18,7 @@ import {
   selectFirstTurn,
   setNextAgedClass,
   unpinFailedAgedCandidate,
+  writerSlotLimit,
   type AccessClass,
   type AgedPriorityEval,
   type BackfillPriority,
@@ -2126,12 +2127,7 @@ function tick() {
         const rwCandidateTransientTasks = new Set<string>()
         let nextRoBackoffMs = Infinity
         let nextRwBackoffMs = Infinity
-        const writerSlotCap = Math.max(
-          0,
-          current.cfg.capacity -
-            Math.min(current.cfg.capacity, current.cfg.admission.readerReserveSlots ?? 0),
-        )
-        const writerSlotsOpen = writerSlotCap > db.usedWriterSlots()
+        const writerSlotsOpen = db.usedWriterSlots() < writerSlotLimit(current.cfg)
         const writerDiscovery = canDiscoverWriterPriority(preGate, writerSlotsOpen)
         const readerClassFeasible =
           preGate.pressure !== 'red' && preGate.totalColdStartCap() > 0

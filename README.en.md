@@ -15,7 +15,9 @@ Submit one `review4` request to review correctness, tests, concurrency and maint
 
 **The main branch defaults to an adaptive budget capped at 12 GiB across workers**, with 4 GiB reserved for the host. Available memory and cgroup limits can reduce admission further. Explicit numeric budgets and custom ceilings are preserved.
 
-The published v3.1.0 package still defaults to a fixed 6144 MiB budget. To use the new defaults with an existing installation, merge these fields into `admission` in `~/.config/omen/models.jsonc` and run `omen models validate`.
+Writer concurrency on the main branch follows available resources by default. With 1.5 GiB reserved per writer, a 12 GiB budget can fit up to eight writers when no other tasks consume it. After upgrading to the main branch, remove an old `"maxWriters": 3` setting or set it to `"auto"` to lift that limit.
+
+The published v3.1.0 package accepts only numeric writer limits and defaults to a fixed 6144 MiB budget. To enable adaptive memory budgeting on that version, merge these fields into `admission` in `~/.config/omen/models.jsonc` and run `omen models validate`.
 
 ```json
 {"workerBudgetMiB":"auto","workerMaxMiB":12288,"hostReserveMiB":4096}
@@ -72,9 +74,7 @@ Once the required model pools are enabled, call `omen_run` with the following re
 
 ## Beyond reviews
 
-Route by role or select a model pool. Omen can retry recoverable failures on eligible sources. Use `plan` for a dependency graph or `implement-audit` for one writer followed by two reviewers.
-
-**Ten agents, two new Git worktrees.** In a repository with a commit, two writers get one linked worktree each. Eight read-only reviewers can inspect their respective writers’ frozen snapshots without adding worktrees or task branches. `omen integrate <RUN>` verifies the combined snapshot without registering another worktree and publishes a dedicated branch on success. Background cleanup checks every six hours for eligible task worktrees and branches past the default seven-day retention period. Preview with `omen gc --dry-run`.
+Route by role or select a model pool. Omen can retry recoverable failures on eligible sources. Use `plan` for a dependency graph or `implement-audit` for one writer followed by two reviewers. Explicitly authorized Git writers work in separate worktrees. `omen integrate <RUN>` checks conflicts and verifies the combined tree on a dedicated branch.
 
 Use `omen_wait` with the original key after a disconnect, `omen_read` for evidence and `omen_control` for lifecycle operations. Inspect uncertain side effects before reconciling.
 

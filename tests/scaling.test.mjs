@@ -27,7 +27,7 @@ const { profileHome, profileKey, projectProfile, invalidate } = await import('..
 const { authorized, routingFingerprint, securityFingerprint } =
   await import('../dist/fingerprints.js')
 const { accountKey } = await import('../dist/quota.js')
-const { Admission } = await import('../dist/admission.js')
+const { Admission, writerSlotLimit } = await import('../dist/admission.js')
 const { memoryAvailable, tryPermit, verifier } = await import('../dist/resources.js')
 const { eligible, domain } = await import('../dist/pool.js')
 const { inspect, git, allocate } = await import('../dist/work.js')
@@ -88,7 +88,7 @@ function setup(t, file = ':memory:') {
     db.admit([{ task: submit(options).task, work: ro }], router, gate)[0]
   return { cfg, router, db, spec, submit, take }
 }
-test('2.7 defaults, 128 nodes, normalized specs, counted leases, rollback and recovery', (t) => {
+test('defaults, 128 nodes, normalized specs, counted leases, rollback and recovery', (t) => {
   const file = join(root, 'reserve.sqlite')
   const { cfg, db, router, submit } = setup(t, file)
   assert.deepEqual(
@@ -102,7 +102,7 @@ test('2.7 defaults, 128 nodes, normalized specs, counted leases, rollback and re
       cfg.admission.maxVerifiers,
       cfg.admission.maxIdleHosts,
     ],
-    [4, 3, 2, 4],
+    [4, 'auto', 2, 4],
   )
   cfg.repos.demo.network = false
   const nodes = Array.from({ length: 128 }, (_, n) => ({
@@ -274,12 +274,108 @@ test('route changes keep in-flight access and hot domain, security revocations f
   r.sources = []
   assert.ok(!authorized(next, j))
 })
+test('100 writers ramp up as hosts become ready, bounded by memory rather than a fixed count', (t) => {
+  const { cfg, db, submit, router } = setup(t)
+  cfg.repos.demo.network = false // Isolate writer scheduling from the provider window.
+  submit({
+    access: 'rw',
+    nodes: Array.from({ length: 100 }, (_, i) => ({
+      id: 'w' + i,
+      role: 'core_coder',
+      goal: 'write',
+      access: 'rw',
+    })),
+  })
+  const pending = db.pending()
+  const work = { ...ro, kind: 'preparing', writer: true }
+  const running = []
+  // Model one repository: each preparation takes the origin lease, then hands it
+  // off to an isolated Git workspace. No model processes or large allocations.
+  const admit = (gate) => {
+    const task = pending[running.length].id
+    const [job] = db.admit([{ task, work }], router, gate)
+    if (!job) return false
+    db.prepared(job, {
+      kind: 'git',
+      writer: true,
+      path: join(root, task),
+      identity: task,
+      common: 'test',
+      branch: 'omen/' + task,
+      base: 'base',
+    })
+    running.push({
+      id: job.hostId,
+      writer: true,
+      starting: false,
+      measured: 256,
+      reserved: job.memoryMiB,
+      hardLimit: job.hostLimitMiB,
+      settled: true,
+      measurementValid: true,
+    })
+    return true
+  }
+  const nextGate = () => new Admission(cfg.admission, running, 256 * 1024)
+  for (let wave = 0; wave < 2; wave++) {
+    const gate = nextGate()
+    for (let i = 0; i < 4; i++) assert.ok(admit(gate))
+    assert.equal(admit(gate), false, 'no fifth simultaneous cold start')
+  }
+  assert.equal(admit(nextGate()), false, '8 × 1536 MiB exhausts the default 12 GiB ceiling')
+  assert.equal(db.usedWriterSlots(), 8)
+  assert.equal(db.pending().length, 92)
+  assert.equal(db.task(pending[8].id).tries, 0)
+
+  cfg.admission.workerMaxMiB = 150 * 1024
+  while (running.length < pending.length) {
+    const gate = nextGate()
+    const batchSize = Math.min(cfg.admission.maxColdStarts, pending.length - running.length)
+    for (let i = 0; i < batchSize; i++) assert.ok(admit(gate))
+  }
+  assert.equal(db.usedWriterSlots(), 100)
+  assert.equal(db.pending().length, 0)
+  assert.equal(new Set(running.map((c) => c.id)).size, 100)
+})
+
+test('explicit writer limits and reader reservations apply to durable slots across reloads', (t) => {
+  const { cfg, db, submit, router } = setup(t)
+  const parse = (maxWriters) => config.parse({ ...cfg, admission: { maxWriters } })
+  assert.equal(parse(undefined).admission.maxWriters, 'auto')
+  assert.equal(writerSlotLimit(parse(100)), 100)
+  assert.equal(writerSlotLimit(parse(256)), cfg.capacity)
+  for (const invalid of [0, -1, 1.5, 257, '3']) assert.throws(() => parse(invalid))
+  cfg.capacity = 5
+  cfg.admission.readerReserveSlots = 1
+  cfg.admission.maxWriters = 3
+  const batch = Array.from({ length: 5 }, () => {
+    const task = submit({ access: 'rw' }).task
+    return {
+      task,
+      work: { path: join(root, task), identity: task, kind: 'preparing', writer: true },
+    }
+  })
+  const jobs = db.admit(batch, router, new Admission(cfg.admission, [], 32768))
+  assert.equal(jobs.length, 3)
+  const retry = () => db.admit(batch.slice(3), router, new Admission(cfg.admission, [], 32768))
+  assert.equal(retry().length, 0, 'a fresh gate must still see durable reservations')
+  cfg.admission.maxWriters = 'auto'
+  assert.equal(retry().length, 1, 'reserved reader slot remains protected')
+  assert.equal(db.usedWriterSlots(), 4)
+  assert.equal(db.admit([{ task: submit().task, work: ro }], router).length, 1)
+  assert.equal(db.task(batch[4].task).tries, 0)
+  db.finish(jobs[0], { answer: '', fault: 'prepare', prepareFailed: true }, cfg)
+  assert.equal(db.usedWriterSlots(), 3)
+  assert.equal(retry()[0].task, batch[4].task, 'a released writer slot goes to queued work')
+})
+
 test('memory headroom, cost ledger, writer/cold caps defer without leases or preallocation', (t) => {
   const { cfg, db, submit, router } = setup(t)
   assert.equal(memoryAvailable('MemAvailable:   1048576 kB'), 1024)
   const { admission: l } = cfg
   // The 5200 MiB measurement plus the next 1536 MiB writer must exceed a real cap.
   l.workerMaxMiB = 6144
+  l.maxWriters = 3
   const intent = { ...ro, kind: 'preparing', writer: true }
   const item = { task: submit({ access: 'rw' }).task, work: intent }
   const cost = { reserved: 1536, measured: 500, writer: true, starting: false }

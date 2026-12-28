@@ -9,6 +9,7 @@ import {
   groupSingleClass,
   orderPendingByClass,
   orderPendingFair,
+  writerSlotLimit,
   type Admission,
   type FairCallerGroup,
   type FairPendingItem,
@@ -6070,13 +6071,7 @@ export class Store {
           this.db.exec('SAVEPOINT admit')
           try {
             this.reserveSlot('slot:', cfg.capacity, attempt)
-            if (item.work.writer) {
-              const writerSlotCap = Math.max(
-                0,
-                cfg.capacity - Math.min(cfg.capacity, cfg.admission.readerReserveSlots ?? 0),
-              )
-              this.reserveSlot('writer_slot:', writerSlotCap, attempt)
-            }
+            if (item.work.writer) this.reserveSlot('writer_slot:', writerSlotLimit(cfg), attempt)
             this.reserveSlot('endpoint:' + key + ':', e.limit, attempt)
             const acc = accountKey(repo, e)
             const accountWindow = this.window(acc, cfg, true),

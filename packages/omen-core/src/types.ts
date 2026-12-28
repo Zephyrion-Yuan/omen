@@ -94,7 +94,7 @@ const admission = z.strictObject({
   codexSessionMiB: z.int().min(8).max(1024).default(12),
   opencodeSessionMiB: z.int().min(12).max(1024).default(16),
   maxColdStarts: z.int().min(1).max(32).default(4),
-  maxWriters: z.int().min(1).max(64).default(3),
+  maxWriters: z.union([z.int().min(1).max(256), z.literal('auto')]).default('auto'),
   maxVerifiers: z.int().min(1).max(32).default(2),
   maxIdleHosts: z.int().min(0).max(64).default(4),
   initialWindow: z.int().min(1).max(256).default(4),

@@ -912,7 +912,7 @@ omen control '{"op":"accept","target":"<RUN_ID>","epoch":1,"key":"accept-01"}'
     "workerMaxMiB": 12288,
     "adaptiveMemory": false,
     "maxColdStarts": 4,
-    "maxWriters": 3,
+    "maxWriters": "auto",
     "maxVerifiers": 2,
     "maxIdleHosts": 4,
     "maxMux": { "codex": 8, "opencode": 8, "agy": 1 },
@@ -945,7 +945,7 @@ omen control '{"op":"accept","target":"<RUN_ID>","epoch":1,"key":"accept-01"}'
   "hostReserveMiB": 4096,
   "workerMaxMiB": 8192,
   "maxColdStarts": 2,
-  "maxWriters": 1,
+  "maxWriters": "auto",
   "readerReserveMiB": 512,
   "readerReserveSlots": 1,
   "readerReserveColdStarts": 1,
@@ -965,11 +965,11 @@ omen control '{"op":"accept","target":"<RUN_ID>","epoch":1,"key":"accept-01"}'
 
 调度器同时检查主机可用内存、`hostReserveMiB`、适用的 cgroup 余量和已承诺的容量。数值预算与 `workerMaxMiB` 同时存在时取较小值。进程刚启动或测量不可靠时保留保守预估，稳定后参考近期峰值、会话增量和安全余量。验证进程仍保守计入。预算用于判断能否派工，无法保证外部进程突然抢占内存时系统永远不发生 OOM。
 
-| 机器内存 | 主机预留 MiB | 自动预算上限 MiB | 冷启动 / Writer 上限 |
+| 机器内存 | 主机预留 MiB | 自动预算上限 MiB | 同时冷启动上限 |
 | --- | ---: | ---: | ---: |
-| 16 GiB | 4096 | 8192 | 2 / 1 |
-| 32 GiB | 6144 | 20480 | 4 / 2 |
-| 64 GiB | 8192 | 45056 | 6 / 3 |
+| 16 GiB | 4096 | 8192 | 2 |
+| 32 GiB | 6144 | 20480 | 4 |
+| 64 GiB | 8192 | 45056 | 6 |
 
 以上是按机器调整上限的示例，Omen 不会按机器容量自动选择表中的上限。先固定同一份工作负载，再逐项调整。大型编译先看单个 Writer 峰值，再增加并发。
 
@@ -980,6 +980,19 @@ omen control '{"op":"accept","target":"<RUN_ID>","epoch":1,"key":"accept-01"}'
 | Red | 暂停新 Reader 和 Writer 的准入，等待压力缓解 |
 
 读任务持续涌入时，调度器会为久候的 Writer 积累余量。反过来，`readerReserveMiB`、`readerReserveSlots`、`readerReserveColdStarts` 为 Reader 保留内存、槽位和冷启动机会，`verifyReserveMiB` 为验证留出内存。四项默认均为 0。需要写入时让预留冷启动数小于 `maxColdStarts`，预留槽位小于 `capacity`。
+
+<a id="writer-concurrency"></a>
+
+#### 一次提交 100 个写任务会怎样？
+
+当前主分支的 `admission.maxWriters` 默认为 `"auto"`。写手与读任务共享全局容量，调度器根据内存、模型窗口和可用槽位继续派工。需要单独限制写手时，设为 1–256 的整数。上限调低时，已运行的任务会继续，后续任务等到有空位再启动。
+
+- **提交与执行**。默认 `maxNodes: 128`，一张任务图可以提交 100 个独立写节点。所有任务合计受 `capacity: 128` 限制，写手还要给 `readerReserveSlots` 留出空间。
+- **启动与运行**。默认 `maxColdStarts: 4`，引擎就绪后释放冷启动名额。已有 4 个写手在执行时，只要资源允许，仍可启动更多。联网任务还要遵守上游账号与来源窗口。
+- **内存**。默认每个写手预留 `writerMiB: 1536`。在默认预留策略下，12 GiB 预算全部给写手时最多容纳 8 个。100 个同时运行仅写手预算就需要 150 GiB，另需主机余量。把 `maxWriters` 设成 100 不会绕过内存检查。
+- **工作区**。同仓库创建 Git 工作树时保护共享的 Git 元数据，工作树就绪后可以并行写入。普通目录的隔离副本仍受源目录写锁约束。
+
+**从旧版升级**。v3.1.0 安装包仅接受 1–64 的数字上限。先升级到当前主分支，再从 `models.jsonc` 的 `admission` 中移除旧的 `"maxWriters": 3` 或改成 `"auto"`。显式数字会保留。运行 `omen models validate` 校验，并用 `omen usage` 核对服务实际加载的值。
 
 **排队排查顺序**
 

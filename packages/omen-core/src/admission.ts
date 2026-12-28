@@ -1,4 +1,4 @@
-import type { Limits, Endpoint, RepoFacts, WorkspaceLease } from './types.js'
+import type { Config, Limits, Endpoint, RepoFacts, WorkspaceLease } from './types.js'
 import {
   committedMiB,
   estimate,
@@ -8,6 +8,19 @@ import {
   type PressureLevel,
 } from './resources.js'
 import type { Task } from './storage/store.js'
+
+// Auto leaves writer concurrency to the shared slots, memory and launch gates.
+function configuredWriterCap(limits: Limits) {
+  return limits.maxWriters === 'auto' ? Infinity : limits.maxWriters
+}
+
+// The scheduling probe and the durable lease reservation must agree even on reload.
+export function writerSlotLimit({ capacity, admission }: Config) {
+  return Math.min(
+    configuredWriterCap(admission),
+    Math.max(0, capacity - admission.readerReserveSlots),
+  )
+}
 
 export type MemoryHeadroom = {
   adaptive: boolean
@@ -394,7 +407,7 @@ export class Admission {
       if (this.startingTotal >= this.totalColdStartCap()) return false
       if (writer && this.startingWriters >= this.writerColdStartCap()) return false
     }
-    if (writer && this.writers >= this.limits.maxWriters) return false
+    if (writer && this.writerCapacityFull) return false
 
     const need = increment ?? estimate(this.limits, e, writer)
     const verifyReserve = this.protectedVerifyDeficit()
@@ -438,7 +451,7 @@ export class Admission {
         (availableForReader < this.backfillHoldMiB ||
           availableForReader - need < this.backfillHoldMiB ||
           (this.backfillHoldClass === 'rw' &&
-            this.writers < this.limits.maxWriters &&
+            !this.writerCapacityFull &&
             !backfillWriterFits &&
             reusingIdleHost))
       ) {
@@ -446,7 +459,7 @@ export class Admission {
         return false
       }
     }
-    if (this.agedWriterNeedMiB > 0 && this.writers < this.limits.maxWriters) {
+    if (this.agedWriterNeedMiB > 0 && !this.writerCapacityFull) {
       const reserveFloor = this.limits.readerReserveMiB ?? 0
       // Require green pressure AND sufficient memory above readerReserveMiB before letting readers
       // proceed: during recoverable amber pressure, blocking replacement readers prevents them from
@@ -510,11 +523,11 @@ export class Admission {
   }
 
   get writerCapacityFull() {
-    return this.writers >= this.limits.maxWriters
+    return this.writers >= configuredWriterCap(this.limits)
   }
 
   get writersFull() {
-    return this.pressure !== 'green' || this.writers >= this.limits.maxWriters
+    return this.pressure !== 'green' || this.writerCapacityFull
   }
 }
 
