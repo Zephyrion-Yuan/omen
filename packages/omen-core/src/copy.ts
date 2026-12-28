@@ -2,8 +2,9 @@ import {
   constants,
   chmodSync,
   closeSync,
-  copyFileSync,
   existsSync,
+  fchmodSync,
+  fstatSync,
   fsyncSync,
   linkSync,
   lstatSync,
@@ -34,6 +35,12 @@ import { createHash } from 'node:crypto'
 import { basename, dirname, join, relative, sep } from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { atomic, check, dir, hash, id, json, privateDir, stable, state } from './paths.js'
+import {
+  isTransientFsError,
+  isTransientGitSubprocessError,
+  OperationalFsError,
+  readRegularFileNonBlockingSync,
+} from './profiles.js'
 import { decodeStrictUtf8Path, gitState } from './git-capability.js'
 import { checkOpenInodeHandles } from './proc-handles.js'
 import type { WorkspaceLease, Job, Repo } from './types.js'
@@ -58,19 +65,261 @@ const ignore = new Set([
   '.turbo',
 ])
 export const limits = { entries: 20000, total: 512 * 1024 ** 2, file: 128 * 1024 ** 2 }
+// R39 P2-15: Shared serialized Copy manifest byte limit enforced BOTH before publishing a new
+// Copy container in `allocateCopy()` AND when validating/recovering it!
+export const MAX_COPY_MANIFEST_BYTES = 64 * 1024 * 1024
 type Entry = { path: string; digest: string; mode: number; size: number }
 type Manifest = Entry[]
 export function identity(path: string) {
   const s = statSync(path, { bigint: true })
   return s.dev + '-' + s.ino
 }
-function regular(path: string) {
-  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW)
+
+// R36 P1-02: Require the immutable allocated Copy baseline (`<copyDir>/base`) and propagate
+// operational FS lookup errors instead of silently falling back to mutable `work/` or live origin!
+export function resolveCopyBaselineDir(workPath: string): string {
+  const baseDir = join(dirname(workPath), 'base')
+  let st
   try {
-    return readFileSync(fd)
+    st = lstatSync(baseDir)
+  } catch (e: any) {
+    if (isTransientFsError(e)) {
+      throw new OperationalFsError(
+        'Transient filesystem error inspecting Copy baseline ' + baseDir + ': ' + (e?.message ?? String(e)),
+        e?.code,
+      )
+    }
+    throw Error('COPY_BASELINE_MISSING: immutable Copy baseline missing at ' + baseDir)
+  }
+  if (!st.isDirectory() || st.isSymbolicLink()) {
+    throw Error('COPY_BASELINE_INVALID: Copy baseline is not a directory at ' + baseDir)
+  }
+  return baseDir
+}
+
+const COPY_VERIFY_FILE_MARKERS = [
+  'package.json',
+  'pnpm-lock.yaml',
+  'yarn.lock',
+  'Cargo.toml',
+  'go.mod',
+  'pytest.ini',
+  'pyproject.toml',
+] as const
+
+export type ValidatedCopyBaselineSnapshot = {
+  baseDir: string
+  packageJson: { ok: true; text: string } | { ok: false; unsupported: boolean }
+  pnpmLock: boolean
+  yarnLock: boolean
+  cargoToml: boolean
+  goMod: boolean
+  pytestIni: boolean
+  pyprojectToml: boolean
+  tests: boolean
+  verifyDiscoverySig: string
+}
+
+// R37 P1-04, R38 P1-04/P1-08 & P2-01: Validate Copy baseline verification-discovery inputs
+// against the allocated Copy manifest in ONE nonblocking descriptor-validated pass (rejecting
+// size mismatches BEFORE reading bytes and rejecting FIFOs via `O_NONBLOCK | O_NOFOLLOW` +
+// `fstatSync`), and return the complete manifest-validated snapshot + `verifyDiscoverySig` so
+// verification discovery NEVER re-opens the markers a second time!
+export function validateCopyBaselineVerifyManifest(
+  copyWorkPath: string,
+  repoPath: string,
+  expectedLease?: WorkspaceLease,
+): ValidatedCopyBaselineSnapshot {
+  const baseDir = resolveCopyBaselineDir(copyWorkPath)
+  const manifestFiles = loadValidatedCopyManifest(copyWorkPath, repoPath, expectedLease)
+  const byPath = new Map<string, Entry>()
+  let hasTestsDirEntry = false
+  for (const f of manifestFiles) {
+    byPath.set(f.path, f)
+    if (f.path.startsWith('tests/')) hasTestsDirEntry = true
+  }
+  let packageJson: { ok: true; text: string } | { ok: false; unsupported: boolean } = {
+    ok: false,
+    unsupported: false,
+  }
+  const markerTags: string[] = []
+  const present: Record<string, boolean> = {}
+
+  const verifyFileMarker = (rel: string, entry: Entry | undefined): string => {
+    const full = join(baseDir, rel)
+    if (!entry) {
+      let st
+      try {
+        st = lstatSync(full)
+      } catch (e: any) {
+        if (e?.code === 'ENOENT' || e?.code === 'ENOTDIR') {
+          present[rel] = false
+          return `${rel}=missing`
+        }
+        if (isTransientFsError(e)) {
+          throw new OperationalFsError(
+            'Transient filesystem error inspecting Copy baseline file ' +
+              full +
+              ': ' +
+              (e?.message ?? String(e)),
+            e?.code,
+          )
+        }
+        throw Error(
+          'COPY_BASELINE_CORRUPT: unable to inspect baseline verification manifest "' + rel + '"',
+        )
+      }
+      if (st) {
+        throw Error(
+          'COPY_BASELINE_CORRUPT: unexpected verification manifest "' +
+            rel +
+            '" present in Copy baseline',
+        )
+      }
+    }
+    const readRes = readRegularFileNonBlockingSync(full, Math.min(limits.file, entry!.size), {
+      throwTransient: true,
+      expectExactSize: entry!.size,
+    })
+    if (!readRes.ok) {
+      if (readRes.missing) {
+        throw Error('COPY_BASELINE_CORRUPT: baseline verification manifest "' + rel + '" is missing')
+      }
+      if (readRes.sizeMismatch) {
+        throw Error(
+          'COPY_BASELINE_CORRUPT: baseline verification manifest "' +
+            rel +
+            '" content digest mismatch (size changed)',
+        )
+      }
+      throw Error(
+        'COPY_BASELINE_CORRUPT: baseline verification manifest "' +
+          rel +
+          '" invalid: ' +
+          readRes.reason,
+      )
+    }
+    const digest = createHash('sha256').update(readRes.data).digest('hex')
+    if (readRes.data.length !== entry!.size || digest !== entry!.digest) {
+      throw Error(
+        'COPY_BASELINE_CORRUPT: baseline verification manifest "' +
+          rel +
+          '" content digest mismatch',
+      )
+    }
+    present[rel] = true
+    if (rel === 'package.json') {
+      if (readRes.data.length <= 1024 * 1024) {
+        const text = readRes.data.toString('utf8').trim()
+        packageJson = { ok: true, text }
+        return 'package.json=file:' + hash(text)
+      }
+      packageJson = { ok: false, unsupported: true }
+      return 'package.json=file:unsupported'
+    }
+    return `${rel}=file:${entry!.size}`
+  }
+
+  for (const rel of COPY_VERIFY_FILE_MARKERS) {
+    markerTags.push(verifyFileMarker(rel, byPath.get(rel)))
+  }
+
+  const testsFileEntry = byPath.get('tests')
+  if (testsFileEntry) {
+    markerTags.push(verifyFileMarker('tests', testsFileEntry))
+  } else {
+    const testsFull = join(baseDir, 'tests')
+    let st
+    try {
+      st = lstatSync(testsFull)
+    } catch (e: any) {
+      if (e?.code === 'ENOENT' || e?.code === 'ENOTDIR') {
+        if (hasTestsDirEntry) {
+          throw Error('COPY_BASELINE_CORRUPT: baseline verification directory "tests" is missing')
+        }
+        present['tests'] = false
+        markerTags.push('tests=missing')
+      } else if (isTransientFsError(e)) {
+        throw new OperationalFsError(
+          'Transient filesystem error inspecting Copy baseline tests directory: ' +
+            (e?.message ?? String(e)),
+          e?.code,
+        )
+      } else {
+        throw Error('COPY_BASELINE_CORRUPT: unable to inspect baseline verification directory "tests"')
+      }
+    }
+    if (st) {
+      if (!hasTestsDirEntry) {
+        throw Error(
+          'COPY_BASELINE_CORRUPT: unexpected verification directory "tests" present in Copy baseline',
+        )
+      }
+      if (!st.isDirectory() || st.isSymbolicLink()) {
+        throw Error('COPY_BASELINE_CORRUPT: baseline "tests" entry is not a directory')
+      }
+      present['tests'] = true
+      markerTags.push('tests=dir')
+    }
+  }
+
+  return {
+    baseDir,
+    packageJson,
+    pnpmLock: Boolean(present['pnpm-lock.yaml']),
+    yarnLock: Boolean(present['yarn.lock']),
+    cargoToml: Boolean(present['Cargo.toml']),
+    goMod: Boolean(present['go.mod']),
+    pytestIni: Boolean(present['pytest.ini']),
+    pyprojectToml: Boolean(present['pyproject.toml']),
+    tests: Boolean(present['tests']),
+    verifyDiscoverySig: hash(stable(markerTags)),
+  }
+}
+// R41 P2-09: Nonblocking, descriptor-validated regular-file read (`O_NONBLOCK | O_NOFOLLOW` +
+// `fstatSync` regular-file check) so a substituted FIFO can NEVER hang scans or frozen Copy
+// materialization indefinitely!
+function regular(path: string, expectedSize?: number): Buffer {
+  const res = readRegularFileNonBlockingSync(path, limits.file, {
+    throwTransient: true,
+    expectExactSize: expectedSize,
+  })
+  check(
+    res.ok,
+    res.ok
+      ? ''
+      : res.sizeMismatch
+        ? 'File changed during copy read: ' + path
+        : 'Unsupported or unreadable file in copy: ' + path + ' (' + res.reason + ')',
+  )
+  return res.data
+}
+function fsyncDirSync(dirPath: string): void {
+  const fd = openSync(dirPath, constants.O_RDONLY | constants.O_NOFOLLOW)
+  try {
+    fsyncSync(fd)
   } finally {
     closeSync(fd)
   }
+}
+function fsyncTreeDirsSync(rootDir: string): void {
+  for (const name of readDirStrictUtf8Sync(rootDir)) {
+    const child = join(rootDir, name)
+    const st = lstatSync(child)
+    if (st.isDirectory() && !st.isSymbolicLink()) {
+      fsyncTreeDirsSync(child)
+    }
+  }
+  fsyncDirSync(rootDir)
+}
+// R41 P1-05 & R42 P1-09: Ensure the published Copy container's rename boundary (`container`,
+// `copies/` parent, AND `state/` root owning a newly created `copies/` entry) is durably synced!
+export function ensureCopyContainerDurable(workPath: string): void {
+  const container = dirname(workPath)
+  const parent = dirname(container)
+  fsyncDirSync(container)
+  fsyncDirSync(parent)
+  fsyncDirSync(dirname(parent))
 }
 // P0-01: Lossless raw-Buffer directory enumeration for Copy workspaces.
 // Refuses lossy UTF-8 replacement (`U+FFFD`) and duplicate decoded names!
@@ -122,7 +371,7 @@ function scan(root: string): Manifest {
         st.size <= limits.file && (bytes += st.size) <= limits.total,
         'Copy size limit exceeded',
       )
-      const data = regular(src)
+      const data = regular(src, st.size)
       check(data.length === st.size, 'File changed during scan')
       result.push({ path, digest: hash(data), mode: st.mode & 0o777, size: data.length })
     }
@@ -132,9 +381,28 @@ function scan(root: string): Manifest {
 }
 function duplicate(src: string, dst: string, f: Entry) {
   mkdirSync(dirname(dst), { recursive: true, mode: 0o700 })
-  copyFileSync(src, dst, constants.COPYFILE_EXCL | constants.COPYFILE_FICLONE)
-  chmodSync(dst, f.mode)
-  check(hash(regular(dst)) === f.digest, 'File changed during copy')
+  // R41 P1-05 & R42 P1-07: Read source nonblockingly (`O_NONBLOCK | O_NOFOLLOW` + `fstatSync`
+  // regular-file check) so a substituted FIFO on `src` can NEVER block `allocateCopy()`, then
+  // write `dst` exclusively and fsync its descriptor BEFORE publication!
+  const data = regular(src, f.size)
+  check(data.length === f.size && hash(data) === f.digest, 'File changed during copy')
+  const fd = openSync(
+    dst,
+    constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,
+    0o600,
+  )
+  try {
+    let off = 0
+    while (off < data.length) {
+      off += writeSync(fd, data, off, data.length - off)
+    }
+    // R43 P1-11: Apply final file permissions BEFORE `fsyncSync(fd)` so executable bits and mode
+    // changes are durably persisted alongside file bytes!
+    fchmodSync(fd, f.mode)
+    fsyncSync(fd)
+  } finally {
+    closeSync(fd)
+  }
 }
 export function allocateCopy(repo: Repo, task: string): WorkspaceLease {
   check(/^[\w-]+$/.test(task), 'Invalid copy id')
@@ -163,26 +431,35 @@ export function allocateCopy(repo: Repo, task: string): WorkspaceLease {
       // covers every byte inside the Copy container before deletion.
       const initInv = computeCopyGcInventory(work)
       const baseInv = computeCopyGcInventory(base)
-      atomic(
-        join(tmp, 'manifest'),
-        JSON.stringify({
-          files,
-          origin,
-          originIdentity,
-          baseline,
-          kind,
-          identity: identity(work),
-          initialGcInventoryState: initInv.state,
-          ...(initInv.state === 'ready'
-            ? { initialGcInventory: initInv.digest }
-            : { initialGcInventoryReason: initInv.reason }),
-          baseGcInventoryState: baseInv.state,
-          ...(baseInv.state === 'ready'
-            ? { baseGcInventory: baseInv.digest }
-            : { baseGcInventoryReason: baseInv.reason }),
-        }),
+      const manifestJson = JSON.stringify({
+        files,
+        origin,
+        originIdentity,
+        baseline,
+        kind,
+        identity: identity(work),
+        initialGcInventoryState: initInv.state,
+        ...(initInv.state === 'ready'
+          ? { initialGcInventory: initInv.digest }
+          : { initialGcInventoryReason: initInv.reason }),
+        baseGcInventoryState: baseInv.state,
+        ...(baseInv.state === 'ready'
+          ? { baseGcInventory: baseInv.digest }
+          : { baseGcInventoryReason: baseInv.reason }),
+      })
+      check(
+        Buffer.byteLength(manifestJson, 'utf8') <= MAX_COPY_MANIFEST_BYTES,
+        'COPY_MANIFEST_TOO_LARGE: serialized Copy manifest exceeds maximum permitted size',
       )
+      // R41 P1-05 & R42 P1-09: Synchronize all nested `base/` and `work/` directories BEFORE
+      // writing the durable manifest and publishing `tmp -> container`, then fsync BOTH `copies/`
+      // parent AND `state/` root (so even the very first Copy allocation is power-loss durable)!
+      fsyncTreeDirsSync(base)
+      fsyncTreeDirsSync(work)
+      atomic(join(tmp, 'manifest'), manifestJson)
       renameSync(tmp, container)
+      fsyncDirSync(dirname(container))
+      fsyncDirSync(dirname(dirname(container)))
     } finally {
       if (existsSync(tmp)) rmSync(tmp, { recursive: true, force: true })
     }
@@ -211,47 +488,125 @@ function baseline(w: WorkspaceLease) {
   return loadValidatedCopyManifest(w.path, w.origin, w)
 }
 
-// P1-04 & B5: Strictly validate a Copy workspace's container boundary, manifest structure,
-// origin/workspace identities, baseline hash, unique paths, and optional lease bindings.
-// NEVER silently falls back to an empty baseline on missing/corrupt manifests!
-export function loadValidatedCopyManifest(
+export type ValidatedCopyManifestEnvelope = {
+  files: Manifest
+  origin: string
+  originIdentity: string
+  baseline: string
+  identity: string
+  initialGcInventoryState?: string
+  initialGcInventory?: string
+  baseGcInventoryState?: string
+  baseGcInventory?: string
+}
+
+// P1-04, B5, R39 P2-11, P2-14, P2-15 & R52 P1-05: Strictly validate a Copy workspace's container
+// boundary, manifest structure, origin/workspace identities, baseline hash, unique paths, and
+// optional lease bindings in ONE single nonblocking bounded read — translating permanent identity/
+// path lookup failures into `COPY_BASELINE_CORRUPT:` while propagating transient FS errors!
+function copyBaselineFsOp<T>(fn: () => T, label: string): T {
+  try {
+    return fn()
+  } catch (e) {
+    if (isTransientGitSubprocessError(e)) {
+      if (isTransientFsError(e)) throw e
+      throw new OperationalFsError(
+        'Transient Git error during ' + label + ': ' + (e instanceof Error ? e.message : String(e)),
+        'EIO',
+      )
+    }
+    throw Error('COPY_BASELINE_CORRUPT: ' + label + ': ' + (e instanceof Error ? e.message : String(e)))
+  }
+}
+
+export function loadValidatedCopyManifestEnvelope(
   copyWorkPath: string,
   repoPath: string,
   expectedLease?: WorkspaceLease,
-): Manifest {
-  const realWork = realpathSync(copyWorkPath)
-  check(realWork === copyWorkPath && basename(realWork) === 'work', 'Invalid copy work path')
+  opts?: { checkSourceGitState?: boolean },
+): ValidatedCopyManifestEnvelope {
+  const realWork = copyBaselineFsOp(() => realpathSync(copyWorkPath), 'copy work path lookup failed')
+  check(
+    realWork === copyWorkPath && basename(realWork) === 'work',
+    'COPY_BASELINE_CORRUPT: Invalid copy work path',
+  )
   const container = dirname(realWork)
   const copiesRoot = join(state, 'copies')
-  check(existsSync(copiesRoot), 'Missing copies state root')
-  const canonicalCopiesRoot = realpathSync(copiesRoot)
-  check(dirname(container) === canonicalCopiesRoot, 'Copy container outside state/copies')
+  const canonicalCopiesRoot = copyBaselineFsOp(
+    () => realpathSync(copiesRoot),
+    'copies root lookup failed',
+  )
+  check(
+    dirname(container) === canonicalCopiesRoot,
+    'COPY_BASELINE_CORRUPT: Copy container outside state/copies',
+  )
   if (expectedLease?.kind === 'reader' && expectedLease.sourceTask) {
-    check(basename(container) === expectedLease.sourceTask, 'Copy sourceTask mismatch')
+    check(
+      basename(container) === expectedLease.sourceTask,
+      'COPY_BASELINE_CORRUPT: Copy sourceTask mismatch',
+    )
   }
   const mPath = join(container, 'manifest')
-  const mSt = lstatSync(mPath, { throwIfNoEntry: false })
-  check(Boolean(mSt && mSt.isFile() && !mSt.isSymbolicLink()), 'Missing or invalid copy manifest file')
-  const m = json(mPath)
-  check(Boolean(m && typeof m === 'object' && !Array.isArray(m)), 'Corrupt copy manifest JSON')
+  // R38 P1-08 & R39 P2-15: Nonblocking descriptor-validated bounded read matching publish limit!
+  const mRead = readRegularFileNonBlockingSync(mPath, MAX_COPY_MANIFEST_BYTES, {
+    throwTransient: true,
+  })
+  check(
+    mRead.ok,
+    'COPY_BASELINE_CORRUPT: Missing or invalid copy manifest file: ' + (mRead.ok ? '' : mRead.reason),
+  )
+  let m: any
+  try {
+    m = JSON.parse(mRead.data.toString('utf8'))
+  } catch {
+    throw Error('COPY_BASELINE_CORRUPT: Corrupt copy manifest JSON')
+  }
+  check(
+    Boolean(m && typeof m === 'object' && !Array.isArray(m)),
+    'COPY_BASELINE_CORRUPT: Corrupt copy manifest JSON',
+  )
+  // R54 P2-10 & R55 P2-14: Validate original Git state kind (`NONE` or `UNBORN`) AND verify it
+  // matches the live source repository's actual Git state BEFORE launching the provider (matching
+  // `applyCopy()`'s exact precondition so contradictory kinds fail closed with zero spend)!
+  check(
+    m.kind === 'NONE' || m.kind === 'UNBORN',
+    'COPY_BASELINE_CORRUPT: Copy manifest missing or invalid Git state kind',
+  )
+  if (opts?.checkSourceGitState !== false) {
+    const liveOriginGitState = copyBaselineFsOp(
+      () => gitState(repoPath),
+      'copy origin Git state lookup failed',
+    )
+    check(
+      liveOriginGitState === m.kind,
+      'COPY_BASELINE_CORRUPT: Copy manifest Git state kind mismatch with source repository',
+    )
+  }
+  const liveOriginId = copyBaselineFsOp(
+    () => identity(repoPath),
+    'copy origin identity lookup failed',
+  )
   check(
     typeof m.origin === 'string' &&
       m.origin === repoPath &&
       typeof m.originIdentity === 'string' &&
-      identity(repoPath) === m.originIdentity,
-    'Copy manifest origin mismatch',
+      liveOriginId === m.originIdentity,
+    'COPY_BASELINE_CORRUPT: Copy manifest origin mismatch',
   )
-  const liveWorkId = identity(realWork)
+  const liveWorkId = copyBaselineFsOp(
+    () => identity(realWork),
+    'copy workspace identity lookup failed',
+  )
   check(
     typeof m.identity === 'string' && m.identity === liveWorkId,
-    'Copy manifest workspace identity mismatch',
+    'COPY_BASELINE_CORRUPT: Copy manifest workspace identity mismatch',
   )
   check(
     Array.isArray(m.files) &&
       typeof m.baseline === 'string' &&
       /^[0-9a-f]{64}$/.test(m.baseline) &&
       hash(stable(m.files)) === m.baseline,
-    'Copy manifest baseline digest mismatch',
+    'COPY_BASELINE_CORRUPT: Copy manifest baseline digest mismatch',
   )
   if (expectedLease?.kind === 'copy') {
     check(
@@ -259,17 +614,23 @@ export function loadValidatedCopyManifest(
         m.origin === expectedLease.origin &&
         m.originIdentity === expectedLease.originIdentity &&
         m.identity === expectedLease.identity,
-      'Copy lease baseline mismatch',
+      'COPY_BASELINE_CORRUPT: Copy lease baseline mismatch',
     )
   } else if (expectedLease?.kind === 'reader') {
-    check(m.identity === expectedLease.identity, 'Copy reader workspace identity mismatch')
+    check(
+      m.identity === expectedLease.identity,
+      'COPY_BASELINE_CORRUPT: Copy reader workspace identity mismatch',
+    )
     if (expectedLease.copyBaseline) {
-      check(m.baseline === expectedLease.copyBaseline, 'Copy reader baseline mismatch')
+      check(
+        m.baseline === expectedLease.copyBaseline,
+        'COPY_BASELINE_CORRUPT: Copy reader baseline mismatch',
+      )
     }
     if (expectedLease.copyOriginIdentity) {
       check(
         m.originIdentity === expectedLease.copyOriginIdentity,
-        'Copy reader originIdentity mismatch',
+        'COPY_BASELINE_CORRUPT: Copy reader originIdentity mismatch',
       )
     }
   }
@@ -286,13 +647,137 @@ export function loadValidatedCopyManifest(
           typeof f.size === 'number' &&
           !seen.has(f.path),
       ),
-      'DUPLICATE_COPY_PATH: invalid or duplicate path in manifest',
+      'COPY_BASELINE_CORRUPT: DUPLICATE_COPY_PATH: invalid or duplicate path in manifest',
     )
     seen.add(f.path)
   }
-  return m.files as Manifest
+  return {
+    files: m.files as Manifest,
+    origin: m.origin,
+    originIdentity: m.originIdentity,
+    baseline: m.baseline,
+    identity: m.identity,
+    ...(typeof m.initialGcInventoryState === 'string'
+      ? { initialGcInventoryState: m.initialGcInventoryState }
+      : {}),
+    ...(typeof m.initialGcInventory === 'string'
+      ? { initialGcInventory: m.initialGcInventory }
+      : {}),
+    ...(typeof m.baseGcInventoryState === 'string'
+      ? { baseGcInventoryState: m.baseGcInventoryState }
+      : {}),
+    ...(typeof m.baseGcInventory === 'string' ? { baseGcInventory: m.baseGcInventory } : {}),
+  }
 }
-function changes(prev: Manifest, next: Manifest) {
+
+export function loadValidatedCopyManifest(
+  copyWorkPath: string,
+  repoPath: string,
+  expectedLease?: WorkspaceLease,
+  opts?: { checkSourceGitState?: boolean },
+): Manifest {
+  return loadValidatedCopyManifestEnvelope(copyWorkPath, repoPath, expectedLease, opts).files
+}
+
+// R49 P1-01: Launch-time exact baseline verification decoupled from auto-GC's 4 MiB / 32 MiB
+// caps! Walks EVERY entry under `dirPath` WITHOUT skipping excluded directories (`dist/`,
+// `build/`, `node_modules/`, etc.), verifying exact file set, mode, size, and streaming SHA-256
+// against the validated allocation manifest (supporting full `limits` up to 128 MiB / 512 MiB!).
+export function verifyCopyTreeExactAgainstManifest(
+  dirPath: string,
+  manifestFiles: Manifest,
+): string | null {
+  const expected = new Map<string, Entry>()
+  const allowedDirs = new Set<string>([''])
+  for (const f of manifestFiles) {
+    expected.set(f.path, f)
+    let cur = dirname(f.path)
+    while (cur && cur !== '.' && cur !== '/') {
+      allowedDirs.add(cur)
+      const next = dirname(cur)
+      if (next === cur) break
+      cur = next
+    }
+  }
+  let matched = 0
+  let failure: string | null = null
+  const buf = Buffer.allocUnsafe(64 * 1024)
+  const walk = (folder: string) => {
+    if (failure) return
+    if (realpathSync(folder) !== folder) {
+      failure = 'Copy directory canonical path changed'
+      return
+    }
+    for (const name of readDirStrictUtf8Sync(folder)) {
+      if (failure) return
+      const full = join(folder, name)
+      const rel = relative(dirPath, full)
+      const st = lstatSync(full)
+      if (st.isSymbolicLink()) {
+        failure = 'Unexpected symlink in unlaunched Copy workspace: ' + rel
+        return
+      }
+      if (st.isDirectory()) {
+        if (!allowedDirs.has(rel)) {
+          failure = 'Unexpected directory (including excluded entry) in unlaunched Copy workspace: ' + rel
+          return
+        }
+        walk(full)
+        continue
+      }
+      if (!st.isFile()) {
+        failure = 'Unexpected special file in unlaunched Copy workspace: ' + rel
+        return
+      }
+      const exp = expected.get(rel)
+      if (!exp) {
+        failure = 'Unexpected file in unlaunched Copy workspace: ' + rel
+        return
+      }
+      if ((st.mode & 0o777) !== (exp.mode & 0o777) || st.size !== exp.size) {
+        failure = 'Unlaunched Copy workspace file metadata differs from baseline: ' + rel
+        return
+      }
+      let fd = -1
+      try {
+        fd = openSync(full, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+        const fst = fstatSync(fd)
+        if (!fst.isFile() || fst.size !== exp.size) {
+          failure = 'Unlaunched Copy workspace file changed during verification: ' + rel
+          return
+        }
+        const sha = createHash('sha256')
+        let total = 0
+        for (;;) {
+          const remaining = exp.size - total
+          const toRead = remaining >= buf.length ? buf.length : remaining + 1
+          const n = readSync(fd, buf, 0, Math.min(buf.length, Math.max(1, toRead)), null)
+          if (!n) break
+          total += n
+          if (total > exp.size) {
+            failure = 'Unlaunched Copy workspace file grew during verification: ' + rel
+            return
+          }
+          sha.update(buf.subarray(0, n))
+        }
+        if (total !== exp.size || sha.digest('hex') !== exp.digest) {
+          failure = 'Unlaunched Copy workspace file contents differ from baseline: ' + rel
+          return
+        }
+      } finally {
+        if (fd !== -1) closeSync(fd)
+      }
+      matched++
+    }
+  }
+  walk(dirPath)
+  if (failure) return failure
+  if (matched !== expected.size) {
+    return 'Unlaunched Copy workspace is missing baseline files'
+  }
+  return null
+}
+export function copyChanges(prev: Manifest, next: Manifest) {
   const a = new Map<string, Entry>()
   for (const f of prev) {
     check(!a.has(f.path), 'DUPLICATE_COPY_PATH: duplicate baseline path: ' + f.path)
@@ -306,16 +791,39 @@ function changes(prev: Manifest, next: Manifest) {
   return [...new Set([...a.keys(), ...b.keys()])]
     .filter((k) => stable(a.get(k)) !== stable(b.get(k)))
     .sort()
-    .map((path) => ({ path, old: a.get(path), file: b.get(path) }))
+    .map((path) => {
+      const old = a.get(path)
+      const file = b.get(path)
+      return {
+        path,
+        ...(old !== undefined ? { old } : {}),
+        ...(file !== undefined ? { file } : {}),
+      }
+    })
 }
 // Separate physical read path from immutable logical WorkspaceLease `w` so post-quarantine
 // verification hashes the exact original checkpoint identity (P1-01).
 export function copySnapshot(w: WorkspaceLease, physicalPath = w.path) {
+  // R52 P1-06: Tag Copy writer boundary violations (e.g., `.git` introduced or `work/` vanished
+  // before launch) with `UNVERIFIABLE_ALLOCATION: WRITER_GIT_STATE_CHANGED:` so retained Copy
+  // writers escalate to zero-charge `reconcile` preserving workspace ownership!
+  const boundaryErr = w.writer
+    ? 'UNVERIFIABLE_ALLOCATION: WRITER_GIT_STATE_CHANGED: Copy boundary changed'
+    : 'Copy boundary changed'
+  let realPath: string
+  let physId: string
+  try {
+    realPath = realpathSync(physicalPath)
+    physId = identity(physicalPath)
+  } catch (e) {
+    if (isTransientFsError(e) || !w.writer) throw e
+    throw Error(boundaryErr + ': ' + (e instanceof Error ? e.message : String(e)))
+  }
   check(
-    realpathSync(physicalPath) === physicalPath &&
-      identity(physicalPath) === w.identity &&
+    realPath === physicalPath &&
+      physId === w.identity &&
       !lstatSync(join(physicalPath, '.git'), { throwIfNoEntry: false }),
-    'Copy boundary changed',
+    boundaryErr,
   )
   const files = scan(physicalPath)
   return { files, digest: hash(stable([w, files])) }
@@ -348,15 +856,27 @@ async function scanAsync(root: string): Promise<Manifest> {
         st.size <= limits.file && (bytes += st.size) <= limits.total,
         'Copy size limit exceeded',
       )
-      const fh = await openAsync(src, constants.O_RDONLY | constants.O_NOFOLLOW)
+      const fh = await openAsync(
+        src,
+        constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+      )
       const sha = createHash('sha256')
       let readTotal = 0
       let chunks = 0
       try {
+        const fst = await fh.stat()
+        check(fst.isFile() && fst.size === st.size, 'File changed or replaced during scan: ' + path)
         for (;;) {
-          const { bytesRead } = await fh.read(buf, 0, buf.length, null)
+          // R43 P2-16: Enforce byte limit inside EVERY loop iteration so concurrent file growth
+          // terminates immediately instead of reading unbounded data!
+          const toRead = Math.min(buf.length, Math.max(1, st.size - readTotal + 1))
+          const { bytesRead } = await fh.read(buf, 0, toRead, null)
           if (!bytesRead) break
           readTotal += bytesRead
+          check(
+            readTotal <= st.size && readTotal <= limits.file,
+            'File grew during scan: ' + path,
+          )
           sha.update(buf.subarray(0, bytesRead))
           if (++chunks % 4 === 0) await new Promise<void>((r) => setImmediate(r))
         }
@@ -371,14 +891,44 @@ async function scanAsync(root: string): Promise<Manifest> {
   return result
 }
 export async function copySnapshotAsync(w: WorkspaceLease, physicalPath = w.path) {
+  const boundaryErr = w.writer
+    ? 'UNVERIFIABLE_ALLOCATION: WRITER_GIT_STATE_CHANGED: Copy boundary changed'
+    : 'Copy boundary changed'
+  let realPath: string
+  let physId: string
+  try {
+    realPath = await realpathAsync(physicalPath)
+    physId = identity(physicalPath)
+  } catch (e) {
+    if (isTransientFsError(e) || !w.writer) throw e
+    throw Error(boundaryErr + ': ' + (e instanceof Error ? e.message : String(e)))
+  }
   check(
-    (await realpathAsync(physicalPath)) === physicalPath &&
-      identity(physicalPath) === w.identity &&
+    realPath === physicalPath &&
+      physId === w.identity &&
       !lstatSync(join(physicalPath, '.git'), { throwIfNoEntry: false }),
-    'Copy boundary changed',
+    boundaryErr,
   )
   const files = await scanAsync(physicalPath)
-  return { files, digest: hash(stable([w, files])) }
+  // R52 P2-10: Compute BOTH `hash(stable([w, files]))` AND `hash(stable(files))` incrementally
+  // in ONE single `setImmediate`-yielding SHA-256 pass without serializing the full manifest!
+  const hFull = createHash('sha256')
+  const hFiles = createHash('sha256')
+  hFull.update('[' + stable(w) + ',[')
+  hFiles.update('[')
+  for (let i = 0; i < files.length; i++) {
+    const item = stable(files[i])
+    if (i > 0) {
+      hFull.update(',')
+      hFiles.update(',')
+    }
+    hFull.update(item)
+    hFiles.update(item)
+    if ((i & 127) === 127) await new Promise<void>((r) => setImmediate(r))
+  }
+  hFull.update(']]')
+  hFiles.update(']')
+  return { files, digest: hFull.digest('hex'), filesDigest: hFiles.digest('hex') }
 }
 export async function computeCopyGcInventoryAsync(root: string): Promise<CopyGcInventoryResult> {
   try {
@@ -425,19 +975,50 @@ export async function computeCopyGcInventoryAsync(root: string): Promise<CopyGcI
           sha.update(
             `F\0${rel}\0${st.mode}\0${st.size}\0${st.dev}-${st.ino}\0${st.ctimeNs}\0${st.mtimeNs}\0`,
           )
-          const fh = await openAsync(full, constants.O_RDONLY | constants.O_NOFOLLOW)
+          const fh = await openAsync(
+            full,
+            constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+          )
           try {
+            const fst = await fh.stat({ bigint: true })
+            if (
+              !fst.isFile() ||
+              fst.dev !== st.dev ||
+              fst.ino !== st.ino ||
+              fst.size !== st.size ||
+              fst.ctimeNs !== st.ctimeNs ||
+              fst.mtimeNs !== st.mtimeNs
+            ) {
+              stopReason = 'Copy file changed or replaced during inventory: ' + rel
+              return
+            }
             let readTotal = 0n
             let chunks = 0
             for (;;) {
-              const { bytesRead } = await fh.read(buf, 0, buf.length, null)
+              // R43 P2-16: Bound reads inside EVERY iteration to abort immediately on file growth!
+              const remaining = st.size - readTotal
+              const toRead =
+                remaining >= BigInt(buf.length) ? buf.length : Number(remaining) + 1
+              const { bytesRead } = await fh.read(buf, 0, Math.min(buf.length, Math.max(1, toRead)), null)
               if (!bytesRead) break
               readTotal += BigInt(bytesRead)
+              if (readTotal > st.size || readTotal > BigInt(COPY_GC_MAX_SINGLE_FILE)) {
+                stopReason = 'Copy file grew during inventory: ' + rel
+                return
+              }
               sha.update(buf.subarray(0, bytesRead))
               if (++chunks % 4 === 0) await new Promise<void>((r) => setImmediate(r))
             }
-            if (readTotal !== st.size) {
-              stopReason = 'Copy file changed during inventory'
+            const postSt = await fh.stat({ bigint: true })
+            if (
+              readTotal !== st.size ||
+              postSt.dev !== st.dev ||
+              postSt.ino !== st.ino ||
+              postSt.size !== st.size ||
+              postSt.ctimeNs !== st.ctimeNs ||
+              postSt.mtimeNs !== st.mtimeNs
+            ) {
+              stopReason = 'Copy file changed during inventory: ' + rel
               return
             }
           } finally {
@@ -512,17 +1093,49 @@ export function computeCopyGcInventory(root: string): CopyGcInventoryResult {
           sha.update(
             `F\0${rel}\0${st.mode}\0${st.size}\0${st.dev}-${st.ino}\0${st.ctimeNs}\0${st.mtimeNs}\0`,
           )
-          const fd = openSync(full, constants.O_RDONLY | constants.O_NOFOLLOW)
+          const fd = openSync(
+            full,
+            constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+          )
           try {
+            const fst = fstatSync(fd, { bigint: true })
+            if (
+              !fst.isFile() ||
+              fst.dev !== st.dev ||
+              fst.ino !== st.ino ||
+              fst.size !== st.size ||
+              fst.ctimeNs !== st.ctimeNs ||
+              fst.mtimeNs !== st.mtimeNs
+            ) {
+              stopReason = 'Copy file changed or replaced during inventory: ' + rel
+              return
+            }
             let readTotal = 0n
             for (;;) {
-              const n = readSync(fd, buf, 0, buf.length, null)
+              // R43 P2-16: Bound reads inside EVERY iteration so continuous appending cannot stall
+              // synchronous GC inventory or exceed configured byte bounds!
+              const remaining = st.size - readTotal
+              const toRead =
+                remaining >= BigInt(buf.length) ? buf.length : Number(remaining) + 1
+              const n = readSync(fd, buf, 0, Math.min(buf.length, Math.max(1, toRead)), null)
               if (!n) break
               readTotal += BigInt(n)
+              if (readTotal > st.size || readTotal > BigInt(COPY_GC_MAX_SINGLE_FILE)) {
+                stopReason = 'Copy file grew during inventory: ' + rel
+                return
+              }
               sha.update(buf.subarray(0, n))
             }
-            if (readTotal !== st.size) {
-              stopReason = 'Copy file changed during inventory'
+            const postSt = fstatSync(fd, { bigint: true })
+            if (
+              readTotal !== st.size ||
+              postSt.dev !== st.dev ||
+              postSt.ino !== st.ino ||
+              postSt.size !== st.size ||
+              postSt.ctimeNs !== st.ctimeNs ||
+              postSt.mtimeNs !== st.mtimeNs
+            ) {
+              stopReason = 'Copy file changed during inventory: ' + rel
               return
             }
           } finally {
@@ -545,9 +1158,13 @@ export function computeCopyGcInventory(root: string): CopyGcInventoryResult {
 export function copyCheckpoint(job: Job) {
   const w = job.workspace,
     root = dir(job.attempt)
+  check(w.kind === 'copy', 'Expected copy')
   const snap = copySnapshot(w)
   const inv = computeCopyGcInventory(w.path)
-  const delta = changes(baseline(w), snap.files)
+  const delta = copyChanges(
+    loadValidatedCopyManifest(w.path, w.origin, w, { checkSourceGitState: false }),
+    snap.files,
+  )
   const lines: string[] = []
   let left = 4 * 1024 ** 2,
     previews = 0
@@ -585,18 +1202,24 @@ export function copyCheckpoint(job: Job) {
     } else if (res.status !== 0) lines.push('[binary or unavailable diff preview]')
   }
   const paths = delta.map((d) => d.path)
-  atomic(join(root, 'changes'), JSON.stringify(delta))
-  atomic(join(root, 'diff'), lines.join('\n'))
-  atomic(
-    join(root, 'checkpoint'),
-    JSON.stringify({
-      workspace: w,
-      gcInventoryState: inv.state,
-      ...(inv.state === 'ready' ? { gcInventory: inv.digest } : { gcInventoryReason: inv.reason }),
-      ...snap,
-      changes: paths,
-    }),
+  const deltaJson = JSON.stringify(delta)
+  const ckptJson = JSON.stringify({
+    workspace: w,
+    gcInventoryState: inv.state,
+    ...(inv.state === 'ready' ? { gcInventory: inv.digest } : { gcInventoryReason: inv.reason }),
+    ...snap,
+    changes: paths,
+  })
+  // R51 P2-07: Enforce the same 64 MiB serialized ceiling BEFORE publishing `changes`/`checkpoint`
+  // so no published Copy checkpoint can ever exceed recovery or CAS-pruning read limits!
+  check(
+    Buffer.byteLength(deltaJson, 'utf8') <= MAX_COPY_MANIFEST_BYTES &&
+      Buffer.byteLength(ckptJson, 'utf8') <= MAX_COPY_MANIFEST_BYTES,
+    'COPY_CHECKPOINT_TOO_LARGE: serialized Copy checkpoint or changes exceeds 64 MiB limit',
   )
+  atomic(join(root, 'changes'), deltaJson)
+  atomic(join(root, 'diff'), lines.join('\n'))
+  atomic(join(root, 'checkpoint'), ckptJson)
   return { digest: snap.digest, paths: paths.slice(0, 12).map((p) => p.slice(0, 100)) }
 }
 
@@ -1542,7 +2165,7 @@ export function materializeFrozenCopyVerifyDir(
     const src = join(w.path, f.path)
     const dst = join(vdir, f.path)
     mkdirSync(dirname(dst), { recursive: true, mode: 0o700 })
-    const data = regular(src)
+    const data = regular(src, f.size)
     check(
       data.length === f.size && hash(data) === f.digest,
       'Copy workspace changed during frozen verification materialization: ' + f.path,
@@ -1628,7 +2251,7 @@ export function applyCopy(
   validate()
   const next = copySnapshot(w)
   check(next.digest === expected, 'Copy changed after verification')
-  const delta = changes(prior, next.files)
+  const delta = copyChanges(prior, next.files)
   if (!delta.length) return []
 
   const destInodes = new Set<string>()

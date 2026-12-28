@@ -1,7 +1,17 @@
 import { createServer, type Socket } from 'node:net'
 import { createInterface } from 'node:readline'
 import { join } from 'node:path'
-import { appendFileSync, readFileSync, writeFileSync, existsSync, chmodSync } from 'node:fs'
+import {
+  closeSync,
+  constants,
+  fstatSync,
+  openSync,
+  readFileSync,
+  writeFileSync,
+  writeSync,
+  existsSync,
+  chmodSync,
+} from 'node:fs'
 import {
   dir,
   portable,
@@ -19,9 +29,9 @@ import {
 } from './paths.js'
 import { domain, eligible, socketPath, unit } from './pool.js'
 import { loadCached, clearLoadCache } from './registry.js'
-import { generation } from './profiles.js'
+import { generation, isTransientGitSubprocessError } from './profiles.js'
 import { authorized } from './fingerprints.js'
-import { kernelLock, resources, verifyWorkspace } from './work.js'
+import { kernelLock, resources, statStamp, verifyWorkspace } from './work.js'
 import { tryPermit } from './resources.js'
 import { execute } from './sandbox.js'
 import { SharedBox } from './shared-box.js'
@@ -43,7 +53,23 @@ async function finalizeOutcome(j: Job, result: Outcome, ctrl: AbortController): 
     }
     if (!out.fault) {
       if (!out.answer.trim()) out = { ...out, fault: 'task', reason: 'Empty result' }
-      else out = { ...out, verified: (out.deniedOps ?? 0) === 0 }
+      else {
+        if (j.expectedWriter) {
+          try {
+            check(Boolean(j.readerView), 'Missing frozen reader view')
+            verifyWorkspace(j)
+          } catch (e) {
+            return {
+              ...out,
+              verified: false,
+              verifiedDigest: undefined,
+              reason:
+                'WRITER_CHECKPOINT_MISMATCH: ' + (e instanceof Error ? e.message : String(e)),
+            }
+          }
+        }
+        out = { ...out, verified: (out.deniedOps ?? 0) === 0 }
+      }
     }
     return out
   }
@@ -66,6 +92,7 @@ check(portable || group.endsWith('/' + unit(id)), 'Invalid host cgroup')
 // start cannot replace a live owner or replay a previously claimed attempt.
 writeExclusiveDurable(join(root, 'owner'), group)
 const active = new Map<string, AbortController>()
+const stalledAborts = new Set<string>()
 const lifetime = new AbortController()
 const history: string[] = []
 let peer: Socket | undefined,
@@ -129,8 +156,11 @@ const server = createServer((conn) => {
           if (m.op === 'cancel') active.get(m.attempt)?.abort()
           if (m.op === 'submit')
             void accept(m.attempt).catch((e) => {
+              // R46 P1-08: Never abort `lifetime` (which terminates unrelated healthy multiplexed
+              // siblings!) when a single lane hits a per-attempt filesystem error; drain gracefully
+              // while `active.size > 0` so healthy siblings finish cleanly!
               drain(err(e))
-              lifetime.abort()
+              if (!shared || active.size === 0) lifetime.abort()
             })
         }
       }
@@ -158,9 +188,54 @@ function event(
       ...(resumable !== undefined ? { resumable } : {}),
       at: Date.now(),
     }) + '\n'
-  appendFileSync(join(root, 'host-events'), line)
+  // R47 P1-08, R48 P1-08 & R48 P1-12: Open `host-events` nonblockingly (`O_NONBLOCK | O_NOFOLLOW`
+  // + `fstatSync` regular-file check) so a FIFO can never stall the supervisor. On append failure,
+  // NEVER emit a synthetic frame with `seq = history.length + 1` (which would advance HostManager's
+  // cursor past `history.length` and break reconnect/replay!); simply mark `draining = true`!
+  let fd = -1
+  try {
+    fd = openSync(
+      join(root, 'host-events'),
+      constants.O_WRONLY | constants.O_CREAT | constants.O_APPEND | constants.O_NOFOLLOW | (constants.O_NONBLOCK ?? 0),
+      0o600,
+    )
+    check(fstatSync(fd).isFile(), 'Non-regular host-events path')
+    const buf = Buffer.from(line, 'utf8')
+    for (let off = 0; off < buf.length; ) off += writeSync(fd, buf, off, buf.length - off)
+  } catch (e) {
+    console.error('Host event append failed (' + kind + '):', err(e))
+    if (kind !== 'draining' && kind !== 'closed') {
+      draining = true
+      void finish()
+    }
+    // R49 P1-09: Emit a cursorless out-of-band control frame (NO `seq` field!) so HostManager
+    // immediately marks this host `draining` and releases any rejected attempt without corrupting
+    // the persisted replay cursor!
+    if (peer?.writable && (kind === 'draining' || kind === 'rejected_draining' || draining)) {
+      try {
+        peer.write(
+          JSON.stringify({
+            control: 'draining',
+            ...(kind === 'rejected_draining' && attempt ? { attempt } : {}),
+            reason: reason ?? 'Host event log write failed: ' + err(e),
+          }) + '\n',
+        )
+      } catch {}
+    }
+    return
+  } finally {
+    if (fd !== -1) {
+      try {
+        closeSync(fd)
+      } catch {}
+    }
+  }
   history.push(line)
-  if (peer?.writable) peer.write(line)
+  if (peer?.writable) {
+    try {
+      peer.write(line)
+    } catch {}
+  }
 }
 async function finish() {
   if (active.size || closed || finishing) return
@@ -208,10 +283,24 @@ function standby(j: Job) {
   if (!idle) return drain('Idle limit')
   expiry = setTimeout(() => drain('Idle timeout'), j.repo.warmMs)
 }
-function finalizeAttempt(a: string, j: Job, rawResult: Outcome, claimedAt: number) {
+function finalizeAttempt(
+  a: string,
+  j: Job,
+  rawResult: Outcome,
+  claimedAt: number,
+  onResultPublished?: () => void,
+) {
   const folder = dir(a)
   const { transcript, ...slim } = rawResult
-  if (transcript) atomicFast(join(folder, 'transcript'), transcript)
+  // R48 P1-11: Auxiliary artifact failures (`transcript`, `answer`, e.g. directory collision)
+  // MUST NOT prevent publishing the authoritative durable `result` file with billing/outcome!
+  if (transcript) {
+    try {
+      atomicFast(join(folder, 'transcript'), transcript)
+    } catch (e) {
+      console.error('Failed to write transcript artifact for ' + a + ':', err(e))
+    }
+  }
   const now = Date.now()
   const timings = {
     ...(slim.timings ?? {}),
@@ -220,12 +309,23 @@ function finalizeAttempt(a: string, j: Job, rawResult: Outcome, claimedAt: numbe
     totalMs: Math.max(0, now - (j.submittedAt ?? j.admittedAt ?? claimedAt)),
   }
   const finalResult: Outcome = { ...slim, timings }
-  atomicFast(join(folder, 'answer'), finalResult.answer)
-  atomic(join(folder, 'result'), JSON.stringify(finalResult))
+  try {
+    atomicFast(join(folder, 'answer'), finalResult.answer)
+  } catch (e) {
+    console.error('Failed to write answer artifact for ' + a + ':', err(e))
+  }
+  atomic(join(folder, 'result'), JSON.stringify(finalResult), onResultPublished)
 }
 async function accept(a: string) {
   const folder = dir(a)
+  // R43 P1-04 & R44 P2-12: Reject submissions arriving while already `draining` BEFORE creating
+  // `claimed` / `cgroup`, and emit `rejected_draining` so `HostManager` clears `link.sent` and
+  // refunds/requeues the lane immediately instead of waiting for unrelated siblings to finish!
   if (closed || active.has(a) || existsSync(join(folder, 'claimed'))) return
+  if (draining) {
+    event('rejected_draining', a, 'Host draining')
+    return
+  }
   const j: Job = json(join(folder, 'job'))
   check(
     j.attempt === a &&
@@ -237,104 +337,194 @@ async function accept(a: string) {
   idle?.release()
   idle = undefined
   const claimedAt = Date.now()
-  writeExclusiveDurable(join(folder, 'claimed'), id)
-  atomicFast(join(folder, 'cgroup'), group)
-  writeFileSync(join(folder, 'operations'), '', { flag: 'wx' })
   const ctrl = new AbortController()
   active.set(a, ctrl)
-  event('claimed', a)
+  // R43 P1-03, R47 P1-09 & R48 P1-09: Guard `writeExclusiveDurable(claimed)`, `cgroup`,
+  // `operations`, and `event('claimed')` inside `try/catch` + `finally` so even a partial claim
+  // (file created, then fsync fails) publishes a durable `prepareFailure` instead of stranding
+  // `claimed` without a result!
   let watchdog: NodeJS.Timeout | undefined,
+    timer: NodeJS.Timeout | undefined,
     dispatched = false,
     earlyFinalized = false
-  const timer = setTimeout(() => ctrl.abort(), j.timeout)
-  ctrl.signal.addEventListener(
-    'abort',
-    () => {
-      if (earlyFinalized) return
-      watchdog = setTimeout(() => {
-        drain('Interrupt did not reach terminal state')
-        watchdog = setTimeout(() => lifetime.abort(), 5000)
-      }, 4000)
-    },
-    { once: true },
-  )
-  let result: Outcome
   try {
-    check(!draining && active.size <= width && authorized(loadCached().cfg, j), 'Revoked or full host')
-    check(!j.repo.network || j.generation === generation(j.repo, j.endpoint), 'Stale generation')
-    for (const key of resources(j.workspace)) kernelLock(join(state, 'lock-' + hash(key)))
-    verifyWorkspace(j)
-    check(!existsSync(join(folder, 'stop')), 'Cancelled before start')
-    if (shared) {
-      box ??= SharedBox.start(seed, lifetime.signal, drain)
-      const b = await box
-      dispatched = true
-      result = await b.run(
-        j,
-        ctrl.signal,
-        () => event('ready', a),
-        (sid, turn) => event('binding', a, undefined, sid, turn),
-        (resumable, warning) => event('archived', a, warning, undefined, undefined, resumable),
-      )
-      if (ctrl.signal.aborted && !result.fault)
-        result = { ...result, fault: 'task', reason: 'Cancelled or timed out' }
-      result = await finalizeOutcome(j, result, ctrl)
-    } else {
-      dispatched = true
-      // For non-shared readers (e.g. Agy / resume), emit answer + result immediately when
-      // outcome arrives so the caller is never blocked by post-turn session archiving.
-      result = await execute(
-        j,
-        false,
-        ctrl.signal,
-        () => event('ready', a),
-        !j.workspace.writer
-          ? (earlyOutcome) => {
-              if (earlyFinalized || ctrl.signal.aborted) return
-              const checked: Outcome =
-                (earlyOutcome.deniedOps ?? 0) > 0 && !earlyOutcome.fault
-                  ? { ...earlyOutcome, fault: 'policy', verified: false, reason: earlyOutcome.reason ?? 'Tool action denied by policy' }
-                  : !earlyOutcome.fault && !earlyOutcome.answer.trim()
-                    ? { ...earlyOutcome, fault: 'task', reason: 'Empty result' }
-                    : !earlyOutcome.fault
-                      ? { ...earlyOutcome, verified: true }
-                      : earlyOutcome
-              earlyFinalized = true
-              clearTimeout(timer)
-              clearTimeout(watchdog)
-              finalizeAttempt(a, j, checked, claimedAt)
-              event('finished', a)
-            }
-          : undefined,
-        (resumable, warning) => event('archived', a, warning, undefined, undefined, resumable),
-      )
-      if (!earlyFinalized) {
-        if (ctrl.signal.aborted && !result.fault)
-          result = { ...result, fault: 'task', reason: 'Cancelled or timed out' }
-        result = await finalizeOutcome(j, result, ctrl)
+    let result: Outcome
+    let executedOutcome: Outcome | undefined
+    try {
+      try {
+        writeExclusiveDurable(join(folder, 'claimed'), id)
+      } catch (claimErr: any) {
+        if (claimErr?.code === 'EEXIST') return
+        throw claimErr
       }
+      event('claimed', a)
+      timer = setTimeout(() => ctrl.abort(), j.timeout)
+      ctrl.signal.addEventListener(
+        'abort',
+        () => {
+          if (earlyFinalized) return
+          watchdog = setTimeout(() => {
+            drain('Interrupt did not reach terminal state')
+            watchdog = setTimeout(() => {
+              // R47 P1-06: On a shared multiplexed host, wait for unrelated healthy siblings to
+              // drain instead of aborting the whole sandbox while healthy lanes are still active!
+              stalledAborts.add(a)
+              if (!shared || active.size <= stalledAborts.size) lifetime.abort()
+            }, 5000)
+          }, 4000)
+        },
+        { once: true },
+      )
+      atomicFast(join(folder, 'cgroup'), group)
+      writeFileSync(join(folder, 'operations'), '', { flag: 'wx' })
+      check(!draining && active.size <= width && authorized(loadCached().cfg, j), 'Revoked or full host')
+      check(!j.repo.network || j.generation === generation(j.repo, j.endpoint), 'Stale generation')
+      for (const key of resources(j.workspace)) kernelLock(join(state, 'lock-' + hash(key)))
+      if (!j.workspace.writer && j.expectedWriter) {
+        check(Boolean(j.readerView), 'FROZEN_READER_VIEW_CORRUPT: missing frozen reader view')
+      }
+      verifyWorkspace(j)
+      if (!j.workspace.writer && j.readerView?.depStamps?.length) {
+        check(
+          j.readerView.depStamps.every((s) => statStamp(s.path) === s.stamp),
+          'ENV_FINGERPRINT_CHANGED: host dependency directory changed before sandbox launch',
+        )
+      }
+      check(!existsSync(join(folder, 'stop')), 'Cancelled before start')
+      if (shared) {
+        box ??= SharedBox.start(seed, lifetime.signal, drain)
+        const b = await box
+        // R44 P1-06: If cancelled while awaiting `SharedBox.start()`, no prompt was submitted —
+        // return `prepareFailure` so reservations refund cleanly with zero provider charge!
+        if (ctrl.signal.aborted) {
+          result = prepareFailure('Cancelled before engine submission')
+        } else {
+          dispatched = true
+          result = await b.run(
+            j,
+            ctrl.signal,
+            () => event('ready', a),
+            (sid, turn) => event('binding', a, undefined, sid, turn),
+            (resumable, warning) => event('archived', a, warning, undefined, undefined, resumable),
+          )
+          executedOutcome = result
+          if (!result.prepareFailed) {
+            if (ctrl.signal.aborted && !result.fault)
+              result = { ...result, fault: 'task', reason: 'Cancelled or timed out' }
+            result = await finalizeOutcome(j, result, ctrl)
+          }
+        }
+      } else {
+        dispatched = true
+        // For non-shared readers (e.g. Agy / resume), emit answer + result immediately when
+        // outcome arrives so the caller is never blocked by post-turn session archiving.
+        result = await execute(
+          j,
+          false,
+          ctrl.signal,
+          () => event('ready', a),
+          !j.workspace.writer
+            ? (earlyOutcome) => {
+                if (earlyFinalized || ctrl.signal.aborted) return
+                let checked: Outcome =
+                  (earlyOutcome.deniedOps ?? 0) > 0 && !earlyOutcome.fault
+                    ? { ...earlyOutcome, fault: 'policy', verified: false, reason: earlyOutcome.reason ?? 'Tool action denied by policy' }
+                    : !earlyOutcome.fault && !earlyOutcome.answer.trim()
+                      ? { ...earlyOutcome, fault: 'task', reason: 'Empty result' }
+                      : !earlyOutcome.fault
+                        ? { ...earlyOutcome, verified: true }
+                        : earlyOutcome
+                if (!checked.fault && checked.verified && j.expectedWriter) {
+                  try {
+                    check(Boolean(j.readerView), 'Missing frozen reader view')
+                    verifyWorkspace(j)
+                  } catch (e) {
+                    checked = {
+                      ...checked,
+                      verified: false,
+                      verifiedDigest: undefined,
+                      reason:
+                        'WRITER_CHECKPOINT_MISMATCH: ' + (e instanceof Error ? e.message : String(e)),
+                    }
+                  }
+                }
+                // R43 P1-05, R44 P1-07 & R45 P1-09: Flip `earlyFinalized = true` inside `atomic()`'s
+                // `onRenamed` callback (the EXACT instant `renameSync(tmp, result)` publishes the
+                // result!) so even a post-rename parent-dir fsync failure can NEVER cause normal
+                // finalization to overwrite an already-published durable result!
+                try {
+                  finalizeAttempt(a, j, checked, claimedAt, () => {
+                    earlyFinalized = true
+                    clearTimeout(timer)
+                    clearTimeout(watchdog)
+                  })
+                  try {
+                    event('finished', a)
+                  } catch {}
+                } catch {}
+              }
+            : undefined,
+          (resumable, warning) => event('archived', a, warning, undefined, undefined, resumable),
+        )
+        executedOutcome = result
+        if (!earlyFinalized) {
+          if (ctrl.signal.aborted && !result.fault)
+            result = { ...result, fault: 'task', reason: 'Cancelled or timed out' }
+          result = await finalizeOutcome(j, result, ctrl)
+        }
+      }
+    } catch (e) {
+      const msg = err(e)
+      if (!dispatched && msg.includes('ENV_FINGERPRINT_CHANGED')) {
+        drain('Environment fingerprint changed during host start')
+        result = { answer: '', fault: 'environment_changed', uncertain: false, reason: msg }
+      } else if (!dispatched && !executedOutcome && isTransientGitSubprocessError(e)) {
+        // R54 P1-02: Preserve retryable pre-dispatch outcome when host-side workspace/manifest
+        // verification hits a transient FS error (`EIO`/`EMFILE`) instead of failing permanently
+        // via ordinary `prepareFailure` and releasing writer workspace leases!
+        if (box) drain('Transient filesystem error during sandbox preparation')
+        result = {
+          answer: '',
+          fault: 'environment_changed',
+          uncertain: false,
+          reason: 'TRANSIENT_PREPARE_FS_ERROR: ' + msg,
+        }
+      } else if (executedOutcome) {
+        // R41 P1-03: Preserve completed provider accounting (measuredMicroUsd, usage, session,
+        // original fault/delay) when post-execution verification throws!
+        result = {
+          ...executedOutcome,
+          fault: executedOutcome.fault ?? 'crash',
+          verified: false,
+          verifiedDigest: undefined,
+          uncertain: true,
+          reason:
+            (executedOutcome.reason ? executedOutcome.reason + '; ' : '') +
+            'FINALIZE_ERROR: ' +
+            msg,
+        }
+      } else {
+        result = dispatched
+          ? { answer: '', fault: 'crash', uncertain: true, reason: msg }
+          : prepareFailure(e)
+        if (!dispatched && box) drain('Sandbox preparation failed')
+      }
+    } finally {
+      clearTimeout(timer)
+      clearTimeout(watchdog)
     }
-  } catch (e) {
-    const msg = err(e)
-    if (!dispatched && msg.includes('ENV_FINGERPRINT_CHANGED')) {
-      drain('Environment fingerprint changed during host start')
-      result = { answer: '', fault: 'environment_changed', uncertain: false, reason: msg }
-    } else {
-      result = dispatched
-        ? { answer: '', fault: 'crash', uncertain: true, reason: msg }
-        : prepareFailure(e)
-      if (!dispatched && box) drain('Sandbox preparation failed')
+    if (!earlyFinalized) {
+      finalizeAttempt(a, j, result, claimedAt)
+      event('finished', a)
     }
   } finally {
     clearTimeout(timer)
     clearTimeout(watchdog)
+    active.delete(a)
+    stalledAborts.delete(a)
+    if (stalledAborts.size > 0 && active.size <= stalledAborts.size) lifetime.abort()
+    standby(j)
   }
-  if (!earlyFinalized) {
-    finalizeAttempt(a, j, result, claimedAt)
-    event('finished', a)
-  }
-  active.delete(a)
-  standby(j)
 }
 const monitor = setInterval(checkPolicy, 5000)
 process.once('SIGTERM', () => {

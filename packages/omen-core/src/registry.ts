@@ -59,6 +59,19 @@ export async function codexCatalog() {
     stdio: ['pipe', 'pipe', 'ignore'],
     timeout: 10000,
   })
+  // R58 P1-02: Wait for `'spawn'` (with immediate `'error'` handler) BEFORE dereferencing streams!
+  await new Promise<void>((resolve, reject) => {
+    const onErr = (err: unknown) => {
+      child.off('spawn', onSpawn)
+      reject(err)
+    }
+    const onSpawn = () => {
+      child.off('error', onErr)
+      resolve()
+    }
+    child.once('error', onErr)
+    child.once('spawn', onSpawn)
+  })
   const input = createInterface({ input: child.stdout })
   const send = (request: unknown) => child.stdin.write(JSON.stringify(request) + '\n')
   const models: any[] = []
@@ -297,12 +310,16 @@ export async function discover() {
         const collectStdout = (child: import('node:child_process').ChildProcessWithoutNullStreams) =>
           new Promise<string>((resolve, reject) => {
             let out = ''
-            child.stdout.on('data', (d) => {
-              if (out.length < 4 * 1024 * 1024) out += d.toString('utf8')
-            })
-            child.stderr.resume()
-            child.stdin.end()
+            // R58 P1-02: Register `'error'` listener immediately and touch streams only after `'spawn'`.
             child.once('error', reject)
+            child.once('spawn', () => {
+              child.stdout?.on('data', (d) => {
+                if (out.length < 4 * 1024 * 1024) out += d.toString('utf8')
+              })
+              child.stderr?.resume()
+              child.stdin?.on('error', () => {})
+              child.stdin?.end()
+            })
             child.once('close', (code) => {
               if (code === 0) resolve(out)
               else reject(Error('agy models exited ' + String(code)))

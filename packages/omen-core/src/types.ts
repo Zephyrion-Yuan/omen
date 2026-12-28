@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import { MAX_MUX_WIDTH } from './limits-const.js'
 export const name = z
   .string()
   .regex(/^[A-Za-z0-9][\w.-]{0,90}$/)
@@ -75,11 +76,18 @@ const repo = z.strictObject({
 })
 const admission = z.strictObject({
   hostReserveMiB: z.int().min(512).max(1048576).default(4096),
-  workerBudgetMiB: z.int().min(256).max(1048576).default(6144),
+  workerBudgetMiB: z.union([z.int().min(256).max(1048576), z.literal('auto')]).default(6144),
+  workerMaxMiB: z.int().min(256).max(1048576).optional(),
+  adaptiveMemory: z.boolean().default(false),
+  writerOvercommitRatio: z.number().min(1).max(4).default(1),
+  readerReserveMiB: z.int().min(0).max(1048576).default(0),
+  readerReserveSlots: z.int().min(0).max(256).default(0),
+  readerReserveColdStarts: z.int().min(0).max(32).default(0),
+  verifyReserveMiB: z.int().min(0).max(1048576).default(0),
   maxMux: z
     .strictObject({
-      codex: z.int().min(1).max(16).default(8),
-      opencode: z.int().min(1).max(16).default(8),
+      codex: z.int().min(1).max(MAX_MUX_WIDTH).default(8),
+      opencode: z.int().min(1).max(MAX_MUX_WIDTH).default(8),
       agy: z.literal(1).default(1),
     })
     .prefault({}),
@@ -148,7 +156,9 @@ export type RepoFacts = {
   verifyKind: 'command' | 'integrity'
   scopedVerify?: string[]
   verifyExplicit?: boolean
+  verifyDiscoverySig?: string
   envFingerprint?: string
+  unverifiable?: boolean
 }
 const goal = z.string().trim().min(1).max(32000)
 export const nodeSpec = z.strictObject({
@@ -355,6 +365,9 @@ export type PsHostRow = {
   width: number
   writer: boolean
   reservedMiB: number
+  hardLimitMiB?: number
+  measuredMiB?: number
+  committedMiB?: number
   source?: string
   repo?: string
   createdAt: number
@@ -545,6 +558,7 @@ export type Outcome = {
   verificationMismatch?: boolean
   changes?: string[]
   checkpoint?: string
+  checkpointCorrupt?: boolean
   // Provider-reported totals override estimates from configured prices.
   measuredMicroUsd?: number
   generation?: string
@@ -566,6 +580,23 @@ export type Job = {
   goal: string
   timeout: number
   expected?: string
+  unlaunchedBaseline?: boolean
+  expectedWriter?: { workspace: WorkspaceLease; digest: string }
+  readerView?: {
+    path: string
+    identity: string
+    viewId: string
+    genId: string
+    frozenGit?: {
+      commonDir: string
+      expectedCommonIdentity: string
+      commitOid: string
+      treeOid: string
+    }
+    depMounts?: { src: string; target: string; venvRoot?: string }[]
+    depCacheOverlays?: Record<string, boolean>
+    depStamps?: { path: string; stamp: string }[]
+  }
   session?: string
   authEpoch?: number
   routingRevision?: string
@@ -574,12 +605,17 @@ export type Job = {
   width?: number
   hostLimitMiB?: number
   memoryMiB?: number
+  admittedIncrement?: number
   providerEpoch?: number
   sourceEpoch?: number
+  providerWidth?: number
+  sourceWidth?: number
   quotaRequired?: boolean
   previousUsage?: Record<string, number>
   generation?: string
   resumeFrom?: string
+  priorRef?: string | null
+  depSnapshots?: Record<string, { ref: string | null; epoch: number; phase: string }>
   submittedAt?: number
   admittedAt?: number
   verifyWorkDir?: string

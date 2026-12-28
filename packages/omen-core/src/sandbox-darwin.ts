@@ -25,6 +25,9 @@ import { parse as parseJsonc } from 'jsonc-parser'
 import { check, dir, privateDir, state } from './paths.js'
 import { childEnv, terminal, withDarwinSystemProxies } from './network.js'
 import {
+  isTransientFsError,
+  isTransientGitSubprocessError,
+  OperationalFsError,
   profileHome,
   projectProfile,
   type Identity,
@@ -36,7 +39,14 @@ import {
   startEgressProxy,
   type EgressProxy,
 } from './egress-proxy.js'
-import { gitState, gitView, gitViewFromCommit } from './work.js'
+import {
+  gitState,
+  gitView,
+  gitViewFromCommit,
+  statStamp,
+  verifyFrozenReaderViewBinding,
+  verifyWorkspace,
+} from './work.js'
 import {
   decodeStrictUtf8Records,
   gitEnv,
@@ -780,7 +790,20 @@ export async function startDarwinBox(
   const facts = job.facts ?? resolveFacts(job.repo, w.writer)
   const effectiveDeps = facts.deps
   const effectiveToolDirs = facts.toolDirs
-  const mountWork = canonicalOrSelf(job.verifyWorkDir ?? w.path)
+  const verifyReaderDepStamps = () => {
+    if (!test && !w.writer && job.expectedWriter && job.readerView?.depStamps?.length) {
+      check(
+        job.readerView.depStamps.every((s) => statStamp(s.path) === s.stamp),
+        'ENV_FINGERPRINT_CHANGED: host dependency directory changed before sandbox launch',
+      )
+    }
+  }
+  if (!test && !w.writer && job.expectedWriter) {
+    verifyFrozenReaderViewBinding(job, false)
+    verifyReaderDepStamps()
+  }
+  const frozenReaderWork = !test && !w.writer && job.readerView ? job.readerView.path : undefined
+  const mountWork = canonicalOrSelf(job.verifyWorkDir ?? frozenReaderWork ?? w.path)
   const repoReal = canonicalOrSelf(job.repo.path)
   const dirs = createSandboxDirs(test ? 'verify' : 'task')
 
@@ -890,9 +913,22 @@ export async function startDarwinBox(
     }
 
     // Git state & dependency mount planning (shared with Linux `sandbox.ts:planDepMounts`).
-    const git = job.verifyFrozenGit ? 'VALID' : gitState(w.path)
-    if (w.writer && !job.verifyFrozenGit) {
-      check(git === (w.kind === 'copy' ? 'NONE' : 'VALID'), 'Writer Git state changed')
+    const frozenGit =
+      job.verifyFrozenGit ?? (!test && !w.writer ? job.readerView?.frozenGit : undefined)
+    const git = frozenGit ? 'VALID' : gitState(mountWork)
+    if (w.writer && !frozenGit) {
+      check(
+        git === (w.kind === 'copy' ? 'NONE' : 'VALID'),
+        'UNVERIFIABLE_ALLOCATION: WRITER_GIT_STATE_CHANGED: Writer Git state changed',
+      )
+    }
+    // R31 P1-02, R49 P1-05 & R50 P1-01: Revalidate persisted dependency stamps AND writer
+    // baseline/checkpoint AFTER asynchronous preparation (egress startup, profile projection,
+    // port allocation) and BEFORE `materializeDarwinDepLinks()` injects dependency symlinks into
+    // `mountWork`!
+    verifyReaderDepStamps()
+    if (!test && w.writer && w.kind !== 'preparing') {
+      verifyWorkspace(job)
     }
     const { plannedDepMounts, directVenvRoots } = planDepMounts(
       job,
@@ -900,22 +936,31 @@ export async function startDarwinBox(
       mountWork,
       effectiveDeps,
       git,
-      Boolean(job.verifyFrozenGit),
+      Boolean(frozenGit),
     )
     // Git metadata handling: always use Omen's read-only Git projection (`gitView` / `gitViewFromCommit`)
     // so neither Readers nor Writers can touch host `.git/config`, hooks, or refs.
     let gitEnvExtra: Record<string, string> = {}
     let projection
-    if (job.verifyFrozenGit) {
+    if (frozenGit) {
       projection = gitViewFromCommit({
-        ...job.verifyFrozenGit,
+        ...frozenGit,
         projectionRoot: dir(job.attempt),
       })
     } else if (git === 'VALID') {
       try {
         projection = gitView(w, dir(job.attempt))
-      } catch (err) {
-        if (w.writer) throw err
+      } catch (e) {
+        // R58 P1-04: ALWAYS propagate transient Git/FS projection errors for BOTH writers AND
+        // readers before applying the permanent broken-repository fallback!
+        if (isTransientGitSubprocessError(e)) {
+          if (isTransientFsError(e)) throw e
+          throw new OperationalFsError(
+            'Transient Git projection error: ' + (e instanceof Error ? e.message : String(e)),
+            'EIO',
+          )
+        }
+        if (w.writer) throw e
       }
     }
     if (!test && !w.writer && w.path === job.repo.path && job.facts?.envFingerprint) {
@@ -1116,6 +1161,8 @@ export async function startDarwinBox(
         })()
       : [nodeReal, join(dist, 'engine.js')]
 
+    // R31 P1-02: Revalidate reader dep stamps once more immediately before spawn after dependency materialization.
+    verifyReaderDepStamps()
     const proc = spawn(SANDBOX_EXEC, ['-p', profile, ...cmd], {
       cwd: effectiveWork,
       env,
@@ -1125,6 +1172,20 @@ export async function startDarwinBox(
     }) as ChildProcessWithoutNullStreams
     proc.once('close', cleanupAll)
     proc.once('error', cleanupAll)
+    // R56 P1-05: Wait for OS `'spawn'` (or `'error'` such as `EMFILE`/`ENFILE`) BEFORE returning
+    // `proc` so callers never dereference uninitialized streams or trigger unhandled `'error'`!
+    await new Promise<void>((resolve, reject) => {
+      const onErr = (e: unknown) => {
+        proc.off('spawn', onSpawn)
+        reject(e)
+      }
+      const onSpawn = () => {
+        proc.off('error', onErr)
+        resolve()
+      }
+      proc.once('error', onErr)
+      proc.once('spawn', onSpawn)
+    })
 
     return {
       process: proc,

@@ -70,7 +70,7 @@ test('host placement separates trust, generations, workspaces and all exclusive 
     assert.equal(layout(j, defaults).width, 1)
     assert.notEqual(layout(j, defaults).key, layout({ ...j, attempt: 'b' }, defaults).key)
   }
-  for (const maxMux of [{ agy: 2 }, { codex: 17 }, { opencode: 0 }])
+  for (const maxMux of [{ agy: 2 }, { codex: 65 }, { opencode: 0 }])
     assert.throws(() => config.parse({ ...initial(), admission: { maxMux } }))
 })
 test('128 logical slots pack by host, including incremental charging in one transaction', () => {

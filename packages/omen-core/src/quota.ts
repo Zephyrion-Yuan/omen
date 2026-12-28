@@ -48,6 +48,20 @@ async function readProbe(repo: Repo, e: Endpoint, args: string[], seed: Projecti
     process.platform === 'darwin'
       ? darwinAccountSpawn(repo, e, args, { seed, online: true, timeout: 25000 })
       : spawnBox(accountArgs(repo, e, args, { seed }), true, seed, 25000)
+  // R58 P1-02: Establish `'spawn'` (with immediate `'error'` listener) BEFORE accessing streams
+  // so `EMFILE`/`ENFILE` spawn failures never throw TypeError or leave an unhandled `'error'`!
+  await new Promise<void>((resolve, reject) => {
+    const onErr = (err: unknown) => {
+      child.off('spawn', onSpawn)
+      reject(err)
+    }
+    const onSpawn = () => {
+      child.off('error', onErr)
+      resolve()
+    }
+    child.once('error', onErr)
+    child.once('spawn', onSpawn)
+  })
   child.stderr.resume()
   const closed = new Promise<void>((resolve) => child.once('close', () => resolve()))
   const lines = createInterface({ input: child.stdout })

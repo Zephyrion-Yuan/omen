@@ -22,6 +22,7 @@ type Call = {
   quota?: Outcome['quota']
   cancelled?: boolean
   interrupting?: boolean
+  turnSubmitted?: boolean
 }
 // The sole stdout reader dispatches responses synchronously. In particular the
 // thread binding is installed before consuming notifications in the same chunk.
@@ -47,7 +48,12 @@ export class CodexMux {
     this.send({ id, method, params })
   }
   run(j: Job, emit: Call['emit'], started?: () => void): Promise<Outcome> {
-    check(!this.dead && !this.calls.has(j.attempt), 'Unavailable Codex channel')
+    // R47 P1-07: If a queued lane reaches the mux after protocol EOF, zero turn was submitted —
+    // return `prepareFailure` directly so reservations refund with zero uncertain billing!
+    if (this.dead) {
+      return Promise.resolve(prepareFailure('Codex channel closed before turn submission'))
+    }
+    check(!this.calls.has(j.attempt), 'Unavailable Codex channel')
     return new Promise((resolve) => {
       const c: Call = { j, emit, started, resolve, answer: '' }
       this.calls.set(j.attempt, c)
@@ -57,13 +63,14 @@ export class CodexMux {
           check(!x.error, 'Codex initialization failed')
           this.initialized = true
           this.send({ method: 'initialized', params: {} })
-          for (const call of this.calls.values()) this.begin(call)
+          for (const call of [...this.calls.values()]) this.begin(call)
         })
         void this.read()
       }
     })
   }
   private begin(c: Call) {
+    if (c.cancelled) return this.finish(c, prepareFailure('Cancelled before turn'))
     const { j } = c,
       e = j.endpoint
     // macOS Seatbelt cannot be nested (`sandbox_apply` fails EPERM when already confined).
@@ -85,7 +92,14 @@ export class CodexMux {
             : { config: buildReaderProfile() }),
       },
       (x) => {
-        if (x.error) return this.finish(c, classify(x.error))
+        // R45 P1-05 & R46 P1-05: Any cancellation or RPC error BEFORE `turn/start` is definitively
+        // pre-submission — return `prepareFailure` so reservations refund with zero billing/reconcile!
+        if (c.cancelled) return this.finish(c, prepareFailure('Cancelled before turn'))
+        if (x.error)
+          return this.finish(
+            c,
+            prepareFailure(Error(classify(x.error).reason ?? 'Codex session setup failed')),
+          )
         const r = x.result,
           sid = r?.thread?.id
         if (
@@ -105,8 +119,9 @@ export class CodexMux {
           return this.finish(c, prepareFailure(Error('Codex policy mismatch')))
         this.threads.set(sid, c)
         c.thread = sid
-        if (c.cancelled) return this.finish(c, { fault: 'task', reason: 'Cancelled before turn' })
+        if (c.cancelled) return this.finish(c, prepareFailure('Cancelled before turn'))
         c.started?.()
+        c.turnSubmitted = true
         this.rpc(
           'turn/start',
           {
@@ -134,6 +149,10 @@ export class CodexMux {
     const c = this.calls.get(attempt)
     if (!c) return
     c.cancelled = true
+    if (!c.turnSubmitted) {
+      this.finish(c, prepareFailure('Cancelled before turn'))
+      return
+    }
     if (!c.thread || !c.turn || c.interrupting) return
     c.interrupting = true
     this.rpc(
@@ -222,11 +241,16 @@ export class CodexMux {
     } catch {}
     this.dead = true
     this.fatal('Codex protocol closed')
-    for (const c of this.calls.values())
-      this.finish(c, {
-        fault: 'host_lost',
-        reason: 'Codex protocol closed',
-        uncertain: c.j.workspace.writer,
-      })
+    for (const c of [...this.calls.values()])
+      this.finish(
+        c,
+        !c.turnSubmitted
+          ? prepareFailure('Codex protocol closed before turn submission')
+          : {
+              fault: 'host_lost',
+              reason: 'Codex protocol closed',
+              uncertain: Boolean(c.j.workspace.writer || c.j.repo.network),
+            },
+      )
   }
 }

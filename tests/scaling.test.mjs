@@ -444,6 +444,13 @@ test('upgrade normalizes v1 tasks and counts open slots before accepting new wor
  UPDATE tasks SET data=json_set(data,'$.spec',json((SELECT spec FROM run_specs WHERE run=tasks.run)));
  DROP TABLE run_specs;
  DROP TRIGGER release_slot;
+ DROP TRIGGER IF EXISTS outbox_legacy_win_o_ins;
+ DROP TRIGGER IF EXISTS outbox_legacy_win_o_upd;
+ DROP TRIGGER IF EXISTS outbox_legacy_win_l_ins;
+ DROP TRIGGER IF EXISTS outbox_legacy_win_l_del;
+ DROP TRIGGER IF EXISTS outbox_dirty_win_upd;
+ DROP TRIGGER IF EXISTS outbox_dirty_win_del;
+ DROP INDEX IF EXISTS leases_by_bucket;
  DROP TABLE slot_counts;
  DELETE FROM leases WHERE bucket LIKE 'window:%';
  UPDATE leases SET k=bucket||'0';

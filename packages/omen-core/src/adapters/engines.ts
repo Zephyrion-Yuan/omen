@@ -200,6 +200,7 @@ export async function openCode(
   cwd = '/work',
   shared?: OpenCodeMux,
   signal?: AbortSignal,
+  started?: () => void,
 ): Promise<Outcome> {
   const headers = {
     authorization: 'Basic ' + Buffer.from('opencode:' + password).toString('base64'),
@@ -213,12 +214,15 @@ export async function openCode(
       super('OpenCode request rejected')
     }
   }
-  async function api(route: string, body?: unknown) {
+  async function api(route: string, body?: unknown, laneSignal?: AbortSignal) {
+    const reqSignal = laneSignal
+      ? AbortSignal.any([AbortSignal.timeout(15000), laneSignal])
+      : AbortSignal.timeout(15000)
     const resp = await fetch(base + '/api/' + route, {
       headers,
       method: body === undefined ? 'GET' : 'POST',
       body: body === undefined ? undefined : JSON.stringify(body),
-      signal: AbortSignal.timeout(15000),
+      signal: reqSignal,
       redirect: 'error',
     })
     if ((resp.status === 429 || resp.status === 503) && route.endsWith('/prompt')) {
@@ -232,24 +236,36 @@ export async function openCode(
   const e = j.endpoint
   const model = { providerID: e.provider, id: e.model, variant: e.effort }
   const permissions = rules(j.workspace.writer, directoryScopes(j))
-  const sid =
-    j.session || (await api('session', { location: { directory: cwd }, model, permissions })).id
-  check(sid, 'Missing session')
-  const path = 'session/' + encodeURIComponent(sid)
-  const cur = await api(path)
-  check(
-    cur.location?.directory === cwd &&
-      cur.model?.providerID === e.provider &&
-      cur.model?.id === e.model &&
-      (!e.effort || cur.model.variant === e.effort),
-    'OpenCode session mismatch',
-  )
-  const tail = cur.permissions?.slice(-permissions.length)
-  check(
-    tail && permissions.every((r, i) => Object.entries(r).every(([k, v]) => tail[i]?.[k] === v)),
-    'OpenCode permission mismatch',
-  )
-  const prior = new Set((await api(path + '/message')).map((m: Event) => m.id))
+  let sid: string
+  let path: string
+  let prior: Set<string>
+  try {
+    // R46 P1-06 & R47 P1-06: Session creation, inspection, permission checks, and initial message
+    // list all happen BEFORE `/prompt` is ever called; wire lane `signal` so pre-prompt
+    // cancellation aborts setup immediately instead of triggering the shared-host watchdog!
+    if (signal?.aborted) return prepareFailure('Cancelled before prompt')
+    sid =
+      j.session ||
+      (await api('session', { location: { directory: cwd }, model, permissions }, signal)).id
+    check(sid, 'Missing session')
+    path = 'session/' + encodeURIComponent(sid)
+    const cur = await api(path, undefined, signal)
+    check(
+      cur.location?.directory === cwd &&
+        cur.model?.providerID === e.provider &&
+        cur.model?.id === e.model &&
+        (!e.effort || cur.model.variant === e.effort),
+      'OpenCode session mismatch',
+    )
+    const tail = cur.permissions?.slice(-permissions.length)
+    check(
+      tail && permissions.every((r, i) => Object.entries(r).every(([k, v]) => tail[i]?.[k] === v)),
+      'OpenCode permission mismatch',
+    )
+    prior = new Set((await api(path + '/message', undefined, signal)).map((m: Event) => m.id))
+  } catch (errSetup) {
+    return prepareFailure(signal?.aborted ? 'Cancelled before prompt' : errSetup)
+  }
   const mux = shared ?? new OpenCodeMux(base, headers)
   const cancel = () => mux.cancel(j.attempt)
   let fault: ReturnType<typeof classify> | undefined,
@@ -259,41 +275,53 @@ export async function openCode(
   try {
     let resolve!: () => void
     const terminal = new Promise<void>((r) => (resolve = r))
-    await mux.subscribe(j.attempt, sid, (x) => {
-      if (x.type === 'omen.stream.closed') {
-        disconnected = true
-        resolve()
-        return
-      }
-      const d = x.data ?? x.properties ?? {}
-      emit(x)
-      if (x.type === 'permission.rejected' || x.type === 'session.permission.rejected') {
-        deniedOps++
-        cancel()
-        resolve()
-      }
-      if (
-        x.type === 'session.tool.failed' &&
-        [d.error, d.part?.state?.error, d.tool?.error, d].some(rejection)
+    try {
+      await mux.subscribe(
+        j.attempt,
+        sid,
+        (x) => {
+          if (x.type === 'omen.stream.closed') {
+            disconnected = true
+            resolve()
+            return
+          }
+          const d = x.data ?? x.properties ?? {}
+          emit(x)
+          if (x.type === 'permission.rejected' || x.type === 'session.permission.rejected') {
+            deniedOps++
+            cancel()
+            resolve()
+          }
+          if (
+            x.type === 'session.tool.failed' &&
+            [d.error, d.part?.state?.error, d.tool?.error, d].some(rejection)
+          )
+            deniedOps++
+          if (x.type === 'session.execution.failed') {
+            fault = classify(d.error || d)
+            resolve()
+          }
+          if (x.type === 'session.execution.interrupted') {
+            interrupted = true
+            resolve()
+          }
+          if (x.type === 'session.execution.succeeded') resolve()
+          if (x.type === 'permission.asked' || x.type === 'session.permission.asked') {
+            deniedOps++
+            cancel()
+            resolve()
+          }
+        },
+        signal,
       )
-        deniedOps++
-      if (x.type === 'session.execution.failed') {
-        fault = classify(d.error || d)
-        resolve()
-      }
-      if (x.type === 'session.execution.interrupted') {
-        interrupted = true
-        resolve()
-      }
-      if (x.type === 'session.execution.succeeded') resolve()
-      if (x.type === 'permission.asked' || x.type === 'session.permission.asked') {
-        deniedOps++
-        cancel()
-        resolve()
-      }
-    })
-    if (signal?.aborted) return { answer: '', fault: 'task', reason: 'Cancelled before prompt' }
+    } catch (e) {
+      // R45 P1-06: Initial event-stream subscription failed BEFORE prompt POST — return
+      // `prepareFailure` so reservations refund cleanly with zero provider charge or cost_review!
+      return prepareFailure(signal?.aborted ? 'Cancelled before prompt' : e)
+    }
+    if (signal?.aborted) return prepareFailure('Cancelled before prompt')
     signal?.addEventListener('abort', cancel, { once: true })
+    started?.()
     try {
       await api(path + '/prompt', { text: j.goal })
     } catch (e) {
@@ -307,7 +335,7 @@ export async function openCode(
       return {
         answer: '',
         fault: 'host_lost',
-        uncertain: j.workspace.writer,
+        uncertain: Boolean(j.workspace.writer || j.repo.network),
         reason: 'Lost OpenCode stream',
       }
     const msgs = await api(path + '/message')
@@ -465,16 +493,37 @@ export class Connection {
     }
     if (engine === 'opencode') {
       this.base = await new Promise<string>((resolve, reject) => {
-        const fail = () => reject(Error('OpenCode server unavailable'))
-        p.once('exit', fail)
-        p.once('error', fail)
+        let settled = false
+        const cleanup = () => {
+          clearTimeout(startTimer)
+          p.off('exit', fail)
+          p.off('error', fail)
+          p.stdout.off('data', parse)
+          p.stderr.off('data', parse)
+        }
+        const fail = (reason = 'OpenCode server unavailable') => {
+          if (settled) return
+          settled = true
+          cleanup()
+          reject(Error(reason))
+        }
+        // R48 P1-10: Bound OpenCode startup wait so a wedged server cannot hang forever!
+        const startTimer = setTimeout(() => {
+          try {
+            p.kill('SIGKILL')
+          } catch {}
+          fail('OpenCode startup timed out')
+        }, 30000)
+        startTimer.unref?.()
+        p.once('exit', () => fail())
+        p.once('error', () => fail())
         let text = ''
         const parse = (b: Buffer) => {
           text = (text + b.toString()).slice(-2048)
           const m = text.match(/server listening on (http:\/\/127\.0\.0\.1:\d+)(?=\s)/)
-          if (m) {
-            p.stdout.off('data', parse)
-            p.stderr.off('data', parse)
+          if (m && !settled) {
+            settled = true
+            cleanup()
             p.stdout.resume()
             resolve(m[1])
           }
@@ -504,20 +553,44 @@ export class Connection {
     if (warm) check(this.contract === contract, 'Mixed engine domains')
     else this.contract = contract
     try {
-      await (this.starting ??= this.start(j))
+      const starting = (this.starting ??= this.start(j))
+      starting.catch(() => {})
+      if (signal) {
+        // R48 P1-10: Race lane cancellation against shared engine startup so cancelling a lane
+        // waiting on OpenCode server startup immediately returns `prepareFailure` without killing
+        // the shared host or generating uncertain `host_lost` charges!
+        let onAbort: (() => void) | undefined
+        try {
+          await Promise.race([
+            starting,
+            new Promise<never>((_, reject) => {
+              if (signal.aborted) {
+                reject(Error('Cancelled before start'))
+                return
+              }
+              onAbort = () => reject(Error('Cancelled before start'))
+              signal.addEventListener('abort', onAbort, { once: true })
+            }),
+          ])
+        } finally {
+          if (onAbort) signal.removeEventListener('abort', onAbort)
+        }
+      } else {
+        await starting
+      }
     } catch (e) {
-      this.fatal('Engine unavailable')
-      return prepareFailure(e)
+      if (!signal?.aborted) this.fatal('Engine unavailable')
+      return prepareFailure(signal?.aborted ? 'Cancelled before start' : e)
     }
-    if (signal?.aborted) return { answer: '', fault: 'task', reason: 'Cancelled before start' }
+    if (signal?.aborted) return prepareFailure('Cancelled before start')
     const cancel = () => this.codex?.cancel(j.attempt)
     signal?.addEventListener('abort', cancel, { once: true })
     try {
-      if (!this.codex) started?.()
+      if (!this.codex && !this.open) started?.()
       const out = this.codex
         ? await this.codex.run(j, emit, started)
         : this.open
-          ? await openCode(j, emit, this.base!, this.password, this.cwd, this.open, signal)
+          ? await openCode(j, emit, this.base!, this.password, this.cwd, this.open, signal, started)
           : await agy(this.child!, j, emit)
       return { ...out, warm }
     } finally {

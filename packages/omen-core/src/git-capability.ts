@@ -2,6 +2,12 @@ import { execFileSync, spawnSync } from 'node:child_process'
 import { lstatSync, realpathSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { check } from './paths.js'
+// Keep zero external package dependencies: transitively imported inside `engine.js` sandbox.
+import {
+  isTransientFsError,
+  isTransientGitSubprocessError,
+  OperationalFsError,
+} from './fs-errors.js'
 export const gitEnv = () => ({
   PATH: process.env.PATH,
   GIT_CONFIG_NOSYSTEM: '1',
@@ -9,29 +15,60 @@ export const gitEnv = () => ({
   GIT_OPTIONAL_LOCKS: '0',
 })
 export function git(root: string, ...args: string[]) {
-  return execFileSync(
-    'git',
-    ['-C', root, '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', ...args],
-    {
-      encoding: 'utf8',
-      maxBuffer: 32 * 1024 * 1024,
-      timeout: 30000,
-      env: gitEnv(),
-      stdio: ['ignore', 'pipe', 'pipe'],
-    },
-  )
+  try {
+    return execFileSync(
+      'git',
+      ['-C', root, '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', ...args],
+      {
+        encoding: 'utf8',
+        maxBuffer: 32 * 1024 * 1024,
+        timeout: 30000,
+        env: gitEnv(),
+        stdio: ['ignore', 'pipe', 'pipe'],
+      },
+    )
+  } catch (e: any) {
+    // R58 P1-03: Normalize transient Git subprocess I/O errors (`Input/output error`, `EMFILE`,
+    // etc.) into `OperationalFsError` right at the subprocess boundary so workers & callers retry
+    // cleanly while preserving deterministic failures (`spawnSync ENOBUFS`, non-I/O Git errors)!
+    if (isTransientGitSubprocessError(e)) {
+      if (isTransientFsError(e)) throw e
+      throw new OperationalFsError(
+        'Transient Git subprocess error (' +
+          args.slice(0, 3).join(' ') +
+          '): ' +
+          (e?.message ?? String(e)),
+        e?.code ?? 'EIO',
+      )
+    }
+    throw e
+  }
 }
 export function gitRaw(root: string, ...args: string[]): Buffer {
-  return execFileSync(
-    'git',
-    ['-C', root, '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', ...args],
-    {
-      maxBuffer: 32 * 1024 * 1024,
-      timeout: 30000,
-      env: gitEnv(),
-      stdio: ['ignore', 'pipe', 'pipe'],
-    },
-  )
+  try {
+    return execFileSync(
+      'git',
+      ['-C', root, '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', ...args],
+      {
+        maxBuffer: 32 * 1024 * 1024,
+        timeout: 30000,
+        env: gitEnv(),
+        stdio: ['ignore', 'pipe', 'pipe'],
+      },
+    )
+  } catch (e: any) {
+    if (isTransientGitSubprocessError(e)) {
+      if (isTransientFsError(e)) throw e
+      throw new OperationalFsError(
+        'Transient Git subprocess error (' +
+          args.slice(0, 3).join(' ') +
+          '): ' +
+          (e?.message ?? String(e)),
+        e?.code ?? 'EIO',
+      )
+    }
+    throw e
+  }
 }
 const strictUtf8Decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
 export function decodeStrictUtf8Path(raw: Buffer): string {
@@ -68,10 +105,67 @@ export function splitRawNulBuffers(buf: Buffer): Buffer[] {
 export function decodeStrictUtf8Records(buf: Buffer): string[] {
   return splitRawNulBuffers(buf).map(decodeStrictUtf8Path)
 }
+// R53 P2-08: Yielding strict UTF-8 validation/decoding for large NUL-delimited Git output buffers
+// so multi-megabyte staged diffs or file lists never block the scheduler event loop!
+export async function validateStrictUtf8RecordsAsync(buf: Buffer): Promise<void> {
+  let start = 0
+  let records = 0
+  let bytesSinceYield = 0
+  while (start < buf.length) {
+    const nul = buf.indexOf(0, start)
+    const end = nul === -1 ? buf.length : nul
+    if (end > start) {
+      const rec = buf.subarray(start, end)
+      decodeStrictUtf8Path(rec)
+      bytesSinceYield += rec.length
+      if (++records >= 128 || bytesSinceYield >= 128 * 1024) {
+        records = 0
+        bytesSinceYield = 0
+        await new Promise<void>((r) => setImmediate(r))
+      }
+    }
+    start = nul === -1 ? buf.length : nul + 1
+  }
+}
+export async function decodeStrictUtf8RecordsAsync(buf: Buffer): Promise<string[]> {
+  const out: string[] = []
+  let start = 0
+  let records = 0
+  let bytesSinceYield = 0
+  while (start < buf.length) {
+    const nul = buf.indexOf(0, start)
+    const end = nul === -1 ? buf.length : nul
+    if (end > start) {
+      const rec = buf.subarray(start, end)
+      out.push(decodeStrictUtf8Path(rec))
+      bytesSinceYield += rec.length
+      if (++records >= 128 || bytesSinceYield >= 128 * 1024) {
+        records = 0
+        bytesSinceYield = 0
+        await new Promise<void>((r) => setImmediate(r))
+      }
+    }
+    start = nul === -1 ? buf.length : nul + 1
+  }
+  return out
+}
 export type GitState = 'NONE' | 'VALID' | 'UNBORN' | 'BROKEN'
 export function gitState(root: string): GitState {
-  const meta = lstatSync(join(root, '.git'), { throwIfNoEntry: false })
-  if (!meta) return 'NONE'
+  // R40 P2-08: Propagate transient operational FS/spawn errors (`EAGAIN`, `EMFILE`, `EIO`,
+  // `ETIMEDOUT`, etc.) as `OperationalFsError` instead of collapsing them into permanent `BROKEN`!
+  let meta
+  try {
+    meta = lstatSync(join(root, '.git'))
+  } catch (e: any) {
+    if (e?.code === 'ENOENT' || e?.code === 'ENOTDIR') return 'NONE'
+    if (isTransientFsError(e)) {
+      throw new OperationalFsError(
+        'Transient error probing .git in ' + root + ': ' + (e?.message ?? String(e)),
+        e?.code,
+      )
+    }
+    return 'BROKEN'
+  }
   if (!meta.isFile() && !meta.isDirectory()) return 'BROKEN'
   try {
     if (realpathSync(git(root, 'rev-parse', '--show-toplevel').trim()) !== realpathSync(root))
@@ -79,17 +173,36 @@ export function gitState(root: string): GitState {
     try {
       git(root, 'rev-parse', '--verify', 'HEAD^{commit}')
       return 'VALID'
-    } catch {
+    } catch (e: any) {
+      if (isTransientGitSubprocessError(e)) {
+        throw new OperationalFsError(
+          'Transient error probing Git HEAD in ' + root + ': ' + (e?.message ?? String(e)),
+          e?.code ?? 'EIO',
+        )
+      }
       const ref = git(root, 'symbolic-ref', '-q', 'HEAD').trim()
       if (!ref.startsWith('refs/heads/')) return 'BROKEN'
       try {
         git(root, 'show-ref', '--verify', '--quiet', ref)
-      } catch (e: any) {
-        if (e.status === 1 && !git(root, 'rev-list', '--all', '--max-count=1').trim())
+      } catch (e2: any) {
+        if (isTransientGitSubprocessError(e2)) {
+          throw new OperationalFsError(
+            'Transient error probing Git ref in ' + root + ': ' + (e2?.message ?? String(e2)),
+            e2?.code ?? 'EIO',
+          )
+        }
+        if (e2.status === 1 && !git(root, 'rev-list', '--all', '--max-count=1').trim())
           return 'UNBORN'
       }
     }
-  } catch {}
+  } catch (e: any) {
+    if (isTransientGitSubprocessError(e)) {
+      throw new OperationalFsError(
+        'Transient error inspecting Git state in ' + root + ': ' + (e?.message ?? String(e)),
+        e?.code ?? 'EIO',
+      )
+    }
+  }
   return 'BROKEN'
 }
 export function writerKind(root: string) {

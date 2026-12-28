@@ -1,7 +1,10 @@
 import {
   accessSync,
+  closeSync,
   constants,
   existsSync,
+  fstatSync,
+  openSync,
   realpathSync,
   lstatSync,
   readlinkSync,
@@ -16,7 +19,11 @@ import { fileURLToPath } from 'node:url'
 import { spawn, spawnSync } from 'node:child_process'
 import { createInterface } from 'node:readline'
 import { childEnv, terminal } from './network.js'
+import { registerVerifierPid, unregisterVerifierPid } from './resources.js'
 import {
+  isTransientFsError,
+  isTransientGitSubprocessError,
+  OperationalFsError,
   profileHome,
   projectProfile,
   type Projection,
@@ -35,6 +42,9 @@ import {
   gitView,
   gitViewFromCommit,
   gitState,
+  statStamp,
+  verifyFrozenReaderViewBinding,
+  verifyWorkspace,
   type AncestorKind,
 } from './work.js'
 import { loadValidatedCopyManifest, readDirStrictUtf8Sync } from './copy.js'
@@ -50,7 +60,6 @@ import { projectTools } from './toolchain.js'
 import { toolRoot, inside } from './project.js'
 import { computeEnvFingerprint, detectDeps, detectToolDirs, resolveFacts } from './facts.js'
 import { homedir } from 'node:os'
-import { once } from 'node:events'
 import { finished } from 'node:stream/promises'
 import { startDarwinBox } from './sandbox-darwin.js'
 import type { Engine, Job, Outcome } from './types.js'
@@ -253,10 +262,29 @@ export async function startBox(job: Job, test: boolean, signal: AbortSignal): Pr
       seed,
       egress ? { egressSocket: egress.socketPath, localPorts: egress.spec.localPorts } : undefined,
     )
+    // R49 P1-05: Revalidate writer baseline/checkpoint AFTER all asynchronous sandbox preparation
+    // (egress startup, profile projection, Git projection) right before spawning!
+    if (!test && job.workspace.writer && job.workspace.kind !== 'preparing') {
+      verifyWorkspace(job)
+    }
     // Task sandboxes ALWAYS run with kernel --unshare-net and clean env (never host proxies).
     const gen = seed?.generation ?? 'offline'
     const proc = spawnBox(args, false, seed, undefined, signal)
     seed = undefined
+    // R56 P1-05: Wait for OS `'spawn'` (or `'error'` such as `EMFILE`/`ENFILE`) BEFORE returning
+    // `proc` so callers never dereference uninitialized streams or trigger unhandled `'error'`!
+    await new Promise<void>((resolve, reject) => {
+      const onErr = (e: unknown) => {
+        proc.off('spawn', onSpawn)
+        reject(e)
+      }
+      const onSpawn = () => {
+        proc.off('error', onErr)
+        resolve()
+      }
+      proc.once('error', onErr)
+      proc.once('spawn', onSpawn)
+    })
     return {
       process: proc,
       generation: gen,
@@ -280,6 +308,8 @@ export interface CandidatePathPolicy {
 export interface SafeDepMountPlan {
   mounts: { src: string; target: string; venvRoot?: string }[]
   allowCacheOverlay: Record<string, boolean>
+  inspectedPaths: string[]
+  inspectedStamps: { path: string; stamp: string }[]
 }
 const DEP_CACHE_SUBDIRS = ['.cache', '.vite'] as const
 const MAX_SAFE_DEP_SIBLING_MOUNTS = 256
@@ -315,6 +345,7 @@ export function resolveSafeDepMounts(
   mountWork: string,
   effectiveDeps: string[],
   policyOrTracked: CandidatePathPolicy | Set<string>,
+  opts?: { onAfterReadDir?: (dirSrc: string, relPrefix: string, names: string[]) => void },
 ): SafeDepMountPlan {
   const policy = normalizePathPolicy(policyOrTracked)
   const protectedPaths = new Set<string>([...policy.candidateTracked, ...policy.deletedPaths])
@@ -328,15 +359,36 @@ export function resolveSafeDepMounts(
   }
   const hasProtectedDescendant = (prefix: string) => protectedAncestors.has(prefix)
   const mounts: { src: string; target: string; venvRoot?: string }[] = []
+  const inspectedStampsMap = new Map<string, string>()
+  const recordPreStamp = (p: string) => {
+    if (!inspectedStampsMap.has(p)) inspectedStampsMap.set(p, statStamp(p))
+  }
   const mountAncCache = new Map<string, AncestorKind>()
+
+  const isHostDepDisplacement = (e: any): boolean =>
+    e?.code === 'ENOENT' || e?.code === 'ENOTDIR'
 
   for (const rawDep of effectiveDeps) {
     const d = rawDep.replace(/\/+$/, '')
     if (!d) continue
     const src = join(repoPath, d)
+    recordPreStamp(src)
     if (!existsSync(src)) continue
+    let srcReal: string
+    try {
+      srcReal = realpathSync(src)
+    } catch (e: any) {
+      if (isHostDepDisplacement(e)) {
+        throw Error(
+          'ENV_FINGERPRINT_CHANGED: host dependency root "' +
+            d +
+            '" displaced concurrently during planning',
+        )
+      }
+      throw e
+    }
     check(
-      realpathSync(src) === src && inside(repoPath, src) && !['.git', '.', '..'].includes(d),
+      srcReal === src && inside(repoPath, src) && !['.git', '.', '..'].includes(d),
       'Dependency root changed',
     )
     // B6 & P1-05: Check ancestor boundary of `d` in `mountWork` BEFORE `lstatSync(dest)`
@@ -378,7 +430,19 @@ export function resolveSafeDepMounts(
 
     // Overlap inside `d/` (tracked candidate files OR deleted baseline paths):
     // NEVER mount whole `src` over `/work/<d>`! Recursively select only safe disjoint siblings.
-    const srcSt = lstatSync(src)
+    let srcSt
+    try {
+      srcSt = lstatSync(src)
+    } catch (e: any) {
+      if (isHostDepDisplacement(e)) {
+        throw Error(
+          'ENV_FINGERPRINT_CHANGED: host dependency root "' +
+            d +
+            '" displaced concurrently during planning',
+        )
+      }
+      throw e
+    }
     if (!srcSt.isDirectory() || srcSt.isSymbolicLink()) {
       throw Error(
         'VERIFY_DEPENDENCY_COLLISION: host dependency "' +
@@ -388,6 +452,7 @@ export function resolveSafeDepMounts(
     }
     const siblingMounts: { src: string; target: string }[] = []
     const mergeDir = (dirSrc: string, relPrefix: string, depth: number) => {
+      recordPreStamp(dirSrc)
       if (depth > MAX_SAFE_DEP_MERGE_DEPTH) {
         throw Error(
           'VERIFY_DEPENDENCY_COLLISION: host dependency "' +
@@ -399,7 +464,17 @@ export function resolveSafeDepMounts(
       let names: string[]
       try {
         names = readDirStrictUtf8Sync(dirSrc)
-      } catch (e) {
+      } catch (e: any) {
+        if (isHostDepDisplacement(e)) {
+          throw Error(
+            'ENV_FINGERPRINT_CHANGED: host dependency directory "' +
+              relPrefix +
+              '" displaced concurrently during planning',
+          )
+        }
+        // R37 P2-10: Preserve transient FS errors (`EMFILE`/`EIO`) unchanged so the scheduler
+        // retries instead of wrapping them into terminal `MOUNT_PREPARE_FAILED`!
+        if (isTransientFsError(e)) throw e
         throw Error(
           'MOUNT_PREPARE_FAILED: failed to enumerate host dependency directory "' +
             relPrefix +
@@ -407,10 +482,23 @@ export function resolveSafeDepMounts(
             err(e),
         )
       }
+      opts?.onAfterReadDir?.(dirSrc, relPrefix, names)
       for (const name of names) {
         const rel = relPrefix + '/' + name
         const entSrc = join(dirSrc, name)
-        const entSt = lstatSync(entSrc)
+        let entSt
+        try {
+          entSt = lstatSync(entSrc)
+        } catch (e: any) {
+          if (isHostDepDisplacement(e)) {
+            throw Error(
+              'ENV_FINGERPRINT_CHANGED: host dependency entry "' +
+                rel +
+                '" displaced concurrently during planning',
+            )
+          }
+          throw e
+        }
         if (policy.candidateTracked.has(rel)) {
           // Tracked candidate entry in `/work/<rel>` takes strict precedence over host copy!
           continue
@@ -490,6 +578,8 @@ export function resolveSafeDepMounts(
     Boolean(lstatSync(hostModRoot, { throwIfNoEntry: false })?.isDirectory())
   for (const name of DEP_CACHE_SUBDIRS) {
     const cacheRel = 'node_modules/' + name
+    const cacheFull = join(hostModRoot, name)
+    if (hostModIsDir) recordPreStamp(cacheFull)
     const hasProtectedInCache =
       protectedPaths.has(cacheRel) || hasProtectedDescendant(cacheRel)
     const mountedSubdir =
@@ -498,9 +588,70 @@ export function resolveSafeDepMounts(
       hostModIsDir &&
       !hasProtectedInCache &&
       mountedSubdir &&
-      Boolean(lstatSync(join(hostModRoot, name), { throwIfNoEntry: false })?.isDirectory())
+      Boolean(lstatSync(cacheFull, { throwIfNoEntry: false })?.isDirectory())
   }
-  return { mounts, allowCacheOverlay }
+  const inspectedStamps = [...inspectedStampsMap.entries()].map(([path, stamp]) => ({
+    path,
+    stamp,
+  }))
+  return {
+    mounts,
+    allowCacheOverlay,
+    inspectedPaths: [...inspectedStampsMap.keys()],
+    inspectedStamps,
+  }
+}
+
+// R32 P1-02 & R36 P2-18: Shared 3-pass frozen reader-view dependency planner (used directly by
+// `snapshot-worker.ts` and deterministically testable with `onAfterReadDir` barriers!).
+export function planFrozenReaderViewDeps(
+  repoPath: string,
+  viewPath: string,
+  effectiveDeps: string[],
+  depPolicy: { candidateTracked: string[]; baselineTracked: string[]; deletedPaths: string[] },
+  opts?: { onAfterReadDir?: (dirSrc: string, relPrefix: string, names: string[]) => void },
+): {
+  depMounts: { src: string; target: string; venvRoot?: string }[]
+  depCacheOverlays: Record<string, boolean>
+  depStamps: { path: string; stamp: string }[]
+} {
+  let depMounts: { src: string; target: string; venvRoot?: string }[] = []
+  let depCacheOverlays: Record<string, boolean> = {}
+  let depStamps: { path: string; stamp: string }[] = []
+  let settled = false
+  let lastDriftReason =
+    'ENV_FINGERPRINT_CHANGED: host dependency directory changed concurrently during planning'
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const plan = resolveSafeDepMounts(
+        repoPath,
+        viewPath,
+        effectiveDeps,
+        {
+          candidateTracked: new Set(depPolicy.candidateTracked),
+          baselineTracked: new Set(depPolicy.baselineTracked),
+          deletedPaths: new Set(depPolicy.deletedPaths),
+        },
+        opts,
+      )
+      if (plan.inspectedStamps.every((s) => statStamp(s.path) === s.stamp)) {
+        depMounts = plan.mounts
+        depCacheOverlays = plan.allowCacheOverlay
+        depStamps = plan.inspectedStamps
+        settled = true
+        break
+      }
+    } catch (e) {
+      const msg = err(e)
+      if (msg.includes('ENV_FINGERPRINT_CHANGED')) {
+        lastDriftReason = msg
+        continue
+      }
+      throw e
+    }
+  }
+  check(settled, lastDriftReason)
+  return { depMounts, depCacheOverlays, depStamps }
 }
 
 // P1-01 & P1-02: Build an isolated in-memory `--tmpfs /work/<d>` overlay combining candidate files
@@ -630,6 +781,10 @@ export function planDepMounts(
   if (test && job.verifyDepMounts) {
     plannedDepMounts = job.verifyDepMounts
     depCacheOverlays = job.verifyDepCacheOverlays ?? {}
+  } else if (!test && !w.writer && job.readerView?.depMounts) {
+    plannedDepMounts = job.readerView.depMounts
+    depCacheOverlays = job.readerView.depCacheOverlays ?? {}
+    useOverlayForMergedDeps = true
   } else if (isLinkedGitWorkspace) {
     const candidateTracked = new Set<string>()
     const baselineTracked = new Set<string>()
@@ -685,6 +840,11 @@ export function planDepMounts(
           }
         }
       } catch (e) {
+        // R56 P1-06: Preserve transient FS/Git errors instead of wrapping in `MOUNT_PREPARE_FAILED`!
+        if (isTransientGitSubprocessError(e)) {
+          if (isTransientFsError(e)) throw e
+          throw new OperationalFsError('Transient Git error enumerating dep "' + clean + '": ' + err(e), 'EIO')
+        }
         throw Error(
           'MOUNT_PREPARE_FAILED: failed to enumerate tracked paths under dependency "' +
             clean +
@@ -735,7 +895,17 @@ export function planDepMounts(
             timeout: 15000,
           },
         )
+        if (ignRes.error && isTransientGitSubprocessError(ignRes.error)) {
+          throw ignRes.error
+        }
         if (ignRes.signal || (ignRes.status !== 0 && ignRes.status !== 1)) {
+          const ignErr = Object.assign(Error('git check-ignore failed'), { stderr: ignRes.stderr })
+          if (isTransientGitSubprocessError(ignErr)) {
+            throw new OperationalFsError(
+              'Transient git check-ignore error: ' + String(ignRes.stderr ?? ''),
+              'EIO',
+            )
+          }
           throw Error(
             'MOUNT_PREPARE_FAILED: git check-ignore failed while filtering writer dependency mounts',
           )
@@ -766,6 +936,10 @@ export function planDepMounts(
       try {
         manifestEntries = loadValidatedCopyManifest(mountWork, job.repo.path, w)
       } catch (e) {
+        if (isTransientGitSubprocessError(e)) {
+          if (isTransientFsError(e)) throw e
+          throw new OperationalFsError('Transient error loading copy manifest: ' + err(e), 'EIO')
+        }
         throw Error('MOUNT_PREPARE_FAILED: invalid or corrupt copy manifest: ' + err(e))
       }
       const collectCopyPaths = (relPrefix: string) => {
@@ -788,6 +962,7 @@ export function planDepMounts(
         try {
           collectCopyPaths(clean)
         } catch (e) {
+          if (isTransientFsError(e)) throw e
           throw Error(
             'MOUNT_PREPARE_FAILED: failed to enumerate copy paths under dependency "' +
               clean +
@@ -902,7 +1077,19 @@ export function sandbox(job: Job, test = false, seed?: Projection, egress?: Egre
   const args = namespace(false)
   args.push(...tools, ...projectTools(job.repo.path))
   const isolatedVerifyWork = test && job.verifyWorkDir ? job.verifyWorkDir : undefined
-  const frozenGit = test && job.verifyFrozenGit ? job.verifyFrozenGit : undefined
+  if (!test && !w.writer && job.expectedWriter) {
+    verifyFrozenReaderViewBinding(job, false)
+    if (job.readerView?.depStamps?.length) {
+      check(
+        job.readerView.depStamps.every((s) => statStamp(s.path) === s.stamp),
+        'ENV_FINGERPRINT_CHANGED: host dependency directory changed before sandbox launch',
+      )
+    }
+  }
+  const frozenReaderWork = !test && !w.writer && job.readerView ? job.readerView.path : undefined
+  const frozenGit =
+    (test && job.verifyFrozenGit ? job.verifyFrozenGit : undefined) ??
+    (!test && !w.writer && job.readerView?.frozenGit ? job.readerView.frozenGit : undefined)
   if (isolatedVerifyWork) {
     const vSt = lstatSync(isolatedVerifyWork, { throwIfNoEntry: false })
     check(
@@ -910,11 +1097,14 @@ export function sandbox(job: Job, test = false, seed?: Projection, egress?: Egre
       'Invalid isolated verification workdir',
     )
   }
-  const mountWork = isolatedVerifyWork ?? w.path
-  const meta = frozenGit ? undefined : lstatSync(join(w.path, '.git'), { throwIfNoEntry: false })
-  const git = frozenGit ? 'VALID' : gitState(w.path)
+  const mountWork = isolatedVerifyWork ?? frozenReaderWork ?? w.path
+  const meta = frozenGit ? undefined : lstatSync(join(mountWork, '.git'), { throwIfNoEntry: false })
+  const git = frozenGit ? 'VALID' : gitState(mountWork)
   if (w.writer && !frozenGit)
-    check(git === (w.kind === 'copy' ? 'NONE' : 'VALID'), 'Writer Git state changed')
+    check(
+      git === (w.kind === 'copy' ? 'NONE' : 'VALID'),
+      'UNVERIFIABLE_ALLOCATION: WRITER_GIT_STATE_CHANGED: Writer Git state changed',
+    )
 
   // P0-01, P0-02, P1-01, P1-02 & P1-05: Plan dependency mounts BEFORE mounting `/work` so Readers
   // never hit `EROFS` trying to create mount-points inside `--ro-bind /work`, Copy Readers never
@@ -1105,6 +1295,14 @@ export function sandbox(job: Job, test = false, seed?: Projection, egress?: Egre
               gitRaw(w.path, 'ls-files', '-z', '--', 'node_modules/' + name),
             ).length > 0
         } catch (e) {
+          // R57 P1-03: Preserve transient FS/Git subprocess errors instead of wrapping in `MOUNT_PREPARE_FAILED`!
+          if (isTransientGitSubprocessError(e)) {
+            if (isTransientFsError(e)) throw e
+            throw new OperationalFsError(
+              'Transient Git error inspecting tracked files under node_modules/' + name + ': ' + err(e),
+              'EIO',
+            )
+          }
           throw Error(
             'MOUNT_PREPARE_FAILED: failed to inspect tracked files under node_modules/' +
               name +
@@ -1132,6 +1330,13 @@ export function sandbox(job: Job, test = false, seed?: Projection, egress?: Egre
     try {
       projection = gitView(w, dir(job.attempt))
     } catch (e) {
+      // R58 P1-04: ALWAYS propagate transient Git/FS projection errors for BOTH writers AND readers
+      // before applying the permanent broken-repository fallback so a shared reader host never
+      // launches without its mounted Git projection!
+      if (isTransientGitSubprocessError(e)) {
+        if (isTransientFsError(e)) throw e
+        throw new OperationalFsError('Transient Git projection error: ' + err(e), 'EIO')
+      }
       if (w.writer) throw e
     } // A broken object graph must not expose host metadata.
   }
@@ -1219,7 +1424,47 @@ export function sandbox(job: Job, test = false, seed?: Projection, egress?: Egre
     '/opt/omen-bin/node',
     '/opt/omen/engine.js',
   )
+  // Revalidate persisted reader dep stamps immediately before returning launch args so
+  // dependency changes occurring during Git projection or arg assembly enter environment_changed.
+  if (!test && !w.writer && job.expectedWriter && job.readerView?.depStamps?.length) {
+    check(
+      job.readerView.depStamps.every((s) => statStamp(s.path) === s.stamp),
+      'ENV_FINGERPRINT_CHANGED: host dependency directory changed before sandbox launch',
+    )
+  }
   return args
+}
+
+// R49 P1-10: Nonblocking append-mode log opener (`O_NONBLOCK | O_NOFOLLOW` + `fstatSync().isFile()`)
+// so an existing FIFO or special file at `events`/`verify`/`stderr`/`host-stderr` never blocks open!
+export function openAppendLogStreamNonBlocking(p: string): {
+  stream?: WriteStream
+  failed: boolean
+} {
+  let fd = -1
+  try {
+    fd = openSync(
+      p,
+      constants.O_WRONLY |
+        constants.O_CREAT |
+        constants.O_APPEND |
+        constants.O_NOFOLLOW |
+        (constants.O_NONBLOCK ?? 0),
+      0o600,
+    )
+    if (!fstatSync(fd).isFile()) {
+      closeSync(fd)
+      return { failed: true }
+    }
+    return { stream: createWriteStream('', { fd, autoClose: true }), failed: false }
+  } catch {
+    if (fd !== -1) {
+      try {
+        closeSync(fd)
+      } catch {}
+    }
+    return { failed: true }
+  }
 }
 
 export async function execute(
@@ -1236,12 +1481,46 @@ export async function execute(
     box = await startBox(job, test, signal)
   } catch (e) {
     if (test) throw e
+    const msg = err(e)
+    // R31 P1-01 & R55 P1-03: Pre-launch dependency/environment drift OR transient FS error
+    // (`EIO`/`EMFILE`) during `startBox()` (including post-async writer `verifyWorkspace()`) is
+    // proven-unstarted and MUST enter the recoverable `environment_changed` retry path instead of
+    // permanent `prepareFailure`!
+    if (msg.includes('ENV_FINGERPRINT_CHANGED')) {
+      return { answer: '', fault: 'environment_changed', uncertain: false, reason: msg }
+    }
+    if (isTransientGitSubprocessError(e)) {
+      return {
+        answer: '',
+        fault: 'environment_changed',
+        uncertain: false,
+        reason: 'TRANSIENT_PREPARE_FS_ERROR: ' + msg,
+      }
+    }
     return prepareFailure(e)
   }
   const child = box.process
-  const log = createWriteStream(join(out, test ? 'verify' : 'events'), { flags: 'a', mode: 0o600 })
-  const stderr = createWriteStream(join(out, 'stderr'), { flags: 'a', mode: 0o600 })
-  child.stderr.pipe(stderr)
+  if (test && child.pid) registerVerifierPid(job.attempt, child.pid)
+  const logOpen = openAppendLogStreamNonBlocking(join(out, test ? 'verify' : 'events'))
+  const log = logOpen.stream
+  let logFailed = logOpen.failed
+  log?.on('error', () => {
+    logFailed = true
+  })
+  const stderrOpen = openAppendLogStreamNonBlocking(join(out, 'stderr'))
+  const stderr = stderrOpen.stream
+  child.stderr.on('error', () => {})
+  if (stderr) {
+    stderr.on('error', () => {
+      try {
+        child.stderr.unpipe(stderr)
+      } catch {}
+      child.stderr.resume()
+    })
+    child.stderr.pipe(stderr)
+  } else {
+    child.stderr.resume()
+  }
   child.stdin.on('error', () => {})
   let dispatched = false
   if (test) child.stdin.end()
@@ -1261,6 +1540,11 @@ export async function execute(
     firstEventAt: number | undefined,
     firstTextAt: number | undefined
   const tDispatch = Date.now()
+  const notifyArchived = (resumable: boolean, warning?: string) => {
+    try {
+      onArchived?.(resumable, warning)
+    } catch {}
+  }
   const finalizeArchive = async (resumable: boolean, warning?: string) => {
     if (archiveFinalized) return
     archiveFinalized = true
@@ -1270,7 +1554,7 @@ export async function execute(
         await finished(archiveStream)
         if (!archiveFailed && resumable && archiveSize > 0) {
           await rename(tempArchive, join(out, 'native-session'))
-          onArchived?.(true)
+          notifyArchived(true)
           return
         }
         await unlink(tempArchive).catch(() => {})
@@ -1278,7 +1562,7 @@ export async function execute(
         await unlink(tempArchive).catch(() => {})
       }
     }
-    onArchived?.(false, warning ?? 'Session archive unavailable')
+    notifyArchived(false, warning ?? 'Session archive unavailable')
   }
   const collect = (async () => {
     for await (const line of createInterface({ input: child.stdout, crlfDelay: Infinity })) {
@@ -1287,7 +1571,7 @@ export async function execute(
         throw Error('Output limit')
       }
       if (test) {
-        log.write(line + '\n')
+        if (!logFailed && log) log.write(line + '\n')
         continue
       }
       const x = JSON.parse(line)
@@ -1300,7 +1584,9 @@ export async function execute(
       if (x.drain || x.archiving) continue
       if (x.started) {
         startedAt = Date.now()
-        ready?.()
+        try {
+          ready?.()
+        } catch {}
         continue
       }
       if (typeof x.archive === 'string') {
@@ -1328,12 +1614,31 @@ export async function execute(
         const now = Date.now()
         if (firstEventAt === undefined) firstEventAt = now
         if (firstTextAt === undefined && isModelTextEvent(x.event)) firstTextAt = now
-        observe(x.event)
+        try {
+          observe(x.event)
+        } catch {
+          if (job.repo.network) observe.possiblyExternal = true
+        }
       }
       if (
+        !logFailed &&
+        log &&
         !log.write(JSON.stringify({ seq: ++seq, at: Date.now(), event: x.event ?? 'end' }) + '\n')
-      )
-        await once(log, 'drain')
+      ) {
+        // R48 P2-16: Explicitly remove all losing listeners when any event settles so repeated
+        // backpressure never accumulates listeners on `log`!
+        await new Promise<void>((resolve) => {
+          const done = () => {
+            log.off('drain', done)
+            log.off('error', done)
+            log.off('close', done)
+            resolve()
+          }
+          log.once('drain', done)
+          log.once('error', done)
+          log.once('close', done)
+        })
+      }
       if (x.outcome) {
         const now = Date.now()
         const enriched: Outcome = {
@@ -1364,19 +1669,63 @@ export async function execute(
         ...(code === 0 ? {} : { fault: 'task', reason: 'Verification failed' }),
       }
     if (!dispatched) return prepareFailure('Sandbox closed before handshake. See stderr')
-    if (code !== 0 || !result || typeof result.answer !== 'string')
-      return { answer: '', fault: 'crash', uncertain: true, reason: 'Engine process failed' }
+    if (code !== 0 || !result || typeof result.answer !== 'string') {
+      // R42 P1-04: Preserve already-captured provider accounting (measuredMicroUsd, usage,
+      // session, fault/delay) when the child process exits abnormally during shutdown!
+      return result
+        ? {
+            ...result,
+            answer: typeof result.answer === 'string' ? result.answer : '',
+            fault: result.fault ?? 'crash',
+            verified: false,
+            verifiedDigest: undefined,
+            uncertain: true,
+            reason:
+              (result.reason ? result.reason + '; ' : '') +
+              'Engine process exited abnormally (' +
+              String(code) +
+              ')',
+          }
+        : { answer: '', fault: 'crash', uncertain: true, reason: 'Engine process failed' }
+    }
     if (!archiveFinalized && archiveStream) await finalizeArchive(Boolean(result.resumable))
     return result
   } catch (e) {
     child.kill('SIGKILL')
-    if (!dispatched && !test) return prepareFailure(e)
+    if (!dispatched && !test) {
+      if (isTransientGitSubprocessError(e)) {
+        return {
+          answer: '',
+          fault: 'environment_changed',
+          uncertain: false,
+          reason: 'TRANSIENT_PREPARE_FS_ERROR: ' + err(e),
+        }
+      }
+      return prepareFailure(e)
+    }
+    if (result) {
+      return {
+        ...result,
+        answer: typeof result.answer === 'string' ? result.answer : '',
+        fault: result.fault ?? 'crash',
+        verified: false,
+        verifiedDigest: undefined,
+        uncertain: true,
+        reason: (result.reason ? result.reason + '; ' : '') + 'Engine shutdown error: ' + err(e),
+      }
+    }
     return { answer: '', fault: 'crash', uncertain: true, reason: err(e) }
   } finally {
-    await observe.close()
-    log.end()
-    await finished(log).catch(() => {})
-    stderr.end()
+    if (test) unregisterVerifierPid(job.attempt)
+    await observe.close().catch(() => {})
+    if (log) {
+      log.end()
+      await finished(log).catch(() => {})
+    }
+    if (stderr) {
+      stderr.end()
+      await finished(stderr).catch(() => {})
+    }
     await box.egress?.close()
     box.cleanup?.()
   }

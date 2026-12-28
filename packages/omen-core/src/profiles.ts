@@ -1,10 +1,22 @@
 import { discardProjection, projectCached, type ProjectionPolicy } from './projection-cache.js'
-import { closeSync, lstatSync, openSync, readdirSync, readFileSync } from 'node:fs'
+import { closeSync, lstatSync, openSync, readdirSync } from 'node:fs'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { join } from 'node:path'
 import { check, hash, privateDir, state, atomic, id } from './paths.js'
 import { flockSync } from './flock.js'
 import { name, engine, type Endpoint, type Repo } from './types.js'
+import { OperationalFsError, readRegularFileNonBlockingSync } from './fs-errors.js'
+
+export {
+  OperationalFsError,
+  isTransientFsError,
+  isTransientGitSubprocessError,
+  isTransientDbError,
+  probeFileExistsStrict,
+  probeRegularFileExistsStrict,
+  type NonBlockingReadResult,
+  readRegularFileNonBlockingSync,
+} from './fs-errors.js'
 
 export type Identity = Pick<Endpoint, 'engine' | 'account'>
 export type Scope = Pick<Repo, 'accountScope' | 'path'>
@@ -54,13 +66,14 @@ export function lockProfile(
 function marker(repo: Scope, e: Identity) {
   return join(state, 'account-' + hash(profileKey(repo, e)) + '.generation')
 }
+
 export function generation(repo: Scope, e: Identity) {
-  try {
-    return readFileSync(marker(repo, e), 'utf8')
-  } catch (error: any) {
-    if (error.code !== 'ENOENT') throw error
-    return 'initial'
-  }
+  // R47 P1-05: Nonblocking regular-file read (`O_NONBLOCK | O_NOFOLLOW` + `fstatSync`) so a FIFO
+  // or special file at the auth generation marker can never stall admission or SQLite transactions!
+  const r = readRegularFileNonBlockingSync(marker(repo, e), 4096, { throwTransient: true })
+  if (r.ok) return r.data.toString('utf8')
+  if (r.missing) return 'initial'
+  throw new OperationalFsError('Failed to read auth generation marker: ' + r.reason, r.code)
 }
 export function bumpGeneration(repo: Scope, e: Identity, onCommitted?: () => void) {
   atomic(marker(repo, e), id(), onCommitted)

@@ -317,8 +317,11 @@ function spawnGitRestoreAsync(args: string[]): Promise<{ status: number | null; 
   return new Promise((res, rej) => {
     const child = spawn('git', args, { env: gitEnv(), stdio: ['ignore', 'ignore', 'pipe'] })
     const errs: Buffer[] = []
-    child.stderr.on('data', (c: Buffer) => errs.push(c))
+    // R58 P1-02: Register `error` listener immediately and bind streams only after `'spawn'`.
     child.on('error', rej)
+    child.once('spawn', () => {
+      child.stderr?.on('data', (c: Buffer) => errs.push(c))
+    })
     child.on('close', (status, signal) =>
       res({ status, signal, stderr: Buffer.concat(errs).toString('utf8') }),
     )

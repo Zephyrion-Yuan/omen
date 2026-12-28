@@ -1,7 +1,9 @@
 import {
+  chmodSync,
   closeSync,
   constants,
   existsSync,
+  fstatSync,
   linkSync,
   lstatSync,
   openSync,
@@ -14,7 +16,8 @@ import {
   type Stats,
   unlinkSync,
 } from 'node:fs'
-import { rm } from 'node:fs/promises'
+import { lstat, realpath, rm } from 'node:fs/promises'
+import { Worker } from 'node:worker_threads'
 import { randomUUID } from 'node:crypto'
 import { basename, dirname, join, relative, sep } from 'node:path'
 import { execFile, spawn, spawnSync } from 'node:child_process'
@@ -24,9 +27,11 @@ import {
   gitEnv,
   gitState,
   listWorktrees,
+  type GitState,
   type WorktreeRecord,
 } from './git-capability.js'
 import {
+  chmodTreeWritableSync,
   common,
   computeGitGcInventory,
   computeGitGcInventoryAsync,
@@ -65,8 +70,14 @@ import {
   checkOpenInodeHandlesAsync,
 } from './proc-handles.js'
 import { dir, hash, id, socketDir, stable, state } from './paths.js'
+import {
+  isTransientFsError,
+  OperationalFsError,
+  probeFileExistsStrict,
+  readRegularFileNonBlockingSync,
+} from './profiles.js'
 import { activeFrozenVerifyDirs } from './supervisor.js'
-import { gcOptions, type Config, type GcOptions } from './types.js'
+import { gcOptions, type Config, type GcOptions, type WorkspaceLease } from './types.js'
 import type { Store, Task } from './storage/store.js'
 
 export const DEFAULT_QUARANTINE_GRACE_MS = 60_000
@@ -108,7 +119,447 @@ type GcBatchRow = {
 const SAFE_GC_PHASES = new Set(['accepted', 'cancelled', 'failed', 'blocked'])
 const isTaskSafeForGc = (t: Task) => SAFE_GC_PHASES.has(t.phase) && !t.needsReverify
 const FROZEN_VERIFY_DIR_RE = /^(?:vfy(?:idx)?-[0-9a-f-]{36}|\.rm-[0-9a-f-]{36})$/
+const FROZEN_READER_VIEW_DIR_RE = /^rv-([0-9a-f]{32})(?:-([0-9a-f]{16}))?$/
+const FROZEN_READER_VIEW_META_RE = /^rv-([0-9a-f]{32})(?:-([0-9a-f]{16}))?\.json$/
+const FROZEN_READER_VIEW_PTR_RE = /^rv-([0-9a-f]{32})\.current\.json$/
+const FROZEN_READER_VIEW_TMP_RE = /^(?:\.tmp(?:idx)?-[0-9a-f-]{36}|\.rm-[0-9a-f-]{36})$/
 const ALLOWED_COPY_CONTAINER_ENTRIES = new Set(['base', 'manifest', 'work'])
+
+// R28 P2-06 & R30 P1-01: O(1) indexed protection checks via `reader_view_refs` (ZERO full `tasks`
+// JSON scans or `dispatch_outbox` deserialization!) with generation-aware active-reader protection!
+function isReaderViewProtected(db: Store, viewId: string): boolean {
+  return Boolean(db.row('SELECT 1 FROM reader_view_refs WHERE view_id=? LIMIT 1', viewId))
+}
+
+function hasActiveOutboxReaderForView(db: Store, viewId: string): boolean {
+  return Boolean(
+    db.row(
+      "SELECT 1 FROM reader_view_refs WHERE view_id=? AND ref_key LIKE 'outbox:%' LIMIT 1",
+      viewId,
+    ),
+  )
+}
+
+// R46: Nonblocking JSON reader (`O_NONBLOCK | O_NOFOLLOW` + `fstatSync` regular-file check) so
+// a FIFO or special file inside GC metadata/checkpoint/pointer/changes paths can never block GC!
+function readJsonNonBlockingGc(
+  p: string,
+  maxBytes = 64 * 1024 * 1024,
+): { ok: true; data: any } | { ok: false; missing: boolean } {
+  const r = readRegularFileNonBlockingSync(p, maxBytes)
+  if (!r.ok) return { ok: false, missing: Boolean(r.missing) }
+  try {
+    return { ok: true, data: JSON.parse(r.data.toString('utf8')) }
+  } catch {
+    return { ok: false, missing: false }
+  }
+}
+
+function runGcWorker<T>(payload: Record<string, unknown>): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const worker = new Worker(new URL('./snapshot-worker.js', import.meta.url), {
+      workerData: payload,
+    })
+    let settled = false
+    worker.once('message', (msg: T) => {
+      settled = true
+      resolve(msg)
+    })
+    worker.once('error', (err) => {
+      if (!settled) {
+        settled = true
+        reject(err)
+      }
+    })
+    worker.once('exit', (code) => {
+      if (!settled) {
+        settled = true
+        reject(Error('GC worker exited without result: ' + code))
+      }
+    })
+  })
+}
+
+function readCurrentReaderViewGen(canonicalViews: string, viewId: string): string | undefined {
+  const ptrPath = join(canonicalViews, 'rv-' + viewId + '.current.json')
+  const r = readJsonNonBlockingGc(ptrPath, 1024 * 1024)
+  if (!r.ok) return undefined
+  const parsed = r.data
+  if (
+    parsed &&
+    typeof parsed === 'object' &&
+    parsed.viewId === viewId &&
+    typeof parsed.genId === 'string' &&
+    /^[0-9a-f]{16}$/.test(parsed.genId)
+  ) {
+    return parsed.genId
+  }
+  return undefined
+}
+
+function isReaderViewGenProtected(
+  db: Store,
+  canonicalViews: string,
+  viewId: string,
+  genId: string | undefined,
+): boolean {
+  // Never reclaim ANY generation of `viewId` while active readers of `viewId` are open!
+  if (hasActiveOutboxReaderForView(db, viewId)) return true
+  if (!isReaderViewProtected(db, viewId)) return false
+  if (!genId) return true
+  const curGen = readCurrentReaderViewGen(canonicalViews, viewId)
+  return !curGen || curGen === genId
+}
+
+function removeReadOnlyTreeOffThread(path: string): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    const worker = new Worker(new URL('./snapshot-worker.js', import.meta.url), {
+      workerData: { mode: 'remove-tree', path },
+    })
+    worker.once('message', () => resolve())
+    worker.once('error', reject)
+    worker.once('exit', (code) => {
+      if (code !== 0) reject(Error('Reader-view cleanup worker exited ' + code))
+    })
+  })
+}
+
+function sweepReaderViewsSync(
+  db: Store,
+  cutoff: number,
+  graceMs: number,
+  dryRun: boolean,
+  report: GcReport,
+) {
+  const viewsRoot = join(state, 'reader-views')
+  if (!existsSync(viewsRoot)) return
+  let canonicalViews: string | null = null
+  try {
+    canonicalViews = realpathSync(viewsRoot)
+  } catch {}
+  if (!canonicalViews) return
+  for (const entry of readdirSync(canonicalViews)) {
+    const full = join(canonicalViews, entry)
+    if (FROZEN_READER_VIEW_TMP_RE.test(entry)) {
+      const st = lstatSync(full, { throwIfNoEntry: false })
+      if (!st || st.isSymbolicLink() || !st.isDirectory()) continue
+      if (st.mtimeMs >= cutoff || Date.now() - st.ctimeMs < Math.max(graceMs, 60_000)) continue
+      const handles = checkOpenHandlesUnder(full)
+      if (!handles.ok || handles.handles.length > 0) continue
+      if (dryRun) {
+        report.skipped.push('dryRun orphan reader-view tmp: ' + entry)
+        continue
+      }
+      try {
+        chmodTreeWritableSync(full)
+        rmSync(full, { recursive: true, force: true })
+      } catch {}
+      continue
+    }
+    const ptrMatch = FROZEN_READER_VIEW_PTR_RE.exec(entry)
+    if (ptrMatch) {
+      const viewId = ptrMatch[1]
+      if (isReaderViewProtected(db, viewId)) continue
+      const st = lstatSync(full, { throwIfNoEntry: false })
+      if (!st || st.isSymbolicLink() || !st.isFile()) continue
+      if (st.mtimeMs >= cutoff || Date.now() - st.ctimeMs < graceMs) continue
+      if (dryRun) continue
+      let lockFd = -1
+      try {
+        lockFd = kernelLock(join(state, 'lock-' + hash('reader-view:' + viewId)), 0)
+        if (!isReaderViewProtected(db, viewId)) {
+          try {
+            chmodSync(full, 0o600)
+          } catch {}
+          unlinkSync(full)
+        }
+      } catch {
+      } finally {
+        if (lockFd !== -1) {
+          try {
+            closeSync(lockFd)
+          } catch {}
+        }
+      }
+      continue
+    }
+    const metaMatch = FROZEN_READER_VIEW_META_RE.exec(entry)
+    if (metaMatch) {
+      const viewId = metaMatch[1]
+      const genId = metaMatch[2]
+      const dirName = genId ? `rv-${viewId}-${genId}` : `rv-${viewId}`
+      if (
+        isReaderViewGenProtected(db, canonicalViews, viewId, genId) ||
+        existsSync(join(canonicalViews, dirName))
+      ) {
+        continue
+      }
+      const st = lstatSync(full, { throwIfNoEntry: false })
+      if (!st || st.isSymbolicLink() || !st.isFile()) continue
+      if (st.mtimeMs >= cutoff || Date.now() - st.ctimeMs < graceMs) continue
+      if (dryRun) continue
+      let lockFd = -1
+      try {
+        lockFd = kernelLock(join(state, 'lock-' + hash('reader-view:' + viewId)), 0)
+        if (
+          !isReaderViewGenProtected(db, canonicalViews, viewId, genId) &&
+          !existsSync(join(canonicalViews, dirName))
+        ) {
+          try {
+            chmodSync(full, 0o600)
+          } catch {}
+          unlinkSync(full)
+        }
+      } catch {
+      } finally {
+        if (lockFd !== -1) {
+          try {
+            closeSync(lockFd)
+          } catch {}
+        }
+      }
+      continue
+    }
+    const m = FROZEN_READER_VIEW_DIR_RE.exec(entry)
+    if (!m) continue
+    const viewId = m[1]
+    const genId = m[2]
+    if (isReaderViewGenProtected(db, canonicalViews, viewId, genId)) continue
+    const st = lstatSync(full, { throwIfNoEntry: false })
+    if (!st || st.isSymbolicLink() || !st.isDirectory()) continue
+    if (st.mtimeMs >= cutoff || Date.now() - st.ctimeMs < graceMs) continue
+    const handles = checkOpenHandlesUnder(full)
+    if (!handles.ok || handles.handles.length > 0) continue
+    if (dryRun) {
+      report.skipped.push('dryRun orphan frozen reader view: ' + entry)
+      continue
+    }
+    let lockFd = -1
+    try {
+      lockFd = kernelLock(join(state, 'lock-' + hash('reader-view:' + viewId)), 0)
+    } catch {
+      continue
+    }
+    try {
+      if (isReaderViewGenProtected(db, canonicalViews, viewId, genId)) continue
+      const preHandles = checkOpenHandlesUnder(full)
+      if (!preHandles.ok || preHandles.handles.length > 0) continue
+      const expectedId = identity(full)
+      const claim = join(canonicalViews, '.rm-' + randomUUID())
+      renameSync(full, claim)
+      const cSt = lstatSync(claim, { throwIfNoEntry: false })
+      const postHandles = checkOpenHandlesUnder(claim)
+      if (
+        cSt &&
+        !cSt.isSymbolicLink() &&
+        cSt.isDirectory() &&
+        identity(claim) === expectedId &&
+        postHandles.ok &&
+        postHandles.handles.length === 0 &&
+        !isReaderViewGenProtected(db, canonicalViews, viewId, genId)
+      ) {
+        const metaFile = full + '.json'
+        try {
+          chmodSync(metaFile, 0o600)
+        } catch {}
+        try {
+          unlinkSync(metaFile)
+        } catch {}
+        if (!isReaderViewProtected(db, viewId)) {
+          const ptrFile = join(canonicalViews, 'rv-' + viewId + '.current.json')
+          try {
+            if (readCurrentReaderViewGen(canonicalViews, viewId) === genId) {
+              unlinkSync(ptrFile)
+            }
+          } catch {}
+        }
+        chmodTreeWritableSync(claim)
+        rmSync(claim, { recursive: true, force: true })
+      } else if (cSt && !existsSync(full)) {
+        renameSync(claim, full)
+      }
+    } catch {
+    } finally {
+      if (lockFd !== -1) {
+        try {
+          closeSync(lockFd)
+        } catch {}
+      }
+    }
+  }
+}
+
+async function sweepReaderViewsAsync(
+  db: Store,
+  cutoff: number,
+  graceMs: number,
+  dryRun: boolean,
+  report: GcReport,
+) {
+  const viewsRoot = join(state, 'reader-views')
+  if (!existsSync(viewsRoot)) return
+  let canonicalViews: string | null = null
+  try {
+    canonicalViews = realpathSync(viewsRoot)
+  } catch {}
+  if (!canonicalViews) return
+  let nViews = 0
+  for (const entry of readdirSync(canonicalViews)) {
+    if (++nViews % 32 === 0) await new Promise<void>((r) => setImmediate(r))
+    const full = join(canonicalViews, entry)
+    if (FROZEN_READER_VIEW_TMP_RE.test(entry)) {
+      const st = lstatSync(full, { throwIfNoEntry: false })
+      if (!st || st.isSymbolicLink() || !st.isDirectory()) continue
+      if (st.mtimeMs >= cutoff || Date.now() - st.ctimeMs < Math.max(graceMs, 60_000)) continue
+      const handles = await checkOpenHandlesUnderAsync(full)
+      if (!handles.ok || handles.handles.length > 0) continue
+      if (dryRun) {
+        report.skipped.push('dryRun orphan reader-view tmp: ' + entry)
+        continue
+      }
+      try {
+        await removeReadOnlyTreeOffThread(full)
+      } catch {}
+      continue
+    }
+    const ptrMatch = FROZEN_READER_VIEW_PTR_RE.exec(entry)
+    if (ptrMatch) {
+      const viewId = ptrMatch[1]
+      if (isReaderViewProtected(db, viewId)) continue
+      const st = lstatSync(full, { throwIfNoEntry: false })
+      if (!st || st.isSymbolicLink() || !st.isFile()) continue
+      if (st.mtimeMs >= cutoff || Date.now() - st.ctimeMs < graceMs) continue
+      if (dryRun) continue
+      let lockFd = -1
+      try {
+        lockFd = kernelLock(join(state, 'lock-' + hash('reader-view:' + viewId)), 0)
+        if (!isReaderViewProtected(db, viewId)) {
+          try {
+            chmodSync(full, 0o600)
+          } catch {}
+          unlinkSync(full)
+        }
+      } catch {
+      } finally {
+        if (lockFd !== -1) {
+          try {
+            closeSync(lockFd)
+          } catch {}
+        }
+      }
+      continue
+    }
+    const metaMatch = FROZEN_READER_VIEW_META_RE.exec(entry)
+    if (metaMatch) {
+      const viewId = metaMatch[1]
+      const genId = metaMatch[2]
+      const dirName = genId ? `rv-${viewId}-${genId}` : `rv-${viewId}`
+      if (
+        isReaderViewGenProtected(db, canonicalViews, viewId, genId) ||
+        existsSync(join(canonicalViews, dirName))
+      ) {
+        continue
+      }
+      const st = lstatSync(full, { throwIfNoEntry: false })
+      if (!st || st.isSymbolicLink() || !st.isFile()) continue
+      if (st.mtimeMs >= cutoff || Date.now() - st.ctimeMs < graceMs) continue
+      if (dryRun) continue
+      let lockFd = -1
+      try {
+        lockFd = kernelLock(join(state, 'lock-' + hash('reader-view:' + viewId)), 0)
+        if (
+          !isReaderViewGenProtected(db, canonicalViews, viewId, genId) &&
+          !existsSync(join(canonicalViews, dirName))
+        ) {
+          try {
+            chmodSync(full, 0o600)
+          } catch {}
+          unlinkSync(full)
+        }
+      } catch {
+      } finally {
+        if (lockFd !== -1) {
+          try {
+            closeSync(lockFd)
+          } catch {}
+        }
+      }
+      continue
+    }
+    const m = FROZEN_READER_VIEW_DIR_RE.exec(entry)
+    if (!m) continue
+    const viewId = m[1]
+    const genId = m[2]
+    if (isReaderViewGenProtected(db, canonicalViews, viewId, genId)) continue
+    const st = lstatSync(full, { throwIfNoEntry: false })
+    if (!st || st.isSymbolicLink() || !st.isDirectory()) continue
+    if (st.mtimeMs >= cutoff || Date.now() - st.ctimeMs < graceMs) continue
+    const handles = await checkOpenHandlesUnderAsync(full)
+    if (!handles.ok || handles.handles.length > 0) continue
+    if (dryRun) {
+      report.skipped.push('dryRun orphan frozen reader view: ' + entry)
+      continue
+    }
+    let lockFd = -1
+    let claimedForOffThreadRm: string | undefined
+    try {
+      lockFd = kernelLock(join(state, 'lock-' + hash('reader-view:' + viewId)), 0)
+    } catch {
+      continue
+    }
+    try {
+      const preHandles = await checkOpenHandlesUnderAsync(full)
+      if (!preHandles.ok || preHandles.handles.length > 0) continue
+      // Zero async yields between indexed protection check and atomic `renameSync`!
+      if (isReaderViewGenProtected(db, canonicalViews, viewId, genId)) continue
+      const expectedId = identity(full)
+      const claim = join(canonicalViews, '.rm-' + randomUUID())
+      renameSync(full, claim)
+      const cSt = lstatSync(claim, { throwIfNoEntry: false })
+      const postHandles = await checkOpenHandlesUnderAsync(claim)
+      if (
+        cSt &&
+        !cSt.isSymbolicLink() &&
+        cSt.isDirectory() &&
+        identity(claim) === expectedId &&
+        postHandles.ok &&
+        postHandles.handles.length === 0 &&
+        !isReaderViewGenProtected(db, canonicalViews, viewId, genId)
+      ) {
+        const metaFile = full + '.json'
+        try {
+          chmodSync(metaFile, 0o600)
+        } catch {}
+        try {
+          unlinkSync(metaFile)
+        } catch {}
+        if (!isReaderViewProtected(db, viewId)) {
+          const ptrFile = join(canonicalViews, 'rv-' + viewId + '.current.json')
+          try {
+            if (readCurrentReaderViewGen(canonicalViews, viewId) === genId) {
+              unlinkSync(ptrFile)
+            }
+          } catch {}
+        }
+        claimedForOffThreadRm = claim
+      } else if (cSt && !existsSync(full)) {
+        renameSync(claim, full)
+      }
+    } catch {
+    } finally {
+      if (lockFd !== -1) {
+        try {
+          closeSync(lockFd)
+        } catch {}
+      }
+    }
+    if (claimedForOffThreadRm) {
+      try {
+        await removeReadOnlyTreeOffThread(claimedForOffThreadRm)
+      } catch {}
+    }
+  }
+}
 
 // P1-02 & P1-04: In-process ownership guards so concurrent GC calls (or manual + periodic GC)
 // can process independent repositories concurrently while guaranteeing only ONE executor owns
@@ -456,6 +907,17 @@ function addResumeProtectedAttempts(
   }
 }
 
+function addActiveHostProtectedAttempts(db: Store, protectedAttempts: Set<string>) {
+  // R52 P1-07: Shared multiplexed hosts persist `owner` and `host-events` inside the seed attempt
+  // directory (`dir(host.id)`). Protect ALL non-dead hosts and any host with open lanes!
+  for (const r of db.rows("SELECT id FROM hosts WHERE state != 'dead'")) {
+    if (r?.id) protectedAttempts.add(String(r.id))
+  }
+  for (const r of db.rows('SELECT DISTINCT host FROM host_attempts WHERE closed = 0')) {
+    if (r?.host) protectedAttempts.add(String(r.host))
+  }
+}
+
 function verifyRunSafeForArtifactCleanupTx(
   db: Store,
   runId: string,
@@ -502,6 +964,13 @@ function verifyRunSafeForArtifactCleanupTx(
         | { task: string; closed: number }
         | undefined
       if (attRow && attRow.closed !== 1) return false
+      // R52 P1-07: Never delete an attempt directory that still backs a live or draining shared host!
+      if (
+        db.row("SELECT 1 FROM hosts WHERE id=? AND state!='dead' LIMIT 1", attemptId) ||
+        db.row('SELECT 1 FROM host_attempts WHERE host=? AND closed=0 LIMIT 1', attemptId)
+      ) {
+        return false
+      }
       const ownerTask = attRow ? freshTasks.find((t) => t.id === attRow.task) : undefined
       if (
         hasActiveResumeDependentInTx(
@@ -719,21 +1188,143 @@ function commitBatchDeletionAtomically(
 }
 
 // P1-04: Two-phase persistent CAS object pruning shared by `runGc` & `runGcAsync`.
-function extractChangeDigests(changesFile: string, out: Set<string>) {
-  if (!existsSync(changesFile)) return
-  try {
-    const items = JSON.parse(readFileSync(changesFile, 'utf8'))
-    if (Array.isArray(items)) {
-      for (const item of items) {
-        if (typeof item?.digest === 'string' && /^[0-9a-f]{64}$/.test(item.digest))
-          out.add(item.digest)
-        if (typeof item?.file?.digest === 'string' && /^[0-9a-f]{64}$/.test(item.file.digest))
-          out.add(item.file.digest)
-        if (typeof item?.old?.digest === 'string' && /^[0-9a-f]{64}$/.test(item.old.digest))
-          out.add(item.old.digest)
-      }
+const CAS_HEX64_RE = /^[0-9a-f]{64}$/
+
+// R48 P1-05 & R49 P1-07: Validate structural integrity of EVERY `changes` manifest entry,
+// explicitly rejecting mixed representations (e.g. top-level `digest` combined with `file`/`old`/
+// `deleted`/`directory`) as well as nulls, invalid digests, or malformed objects!
+export function extractChangeDigestsData(items: unknown, out: Set<string>): boolean {
+  if (!Array.isArray(items)) return false
+  for (const item of items) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) return false
+    const rec = item as Record<string, any>
+    if (typeof rec.path !== 'string' || rec.path.length === 0) return false
+    const hasDigest = Object.prototype.hasOwnProperty.call(rec, 'digest')
+    const hasFile = Object.prototype.hasOwnProperty.call(rec, 'file') && rec.file !== undefined
+    const hasOld = Object.prototype.hasOwnProperty.call(rec, 'old') && rec.old !== undefined
+    const isDeleted = rec.deleted === true
+    const isDirectory = rec.directory === true
+    const kinds =
+      Number(hasDigest) + Number(hasFile || hasOld) + Number(isDeleted) + Number(isDirectory)
+    if (kinds !== 1) return false
+    if (hasDigest) {
+      if (typeof rec.digest !== 'string' || !CAS_HEX64_RE.test(rec.digest)) return false
+      out.add(rec.digest)
+      continue
     }
-  } catch {}
+    if (hasFile || hasOld) {
+      if (hasFile) {
+        if (
+          !rec.file ||
+          typeof rec.file !== 'object' ||
+          typeof rec.file.digest !== 'string' ||
+          !CAS_HEX64_RE.test(rec.file.digest)
+        )
+          return false
+        out.add(rec.file.digest)
+      }
+      if (hasOld) {
+        if (
+          !rec.old ||
+          typeof rec.old !== 'object' ||
+          typeof rec.old.digest !== 'string' ||
+          !CAS_HEX64_RE.test(rec.old.digest)
+        )
+          return false
+        out.add(rec.old.digest)
+      }
+      continue
+    }
+  }
+  return true
+}
+
+// P1-04, R47 P1-11 & R48 P1-05: Return explicit read/validation status so ANY unreadable,
+// oversized, or structurally malformed `changes` file fails closed and aborts CAS pruning!
+function extractChangeDigests(
+  changesFile: string,
+  out: Set<string>,
+): { ok: true } | { ok: false; missing: boolean } {
+  const r = readJsonNonBlockingGc(changesFile)
+  if (!r.ok) return { ok: false, missing: r.missing }
+  return extractChangeDigestsData(r.data, out) ? { ok: true } : { ok: false, missing: false }
+}
+
+// R49 P2-11: Off-thread worker entry point for `pruneCasObjectsAsync()` so up-to-64 MiB
+// `changes` JSON reads, parsing, and strict entry validation NEVER run on the scheduler thread!
+export function scanCasChangesSync(runsRoot: string):
+  | { ok: true; attempts: { attempt: string; digests: string[] }[] }
+  | { ok: false; reason: string } {
+  let runsRootExists = false
+  try {
+    runsRootExists = probeFileExistsStrict(runsRoot)
+  } catch {
+    return { ok: false, reason: 'runs directory unreadable; aborted CAS object pruning' }
+  }
+  if (!runsRootExists) return { ok: true, attempts: [] }
+  let attempts: string[]
+  try {
+    attempts = readdirSync(runsRoot)
+  } catch {
+    return { ok: false, reason: 'runs directory unreadable; aborted CAS object pruning' }
+  }
+  const collected: { attempt: string; digests: string[] }[] = []
+  for (const attempt of attempts) {
+    const changesFile = join(runsRoot, attempt, 'changes')
+    const attDigests = new Set<string>()
+    const extracted = extractChangeDigests(changesFile, attDigests)
+    if (!extracted.ok) {
+      if (!extracted.missing) {
+        return {
+          ok: false,
+          reason: 'unreadable changes file aborted CAS object pruning: ' + attempt,
+        }
+      }
+      continue
+    }
+    if (attDigests.size > 0) collected.push({ attempt, digests: [...attDigests] })
+  }
+  return { ok: true, attempts: collected }
+}
+
+// R49 P1-08 & P2-11: Off-thread Copy GC manifest validation (`hash(stable(files)) === baseline`
+// + legacy `base/` file-list verification) so up-to-64 MiB Copy manifests never block `runGcAsync()`!
+export function inspectCopyGcManifestSync(
+  copyDir: string,
+  w: Extract<WorkspaceLease, { kind: 'copy' }>,
+):
+  | {
+      ok: true
+      workInit: RecordedInventory
+      baseInit: RecordedInventory
+      legacyBaseOk?: boolean
+    }
+  | { ok: false; state: 'identity-mismatch' | 'modified'; reason: string } {
+  const manifestInfo = readCopyManifestInventories(copyDir)
+  if (
+    !manifestInfo.manifestValid ||
+    !Array.isArray(manifestInfo.parsed?.files) ||
+    manifestInfo.parsed?.baseline !== w.baseline ||
+    hash(stable(manifestInfo.parsed.files)) !== w.baseline ||
+    manifestInfo.parsed?.origin !== w.origin ||
+    manifestInfo.parsed?.originIdentity !== w.originIdentity ||
+    manifestInfo.parsed?.identity !== w.identity
+  ) {
+    return { ok: false, state: 'identity-mismatch', reason: 'copy manifest mismatch' }
+  }
+  let legacyBaseOk: boolean | undefined
+  if (manifestInfo.baseInit.state === 'absent') {
+    legacyBaseOk = verifyLegacyCopyBaseAgainstManifest(
+      join(copyDir, 'base'),
+      manifestInfo.parsed.files,
+    )
+  }
+  return {
+    ok: true,
+    workInit: manifestInfo.workInit,
+    baseInit: manifestInfo.baseInit,
+    legacyBaseOk,
+  }
 }
 
 type CasPendingRow = {
@@ -1255,12 +1846,31 @@ function pruneCasObjectsSync(db: Store, cutoff: number, dryRun: boolean, report:
     const diskReferenced = new Set<string>()
     const runsRoot = join(state, 'runs')
     const nowTs = Date.now()
-    if (existsSync(runsRoot)) {
-      for (const attempt of readdirSync(runsRoot)) {
+    let unreadableChangesAttempt: string | undefined
+    let runsRootExists = false
+    try {
+      runsRootExists = probeFileExistsStrict(runsRoot)
+    } catch {
+      report.skipped.push('runs directory unreadable; aborted CAS object pruning')
+      return
+    }
+    if (runsRootExists) {
+      let attempts: string[]
+      try {
+        attempts = readdirSync(runsRoot)
+      } catch {
+        report.skipped.push('runs directory unreadable; aborted CAS object pruning')
+        return
+      }
+      for (const attempt of attempts) {
         const changesFile = join(runsRoot, attempt, 'changes')
-        if (!existsSync(changesFile)) continue
         const attDigests = new Set<string>()
-        extractChangeDigests(changesFile, attDigests)
+        // R48 P1-04: Do NOT pre-filter with `existsSync()` (which masks `EACCES`/`EIO` as absent)!
+        const extracted = extractChangeDigests(changesFile, attDigests)
+        if (!extracted.ok) {
+          if (!extracted.missing) unreadableChangesAttempt ??= attempt
+          continue
+        }
         if (attDigests.size > 0) {
           for (const d of attDigests) diskReferenced.add(d)
           if (!dryRun) {
@@ -1284,10 +1894,23 @@ function pruneCasObjectsSync(db: Store, cutoff: number, dryRun: boolean, report:
         }
       }
     }
+    if (unreadableChangesAttempt) {
+      report.skipped.push(
+        'unreadable changes file aborted CAS object pruning: ' + unreadableChangesAttempt,
+      )
+      return
+    }
     if (!dryRun) {
       const refAttempts = db.rows('SELECT DISTINCT attempt FROM cas_refs') as { attempt: string }[]
       for (const ra of refAttempts) {
-        if (existsSync(join(runsRoot, ra.attempt))) continue
+        // R48 P1-04: Treat probe failure (`EACCES`/`EIO`) as PRESENT so `cas_refs` are never dropped!
+        let attemptDirExists = true
+        try {
+          attemptDirExists = probeFileExistsStrict(join(runsRoot, ra.attempt))
+        } catch {
+          attemptDirExists = true
+        }
+        if (attemptDirExists) continue
         if (db.row('SELECT 1 FROM attempts WHERE id=? AND closed=0', ra.attempt)) continue
         db.exec('DELETE FROM cas_refs WHERE attempt=?', ra.attempt)
       }
@@ -1358,43 +1981,54 @@ async function pruneCasObjectsAsync(db: Store, cutoff: number, dryRun: boolean, 
     const diskReferenced = new Set<string>()
     const runsRoot = join(state, 'runs')
     const nowTs = Date.now()
-    if (existsSync(runsRoot)) {
-      let n = 0
-      for (const attempt of readdirSync(runsRoot)) {
-        if (++n % 32 === 0) await yieldGc()
-        const changesFile = join(runsRoot, attempt, 'changes')
-        if (!existsSync(changesFile)) continue
-        const attDigests = new Set<string>()
-        extractChangeDigests(changesFile, attDigests)
-        if (attDigests.size > 0) {
-          for (const d of attDigests) diskReferenced.add(d)
-          if (!dryRun) {
-            db.tx(() => {
-              for (const d of attDigests) {
-                db.exec(
-                  "INSERT OR IGNORE INTO cas_objects(digest,state,created,updated,pending_since) VALUES(?,'live',?,?,NULL)",
-                  d,
-                  nowTs,
-                  nowTs,
-                )
-                db.exec(
-                  'INSERT OR IGNORE INTO cas_refs(attempt,digest,created) VALUES(?,?,?)',
-                  attempt,
-                  d,
-                  nowTs,
-                )
-              }
-            })
-          }
+    // R49 P2-11: Offload `runs/*/changes` reading, JSON parsing, and strict entry validation to a
+    // Worker thread so up-to-64 MiB manifests NEVER block the scheduler event loop!
+    const scanRes = await runGcWorker<ReturnType<typeof scanCasChangesSync>>({
+      mode: 'scan-cas-changes',
+      runsRoot,
+    })
+    if (!scanRes.ok) {
+      report.skipped.push(scanRes.reason)
+      return
+    }
+    for (const { attempt, digests } of scanRes.attempts) {
+      for (const d of digests) diskReferenced.add(d)
+      if (!dryRun) {
+        for (let off = 0; off < digests.length; off += 128) {
+          const chunk = digests.slice(off, off + 128)
+          db.tx(() => {
+            for (const d of chunk) {
+              db.exec(
+                "INSERT OR IGNORE INTO cas_objects(digest,state,created,updated,pending_since) VALUES(?,'live',?,?,NULL)",
+                d,
+                nowTs,
+                nowTs,
+              )
+              db.exec(
+                'INSERT OR IGNORE INTO cas_refs(attempt,digest,created) VALUES(?,?,?)',
+                attempt,
+                d,
+                nowTs,
+              )
+            }
+          })
+          if (off + 128 < digests.length) await yieldGc()
         }
       }
+      await yieldGc()
     }
     if (!dryRun) {
       const refAttempts = db.rows('SELECT DISTINCT attempt FROM cas_refs') as { attempt: string }[]
       let rN = 0
       for (const ra of refAttempts) {
         if (++rN % 32 === 0) await yieldGc()
-        if (existsSync(join(runsRoot, ra.attempt))) continue
+        let attemptDirExists = true
+        try {
+          attemptDirExists = probeFileExistsStrict(join(runsRoot, ra.attempt))
+        } catch {
+          attemptDirExists = true
+        }
+        if (attemptDirExists) continue
         if (db.row('SELECT 1 FROM attempts WHERE id=? AND closed=0', ra.attempt)) continue
         db.exec('DELETE FROM cas_refs WHERE attempt=?', ra.attempt)
       }
@@ -1460,12 +2094,104 @@ async function pruneCasObjectsAsync(db: Store, cutoff: number, dryRun: boolean, 
   }
 }
 
-function refOid(repoPath: string, ref: string): string | undefined {
-  const res = spawnSync('git', ['-C', repoPath, 'rev-parse', '--verify', '--quiet', ref], {
+type RefProbe =
+  | { state: 'present'; oid: string }
+  | { state: 'absent' }
+  | { state: 'error'; reason: string }
+
+// R47 P2-13, P2-14 & R48 P1-07: Bounded timeout, symbolic-ref rejection (`symbolic-ref -q`),
+// and explicit distinction between confirmed ref absence (exit code 1 with zero stderr/error/signal)
+// and probe failures so transient errors or symbolic refs NEVER delete target branches or lose ownership!
+function refOid(repoPath: string, ref: string): RefProbe {
+  const baseArgs = ['-C', repoPath, '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false']
+  const sym = spawnSync('git', [...baseArgs, 'symbolic-ref', '--quiet', ref], {
     encoding: 'utf8',
     env: gitEnv(),
+    timeout: 30000,
   })
-  return res.status === 0 ? res.stdout.trim() || undefined : undefined
+  if (sym.error || sym.signal !== null) {
+    return { state: 'error', reason: sym.error?.message ?? 'signal ' + String(sym.signal) }
+  }
+  if (sym.status === 0) {
+    return { state: 'error', reason: 'ref is symbolic' }
+  }
+  if (sym.status !== 1 || (sym.stderr || '').trim()) {
+    return { state: 'error', reason: (sym.stderr || '').trim() || 'symbolic-ref exit ' + String(sym.status) }
+  }
+  const res = spawnSync('git', [...baseArgs, 'rev-parse', '--verify', '--quiet', ref], {
+    encoding: 'utf8',
+    env: gitEnv(),
+    timeout: 30000,
+  })
+  if (res.error || res.signal !== null) {
+    return { state: 'error', reason: res.error?.message ?? 'signal ' + String(res.signal) }
+  }
+  if (res.status === 0) {
+    const oid = res.stdout.trim()
+    if (/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(oid)) return { state: 'present', oid }
+    return { state: 'error', reason: 'unexpected rev-parse output' }
+  }
+  if (res.status === 1 && !(res.stderr || '').trim()) return { state: 'absent' }
+  return { state: 'error', reason: (res.stderr || '').trim() || 'git exit ' + String(res.status) }
+}
+
+async function refOidAsync(repoPath: string, ref: string): Promise<RefProbe> {
+  const baseArgs = ['-C', repoPath, '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false']
+  try {
+    const sym = await spawnGitGcAsync([...baseArgs, 'symbolic-ref', '--quiet', ref], 30000)
+    if (sym.signal !== null) return { state: 'error', reason: 'signal ' + String(sym.signal) }
+    if (sym.status === 0) return { state: 'error', reason: 'ref is symbolic' }
+    if (sym.status !== 1 || sym.stderr.trim()) {
+      return { state: 'error', reason: sym.stderr.trim() || 'symbolic-ref exit ' + String(sym.status) }
+    }
+    const res = await spawnGitGcAsync([...baseArgs, 'rev-parse', '--verify', '--quiet', ref], 30000)
+    if (res.signal !== null) return { state: 'error', reason: 'signal ' + String(res.signal) }
+    if (res.status === 0) {
+      const oid = res.stdout.trim()
+      if (/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(oid)) return { state: 'present', oid }
+      return { state: 'error', reason: 'unexpected rev-parse output' }
+    }
+    if (res.status === 1 && !res.stderr.trim()) return { state: 'absent' }
+    return { state: 'error', reason: res.stderr.trim() || 'git exit ' + String(res.status) }
+  } catch (e: any) {
+    return { state: 'error', reason: e?.message ?? String(e) }
+  }
+}
+
+async function deleteBranchRefAtomicAsync(
+  repoPath: string,
+  fullRef: string,
+  expectedOid: string,
+): Promise<{ ok: boolean; checkedOut?: boolean; stderr?: string }> {
+  try {
+    const res = await spawnGitGcAsync(
+      [
+        '-C',
+        repoPath,
+        '-c',
+        'core.hooksPath=/dev/null',
+        '-c',
+        'core.fsmonitor=false',
+        'push',
+        '--no-verify',
+        '--no-signed',
+        '--receive-pack=git -c core.hooksPath=/dev/null -c receive.denyCurrentBranch=refuse -c receive.denyDeleteCurrent=refuse -c receive.denyDeletes=false receive-pack',
+        '--force-with-lease=' + fullRef + ':' + expectedOid,
+        '.',
+        ':' + fullRef,
+      ],
+      30000,
+    )
+    if (res.status === 0 && res.signal === null) return { ok: true }
+    const stderr = res.stderr.trim()
+    const checkedOut =
+      /branch is currently checked out|refusing to update checked out branch|refusing to delete the current branch/i.test(
+        stderr,
+      )
+    return { ok: false, checkedOut, stderr }
+  } catch (e: any) {
+    return { ok: false, stderr: e?.message ?? String(e) }
+  }
 }
 
 type RecordedInventory =
@@ -1473,34 +2199,51 @@ type RecordedInventory =
   | { state: 'unknown' }
   | { state: 'absent' }
 
-function readRecordedGcInventory(attemptRef?: string): RecordedInventory {
+export function readRecordedGcInventory(attemptRef?: string): RecordedInventory {
   if (!attemptRef) return { state: 'absent' }
   const p = join(dir(attemptRef), 'checkpoint')
-  if (!existsSync(p)) return { state: 'absent' }
+  const r = readJsonNonBlockingGc(p)
+  if (!r.ok) return r.missing ? { state: 'absent' } : { state: 'unknown' }
+  const parsed = r.data
+  if (parsed?.gcInventoryState === 'unknown') return { state: 'unknown' }
+  if (typeof parsed?.gcInventory === 'string')
+    return { state: 'ready', digest: parsed.gcInventory }
+  return { state: 'absent' }
+}
+
+// R50 P2-12: Off-thread cached checkpoint GC inventory reader for async GC paths so large
+// up-to-64 MiB checkpoint files are NEVER synchronously read/parsed on the scheduler thread
+// (and never repeatedly parsed across inspection + quarantine + recheck in one GC sweep)!
+async function readRecordedGcInventoryAsync(
+  attemptRef?: string,
+  cache?: Map<string, RecordedInventory>,
+): Promise<RecordedInventory> {
+  if (!attemptRef) return { state: 'absent' }
+  const cached = cache?.get(attemptRef)
+  if (cached) return cached
+  let res: RecordedInventory
   try {
-    const parsed = JSON.parse(readFileSync(p, 'utf8'))
-    if (parsed?.gcInventoryState === 'unknown') return { state: 'unknown' }
-    if (typeof parsed?.gcInventory === 'string')
-      return { state: 'ready', digest: parsed.gcInventory }
-    return { state: 'absent' }
+    res = await runGcWorker<RecordedInventory>({
+      mode: 'read-recorded-gc-inventory',
+      attemptRef,
+    })
   } catch {
-    return { state: 'unknown' }
+    res = { state: 'unknown' }
   }
+  cache?.set(attemptRef, res)
+  return res
 }
 
 function readGitInitialMetaInventory(taskId: string, expectedIdentity: string): RecordedInventory {
   const p = join(state, 'worktree-meta', taskId + '.json')
-  if (!existsSync(p)) return { state: 'absent' }
-  try {
-    const parsed = JSON.parse(readFileSync(p, 'utf8'))
-    if (parsed?.identity && parsed.identity !== expectedIdentity) return { state: 'unknown' }
-    if (parsed?.gcInventoryState === 'unknown') return { state: 'unknown' }
-    if (typeof parsed?.gcInventory === 'string')
-      return { state: 'ready', digest: parsed.gcInventory }
-    return { state: 'absent' }
-  } catch {
-    return { state: 'unknown' }
-  }
+  const r = readJsonNonBlockingGc(p, 1024 * 1024)
+  if (!r.ok) return r.missing ? { state: 'absent' } : { state: 'unknown' }
+  const parsed = r.data
+  if (parsed?.identity && parsed.identity !== expectedIdentity) return { state: 'unknown' }
+  if (parsed?.gcInventoryState === 'unknown') return { state: 'unknown' }
+  if (typeof parsed?.gcInventory === 'string')
+    return { state: 'ready', digest: parsed.gcInventory }
+  return { state: 'absent' }
 }
 
 function removeGitInitialMeta(taskId: string) {
@@ -1517,28 +2260,26 @@ function readCopyManifestInventories(copyDir: string): {
   parsed?: any
 } {
   const p = join(copyDir, 'manifest')
-  const st = lstatSync(p, { throwIfNoEntry: false })
-  if (!st || !st.isFile() || st.isSymbolicLink()) {
-    return { workInit: { state: 'absent' }, baseInit: { state: 'absent' }, manifestValid: false }
+  const r = readJsonNonBlockingGc(p)
+  if (!r.ok) {
+    return r.missing
+      ? { workInit: { state: 'absent' }, baseInit: { state: 'absent' }, manifestValid: false }
+      : { workInit: { state: 'unknown' }, baseInit: { state: 'unknown' }, manifestValid: false }
   }
-  try {
-    const parsed = JSON.parse(readFileSync(p, 'utf8'))
-    const workInit: RecordedInventory =
-      parsed?.initialGcInventoryState === 'unknown'
-        ? { state: 'unknown' }
-        : typeof parsed?.initialGcInventory === 'string'
-          ? { state: 'ready', digest: parsed.initialGcInventory }
-          : { state: 'absent' }
-    const baseInit: RecordedInventory =
-      parsed?.baseGcInventoryState === 'unknown'
-        ? { state: 'unknown' }
-        : typeof parsed?.baseGcInventory === 'string'
-          ? { state: 'ready', digest: parsed.baseGcInventory }
-          : { state: 'absent' }
-    return { workInit, baseInit, manifestValid: true, parsed }
-  } catch {
-    return { workInit: { state: 'unknown' }, baseInit: { state: 'unknown' }, manifestValid: false }
-  }
+  const parsed = r.data
+  const workInit: RecordedInventory =
+    parsed?.initialGcInventoryState === 'unknown'
+      ? { state: 'unknown' }
+      : typeof parsed?.initialGcInventory === 'string'
+        ? { state: 'ready', digest: parsed.initialGcInventory }
+        : { state: 'absent' }
+  const baseInit: RecordedInventory =
+    parsed?.baseGcInventoryState === 'unknown'
+      ? { state: 'unknown' }
+      : typeof parsed?.baseGcInventory === 'string'
+        ? { state: 'ready', digest: parsed.baseGcInventory }
+        : { state: 'absent' }
+  return { workInit, baseInit, manifestValid: true, parsed }
 }
 
 // P2-01: Independent, idempotent deletion of persisted private task branch (`refs/heads/omen/<task>`)
@@ -1574,8 +2315,14 @@ function finalizePendingReclaimBranch(
   const shared = common(row.repo_path)
   const runDel = (): { deleted: boolean; skippedReason?: string } => {
     const fullRef = 'refs/heads/' + row.branch!
-    const tip = refOid(row.repo_path!, fullRef)
-    if (!tip) {
+    const probe = refOid(row.repo_path!, fullRef)
+    if (probe.state === 'error') {
+      return {
+        deleted: false,
+        skippedReason: 'branch probe failed (' + probe.reason + '): ' + row.branch,
+      }
+    }
+    if (probe.state === 'absent') {
       if (!dryRun) {
         db.exec(
           "UPDATE gc_reclaims SET branch_state='deleted',updated=? WHERE id=?",
@@ -1585,6 +2332,7 @@ function finalizePendingReclaimBranch(
       }
       return { deleted: false }
     }
+    const tip = probe.oid
     if (tip !== row.branch_base) {
       if (!dryRun) {
         db.exec(
@@ -1739,8 +2487,13 @@ function verifyLegacyCopyBaseAgainstManifest(baseDir: string, manifestFiles: unk
         ok = false
         return
       }
-      const fd = openSync(full, constants.O_RDONLY | constants.O_NOFOLLOW)
+      const fd = openSync(full, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
       try {
+        const fdSt = fstatSync(fd)
+        if (!fdSt.isFile() || fdSt.size !== exp.size) {
+          ok = false
+          return
+        }
         const data = readFileSync(fd)
         if (data.length !== exp.size || hash(data) !== exp.digest) {
           ok = false
@@ -1758,6 +2511,108 @@ function verifyLegacyCopyBaseAgainstManifest(baseDir: string, manifestFiles: unk
     return false
   }
   return ok && matched === expected.size
+}
+
+async function finalizePendingReclaimBranchAsync(
+  db: Store,
+  row: GcReclaimRow,
+  dryRun: boolean,
+  alreadyLockedGit = false,
+): Promise<{ deleted: boolean; skippedReason?: string }> {
+  if (
+    row.branch_state !== 'pending' ||
+    !row.branch ||
+    !row.branch_base ||
+    !row.branch.startsWith('omen/') ||
+    row.branch.startsWith('omen/run-') ||
+    !row.repo_path ||
+    !row.repo_common
+  ) {
+    if (!dryRun && row.branch_state === 'pending') {
+      db.exec("UPDATE gc_reclaims SET branch_state='none',updated=? WHERE id=?", Date.now(), row.id)
+    }
+    return { deleted: false }
+  }
+  if (!existsSync(row.repo_path) || (await gitStateAsync(row.repo_path)) !== 'VALID') {
+    return { deleted: false, skippedReason: 'branch delete repo unavailable: ' + row.branch }
+  }
+  const shared = await commonAsync(row.repo_path)
+  if (identity(shared) !== row.repo_common) {
+    return { deleted: false, skippedReason: 'branch delete repo unavailable: ' + row.branch }
+  }
+  const runDel = async (): Promise<{ deleted: boolean; skippedReason?: string }> => {
+    const fullRef = 'refs/heads/' + row.branch!
+    const probe = await refOidAsync(row.repo_path!, fullRef)
+    if (probe.state === 'error') {
+      return {
+        deleted: false,
+        skippedReason: 'branch probe failed (' + probe.reason + '): ' + row.branch,
+      }
+    }
+    if (probe.state === 'absent') {
+      if (!dryRun) {
+        db.exec(
+          "UPDATE gc_reclaims SET branch_state='deleted',updated=? WHERE id=?",
+          Date.now(),
+          row.id,
+        )
+      }
+      return { deleted: false }
+    }
+    const tip = probe.oid
+    if (tip !== row.branch_base) {
+      if (!dryRun) {
+        db.exec(
+          "UPDATE gc_reclaims SET branch_state='skipped',updated=? WHERE id=?",
+          Date.now(),
+          row.id,
+        )
+      }
+      return { deleted: false, skippedReason: 'branch diverged from base: ' + row.branch }
+    }
+    if (dryRun) {
+      const checked = (await listWorktreesAsync(row.repo_path!)).some(
+        (w) => w.branch === fullRef && w.path !== row.quarantine_path,
+      )
+      if (checked) return { deleted: false, skippedReason: 'branch checked out: ' + row.branch }
+      return { deleted: true }
+    }
+    const del = await deleteBranchRefAtomicAsync(row.repo_path!, fullRef, row.branch_base!)
+    if (del.ok) {
+      db.exec(
+        "UPDATE gc_reclaims SET branch_state='deleted',updated=? WHERE id=?",
+        Date.now(),
+        row.id,
+      )
+      return { deleted: true }
+    }
+    if (del.checkedOut) {
+      let repoKey = ''
+      try {
+        repoKey = db.task(row.task).spec.repo
+      } catch {}
+      db.exec(
+        "INSERT OR REPLACE INTO ref_ownership(repo_common,ref_name,run,repo_key,repo_path,owned_oid,publication_id,state,updated) VALUES(?,?,?,?,?,?,?,'owned',?)",
+        row.repo_common,
+        fullRef,
+        row.run,
+        repoKey,
+        row.repo_path,
+        row.branch_base,
+        row.task,
+        Date.now(),
+      )
+      db.exec(
+        "UPDATE gc_reclaims SET branch_state='skipped',updated=? WHERE id=?",
+        Date.now(),
+        row.id,
+      )
+      return { deleted: false, skippedReason: 'branch checked out: ' + row.branch }
+    }
+    return { deleted: false, skippedReason: 'branch delete skipped: ' + row.branch }
+  }
+  if (alreadyLockedGit) return await runDel()
+  return await withGitAdminLockAsync(identity(shared), runDel, 30)
 }
 
 // P1-02 & P1-03: Guarded crash-recoverable batch abort (`quarantined -> restoring -> aborted`).
@@ -2375,10 +3230,12 @@ function inspectGitWorktree(
             reason: 'worktree physical files changed from initial allocation: ' + task.id,
           }
         }
-      } else if (git(wtPath, 'ls-files', '--others', '-z').length > 0) {
+      } else {
+        // R46 P1-11: Fail closed when BOTH checkpoint and initial `worktree-meta` physical
+        // inventories are absent (never silently downgrade to `ls-files --others`!).
         return {
           state: 'modified',
-          reason: 'worktree has untracked or ignored files without inventory: ' + task.id,
+          reason: 'worktree lacks both checkpoint and initial physical GC inventory: ' + task.id,
         }
       }
     }
@@ -2447,7 +3304,9 @@ function inspectCopyWorktree(
   const manifestInfo = readCopyManifestInventories(copyDir)
   if (
     !manifestInfo.manifestValid ||
+    !Array.isArray(manifestInfo.parsed?.files) ||
     manifestInfo.parsed?.baseline !== w.baseline ||
+    hash(stable(manifestInfo.parsed.files)) !== w.baseline ||
     manifestInfo.parsed?.origin !== w.origin ||
     manifestInfo.parsed?.originIdentity !== w.originIdentity ||
     manifestInfo.parsed?.identity !== w.identity
@@ -2598,11 +3457,14 @@ function spawnGitGcAsync(
       } catch {}
     }, timeoutMs)
     timer.unref?.()
-    child.stdout.on('data', (c: Buffer) => out.push(c))
-    child.stderr.on('data', (c: Buffer) => errChunks.push(c))
+    // R57 P1-02: Register `error` listener immediately and bind streams only after `'spawn'`.
     child.on('error', (e) => {
       clearTimeout(timer)
       rej(e)
+    })
+    child.once('spawn', () => {
+      child.stdout?.on('data', (c: Buffer) => out.push(c))
+      child.stderr?.on('data', (c: Buffer) => errChunks.push(c))
     })
     child.on('close', (status, signal) => {
       clearTimeout(timer)
@@ -2618,6 +3480,64 @@ function spawnGitGcAsync(
       })
     })
   })
+}
+
+async function gitStateAsync(root: string): Promise<GitState> {
+  let meta
+  try {
+    meta = await lstat(join(root, '.git'))
+  } catch (e: any) {
+    if (e?.code === 'ENOENT' || e?.code === 'ENOTDIR') return 'NONE'
+    if (isTransientFsError(e)) {
+      throw new OperationalFsError(
+        'Transient error probing .git in ' + root + ': ' + (e?.message ?? String(e)),
+        e?.code,
+      )
+    }
+    return 'BROKEN'
+  }
+  if (!meta.isFile() && !meta.isDirectory()) return 'BROKEN'
+  const baseArgs = ['-C', root, '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false']
+  try {
+    const top = await spawnGitGcAsync([...baseArgs, 'rev-parse', '--show-toplevel'])
+    if (top.status !== 0 || top.signal !== null) return 'BROKEN'
+    if ((await realpath(top.stdout.trim())) !== (await realpath(root))) return 'BROKEN'
+    const head = await spawnGitGcAsync([...baseArgs, 'rev-parse', '--verify', 'HEAD^{commit}'])
+    if (head.status === 0 && head.signal === null) return 'VALID'
+    const sym = await spawnGitGcAsync([...baseArgs, 'symbolic-ref', '-q', 'HEAD'])
+    if (sym.status !== 0 || sym.signal !== null) return 'BROKEN'
+    const ref = sym.stdout.trim()
+    if (!ref.startsWith('refs/heads/')) return 'BROKEN'
+    const showRef = await spawnGitGcAsync([...baseArgs, 'show-ref', '--verify', '--quiet', ref])
+    if (showRef.status === 1 && showRef.signal === null) {
+      const revs = await spawnGitGcAsync([...baseArgs, 'rev-list', '--all', '--max-count=1'])
+      if (revs.status === 0 && revs.signal === null && !revs.stdout.trim()) return 'UNBORN'
+    }
+  } catch (e: any) {
+    if (isTransientFsError(e)) {
+      throw new OperationalFsError(
+        'Transient error inspecting Git state in ' + root + ': ' + (e?.message ?? String(e)),
+        e?.code,
+      )
+    }
+  }
+  return 'BROKEN'
+}
+
+async function commonAsync(root: string): Promise<string> {
+  const r = await spawnGitGcAsync([
+    '-C',
+    root,
+    '-c',
+    'core.hooksPath=/dev/null',
+    '-c',
+    'core.fsmonitor=false',
+    'rev-parse',
+    '--path-format=absolute',
+    '--git-common-dir',
+  ])
+  if (r.status !== 0 || r.signal !== null) throw Error('git common-dir failed: ' + r.stderr)
+  return await realpath(r.stdout.trim())
 }
 
 async function listWorktreesAsync(root: string): Promise<WorktreeRecord[]> {
@@ -2681,6 +3601,7 @@ async function inspectGitWorktreeAsync(
   repoPath: string | undefined,
   worktreeList: WorktreeRecord[] | undefined,
   physicalPathOverride?: string,
+  recInvCache?: Map<string, RecordedInventory>,
 ): Promise<{ state: InspectState; reason?: string; codeDigest?: string; invDigest?: string }> {
   const w = task.work
   if (!w || w.kind !== 'git') {
@@ -2708,8 +3629,8 @@ async function inspectGitWorktreeAsync(
   if (
     !repoPath ||
     !existsSync(repoPath) ||
-    gitState(repoPath) !== 'VALID' ||
-    identity(common(repoPath)) !== w.common
+    (await gitStateAsync(repoPath)) !== 'VALID' ||
+    identity(await commonAsync(repoPath)) !== w.common
   ) {
     return {
       state: 'identity-mismatch',
@@ -2733,7 +3654,7 @@ async function inspectGitWorktreeAsync(
     }
   }
   try {
-    if (identity(common(wtPath)) !== w.common) {
+    if (identity(await commonAsync(wtPath)) !== w.common) {
       return { state: 'identity-mismatch', reason: 'worktree common-dir mismatch: ' + task.id }
     }
     const idxFlags = await hasSpecialGitIndexFlagsAsync(wtPath)
@@ -2762,7 +3683,7 @@ async function inspectGitWorktreeAsync(
     if (currentInv.state !== 'ready') {
       return { state: 'modified', reason: currentInv.reason + ': ' + task.id }
     }
-    const recorded = readRecordedGcInventory(task.ref)
+    const recorded = await readRecordedGcInventoryAsync(task.ref, recInvCache)
     if (recorded.state === 'unknown') {
       return { state: 'modified', reason: 'worktree GC inventory unknown (preserved): ' + task.id }
     }
@@ -2788,12 +3709,11 @@ async function inspectGitWorktreeAsync(
           }
         }
       } else {
-        const oth = await spawnGitGcAsync(['-C', wtPath, 'ls-files', '--others', '-z'])
-        if (oth.status !== 0 || oth.signal !== null || oth.stdout.length > 0) {
-          return {
-            state: 'modified',
-            reason: 'worktree has untracked or ignored files without inventory: ' + task.id,
-          }
+        // R46 P1-11: Fail closed when BOTH checkpoint and initial `worktree-meta` physical
+        // inventories are absent (never silently downgrade to `ls-files --others`!).
+        return {
+          state: 'modified',
+          reason: 'worktree lacks both checkpoint and initial physical GC inventory: ' + task.id,
         }
       }
     }
@@ -2807,6 +3727,7 @@ async function inspectCopyWorktreeAsync(
   task: Task,
   copyRoot: string,
   containerOverride?: string,
+  recInvCache?: Map<string, RecordedInventory>,
 ): Promise<{ state: InspectState; reason?: string; codeDigest?: string; invDigest?: string }> {
   const w = task.work
   if (!w || w.kind !== 'copy') {
@@ -2853,30 +3774,35 @@ async function inspectCopyWorktreeAsync(
   } catch {
     return { state: 'modified', reason: 'copy container inspection failed: ' + task.id }
   }
-  const manifestInfo = readCopyManifestInventories(copyDir)
-  if (
-    !manifestInfo.manifestValid ||
-    manifestInfo.parsed?.baseline !== w.baseline ||
-    manifestInfo.parsed?.origin !== w.origin ||
-    manifestInfo.parsed?.originIdentity !== w.originIdentity ||
-    manifestInfo.parsed?.identity !== w.identity
-  ) {
-    return { state: 'identity-mismatch', reason: 'copy manifest mismatch: ' + task.id }
+  // R49 P1-08 & P2-11: Read, parse, bind `hash(stable(files)) === baseline`, and (for legacy
+  // manifests lacking `baseGcInventory`) verify `base/` OFF the scheduler event loop!
+  let manifestRes: ReturnType<typeof inspectCopyGcManifestSync>
+  try {
+    manifestRes = await runGcWorker<ReturnType<typeof inspectCopyGcManifestSync>>({
+      mode: 'inspect-copy-gc-manifest',
+      copyDir,
+      work: w,
+    })
+  } catch {
+    return { state: 'modified', reason: 'copy manifest inspection failed: ' + task.id }
+  }
+  if (!manifestRes.ok) {
+    return { state: manifestRes.state, reason: manifestRes.reason + ': ' + task.id }
   }
   try {
     const currentBaseInv = await computeCopyGcInventoryAsync(baseDir)
     if (currentBaseInv.state !== 'ready') {
       return { state: 'modified', reason: 'copy base inventory unavailable: ' + task.id }
     }
-    if (manifestInfo.baseInit.state === 'unknown') {
+    if (manifestRes.baseInit.state === 'unknown') {
       return { state: 'modified', reason: 'copy base initial inventory unknown: ' + task.id }
     }
-    if (manifestInfo.baseInit.state === 'ready') {
-      if (currentBaseInv.digest !== manifestInfo.baseInit.digest) {
+    if (manifestRes.baseInit.state === 'ready') {
+      if (currentBaseInv.digest !== manifestRes.baseInit.digest) {
         return { state: 'modified', reason: 'copy base directory was modified: ' + task.id }
       }
     } else {
-      if (!verifyLegacyCopyBaseAgainstManifest(baseDir, manifestInfo.parsed?.files)) {
+      if (!manifestRes.legacyBaseOk) {
         return {
           state: 'modified',
           reason: 'legacy copy base directory modified or contains unexpected entries: ' + task.id,
@@ -2884,13 +3810,15 @@ async function inspectCopyWorktreeAsync(
       }
     }
     const snap = await copySnapshotAsync(w, workDir)
+    // R52 P2-10: Reuse `snap.filesDigest` computed incrementally inside `copySnapshotAsync()`
+    // instead of synchronously re-serializing `hash(stable(snap.files))` on the scheduler thread!
     const codeOk = task.expected
       ? snap.digest === task.expected
-      : hash(stable(snap.files)) === w.baseline
+      : snap.filesDigest === w.baseline
     if (!codeOk) {
       return { state: 'modified', reason: 'copy modified after checkpoint: ' + task.id }
     }
-    const recorded = readRecordedGcInventory(task.ref)
+    const recorded = await readRecordedGcInventoryAsync(task.ref, recInvCache)
     if (recorded.state === 'unknown') {
       return { state: 'modified', reason: 'copy GC inventory unknown (preserved): ' + task.id }
     }
@@ -2907,8 +3835,8 @@ async function inspectCopyWorktreeAsync(
       }
     } else {
       if (
-        manifestInfo.workInit.state !== 'ready' ||
-        currentInv.digest !== manifestInfo.workInit.digest
+        manifestRes.workInit.state !== 'ready' ||
+        currentInv.digest !== manifestRes.workInit.digest
       ) {
         return {
           state: 'modified',
@@ -2929,6 +3857,7 @@ async function checkQuarantinedRowSafetyAsync(
   canonicalWtRoot: string,
   canonicalCopyRoot: string,
   worktreeList?: WorktreeRecord[],
+  recInvCache?: Map<string, RecordedInventory>,
 ): Promise<{ ok: true } | { ok: false; kind: 'open-handle' | 'modified'; reason: string }> {
   const dirHandles = await checkOpenHandlesUnderAsync(r.quarantine_path)
   if (!dirHandles.ok) {
@@ -2965,8 +3894,9 @@ async function checkQuarantinedRowSafetyAsync(
           r.repo_path ?? undefined,
           worktreeList,
           r.quarantine_path,
+          recInvCache,
         )
-      : await inspectCopyWorktreeAsync(task, canonicalCopyRoot, r.quarantine_path)
+      : await inspectCopyWorktreeAsync(task, canonicalCopyRoot, r.quarantine_path, recInvCache)
   const digestsMatch =
     recheck.state === 'removable' &&
     (!r.quarantine_digest || recheck.codeDigest === r.quarantine_digest) &&
@@ -2989,6 +3919,7 @@ async function finalizeCommittedMemberAsync(
   canonicalCopyRoot: string,
   worktreeList: WorktreeRecord[] | undefined,
   lockedGit: boolean,
+  recInvCache?: Map<string, RecordedInventory>,
 ): Promise<{ status: 'released' | 'reconcile'; branchDeleted: boolean; reason?: string }> {
   const row = backfillLegacyReclaimBranch(db, rawRow)
   const qExists = existsSync(row.quarantine_path)
@@ -2997,7 +3928,7 @@ async function finalizeCommittedMemberAsync(
   if (row.state === 'released') {
     const bRes =
       row.branch_state === 'pending'
-        ? finalizePendingReclaimBranch(db, row, false, lockedGit)
+        ? await finalizePendingReclaimBranchAsync(db, row, false, lockedGit)
         : { deleted: false }
     return { status: 'released', branchDeleted: bRes.deleted, reason: bRes.skippedReason }
   }
@@ -3005,7 +3936,7 @@ async function finalizeCommittedMemberAsync(
     db.markWorkspaceReleased(row.task)
     removeGitInitialMeta(row.task)
     db.exec("UPDATE gc_reclaims SET state='released',updated=? WHERE id=?", Date.now(), row.id)
-    const bRes = finalizePendingReclaimBranch(db, row, false, lockedGit)
+    const bRes = await finalizePendingReclaimBranchAsync(db, row, false, lockedGit)
     return { status: 'released', branchDeleted: bRes.deleted, reason: bRes.skippedReason }
   }
   if (row.state === 'deleting' && qExists) {
@@ -3030,6 +3961,7 @@ async function finalizeCommittedMemberAsync(
       canonicalWtRoot,
       canonicalCopyRoot,
       freshList,
+      recInvCache,
     )
     if (!safety.ok) {
       const reason =
@@ -3080,7 +4012,7 @@ async function finalizeCommittedMemberAsync(
     db.markWorkspaceReleased(row.task)
     removeGitInitialMeta(row.task)
     db.exec("UPDATE gc_reclaims SET state='released',updated=? WHERE id=?", Date.now(), row.id)
-    const bRes = finalizePendingReclaimBranch(db, row, false, lockedGit)
+    const bRes = await finalizePendingReclaimBranchAsync(db, row, false, lockedGit)
     return { status: 'released', branchDeleted: bRes.deleted, reason: bRes.skippedReason }
   }
   const reason = 'Unexpected member state (' + row.state + ') in deletion_committed GC batch'
@@ -3208,12 +4140,9 @@ export async function restoreQuarantinedForRetryAsync(
           const sharedIds: string[] = []
           for (const m of preMembers) {
             if (m.kind !== 'git' || !m.repo_path) continue
-            if (
-              existsSync(m.repo_path) &&
-              gitState(m.repo_path) === 'VALID' &&
-              (!m.repo_common || identity(common(m.repo_path)) === m.repo_common)
-            ) {
-              sharedIds.push(identity(common(m.repo_path)))
+            if (existsSync(m.repo_path) && (await gitStateAsync(m.repo_path)) === 'VALID') {
+              const sharedId = identity(await commonAsync(m.repo_path))
+              if (!m.repo_common || sharedId === m.repo_common) sharedIds.push(sharedId)
             }
           }
           await withMultipleGitAdminLocksAsync(sharedIds, async () => {
@@ -3352,6 +4281,7 @@ export async function recoverGcReclaimsAsync(
   const committedBatches = db.rows(
     "SELECT * FROM gc_batches WHERE state='deletion_committed' ORDER BY created",
   ) as GcBatchRow[]
+  const recInvCacheRec = new Map<string, RecordedInventory>()
   const excludedForwardBatchIds = new Set<string>(
     db
       .rows("SELECT id FROM gc_batches WHERE state IN ('deletion_committed','reconcile')")
@@ -3370,12 +4300,9 @@ export async function recoverGcReclaimsAsync(
       const sharedIds: string[] = []
       for (const m of members) {
         if (m.kind !== 'git' || !m.repo_path) continue
-        if (
-          existsSync(m.repo_path) &&
-          gitState(m.repo_path) === 'VALID' &&
-          (!m.repo_common || identity(common(m.repo_path)) === m.repo_common)
-        ) {
-          sharedIds.push(identity(common(m.repo_path)))
+        if (existsSync(m.repo_path) && (await gitStateAsync(m.repo_path)) === 'VALID') {
+          const sharedId = identity(await commonAsync(m.repo_path))
+          if (!m.repo_common || sharedId === m.repo_common) sharedIds.push(sharedId)
         }
       }
       await withMultipleGitAdminLocksAsync(sharedIds, async () => {
@@ -3399,8 +4326,8 @@ export async function recoverGcReclaimsAsync(
             rawRow.kind === 'git' &&
             Boolean(rawRow.repo_path) &&
             existsSync(rawRow.repo_path!) &&
-            gitState(rawRow.repo_path!) === 'VALID' &&
-            sharedIds.includes(identity(common(rawRow.repo_path!)))
+            (await gitStateAsync(rawRow.repo_path!)) === 'VALID' &&
+            sharedIds.includes(identity(await commonAsync(rawRow.repo_path!)))
           let task: Task | undefined
           try {
             task = db.task(rawRow.task)
@@ -3413,6 +4340,7 @@ export async function recoverGcReclaimsAsync(
             canonicalCopyRootRec,
             rawRow.repo_path ? worktreeLists.get(rawRow.repo_path) : undefined,
             lockedGit,
+            recInvCacheRec,
           )
           if (res.branchDeleted) branchesDeleted++
           if (res.status === 'released') {
@@ -3438,11 +4366,11 @@ export async function recoverGcReclaimsAsync(
       continue
     const row = backfillLegacyReclaimBranch(db, rawRow)
     if (row.state === 'released' && row.branch_state === 'pending') {
-      if (row.repo_path && existsSync(row.repo_path) && gitState(row.repo_path) === 'VALID') {
-        const sharedId = identity(common(row.repo_path))
+      if (row.repo_path && existsSync(row.repo_path) && (await gitStateAsync(row.repo_path)) === 'VALID') {
+        const sharedId = identity(await commonAsync(row.repo_path))
         const bRes = await withGitAdminLockAsync(
           sharedId,
-          () => finalizePendingReclaimBranch(db, row, false, true),
+          () => finalizePendingReclaimBranchAsync(db, row, false, true),
           30,
         )
         if (bRes.deleted) branchesDeleted++
@@ -3460,11 +4388,11 @@ export async function recoverGcReclaimsAsync(
       removeGitInitialMeta(row.task)
       db.exec("UPDATE gc_reclaims SET state='released',updated=? WHERE id=?", Date.now(), row.id)
       finalized++
-      if (row.repo_path && existsSync(row.repo_path) && gitState(row.repo_path) === 'VALID') {
-        const sharedId = identity(common(row.repo_path))
+      if (row.repo_path && existsSync(row.repo_path) && (await gitStateAsync(row.repo_path)) === 'VALID') {
+        const sharedId = identity(await commonAsync(row.repo_path))
         const bRes = await withGitAdminLockAsync(
           sharedId,
-          () => finalizePendingReclaimBranch(db, row, false, true),
+          () => finalizePendingReclaimBranchAsync(db, row, false, true),
           30,
         )
         if (bRes.deleted) branchesDeleted++
@@ -3513,44 +4441,52 @@ export async function recoverGcReclaimsAsync(
         row.repo_path &&
         row.repo_common &&
         existsSync(row.repo_path) &&
-        gitState(row.repo_path) === 'VALID' &&
-        identity(common(row.repo_path)) === row.repo_common
+        (await gitStateAsync(row.repo_path)) === 'VALID'
       ) {
-        const shared = common(row.repo_path)
-        await withGitAdminLockAsync(
-          identity(shared),
-          async () => {
-            let listed = (await listWorktreesAsync(row.repo_path!)).some(
-              (e) => e.path === row.orig_path,
-            )
-            if (
-              !listed &&
-              canRepairPartialGitWorktreeMove(shared, row.orig_path, row.quarantine_path)
-            ) {
-              await spawnGitGcAsync(['-C', row.repo_path!, 'worktree', 'repair', row.orig_path])
-              listed = (await listWorktreesAsync(row.repo_path!)).some(
+        const shared = await commonAsync(row.repo_path)
+        if (identity(shared) === row.repo_common) {
+          await withGitAdminLockAsync(
+            identity(shared),
+            async () => {
+              let listed = (await listWorktreesAsync(row.repo_path!)).some(
                 (e) => e.path === row.orig_path,
               )
-            }
-            if (listed && identity(row.orig_path) === row.work_identity) {
-              db.exec(
-                "UPDATE gc_reclaims SET state='restored',detail=NULL,updated=? WHERE id=?",
-                Date.now(),
-                row.id,
-              )
-              restored++
-            } else {
-              db.exec(
-                "UPDATE gc_reclaims SET state='reconcile',detail=?,updated=? WHERE id=?",
-                'Original Git worktree identity or registration invalid during recovery',
-                Date.now(),
-                row.id,
-              )
-              conflicts++
-            }
-          },
-          30,
-        )
+              if (
+                !listed &&
+                canRepairPartialGitWorktreeMove(shared, row.orig_path, row.quarantine_path)
+              ) {
+                await spawnGitGcAsync(['-C', row.repo_path!, 'worktree', 'repair', row.orig_path])
+                listed = (await listWorktreesAsync(row.repo_path!)).some(
+                  (e) => e.path === row.orig_path,
+                )
+              }
+              if (listed && identity(row.orig_path) === row.work_identity) {
+                db.exec(
+                  "UPDATE gc_reclaims SET state='restored',detail=NULL,updated=? WHERE id=?",
+                  Date.now(),
+                  row.id,
+                )
+                restored++
+              } else {
+                db.exec(
+                  "UPDATE gc_reclaims SET state='reconcile',detail=?,updated=? WHERE id=?",
+                  'Original Git worktree identity or registration invalid during recovery',
+                  Date.now(),
+                  row.id,
+                )
+                conflicts++
+              }
+            },
+            30,
+          )
+        } else {
+          db.exec(
+            "UPDATE gc_reclaims SET state='restored',detail=NULL,updated=? WHERE id=?",
+            Date.now(),
+            row.id,
+          )
+          restored++
+        }
       } else {
         db.exec(
           "UPDATE gc_reclaims SET state='restored',detail=NULL,updated=? WHERE id=?",
@@ -3601,6 +4537,9 @@ export async function runGcAsync(
     objectsRemoved: 0,
     skipped: [],
   }
+  // R50 P2-14 & R51 P2-08: Share one async off-thread recorded-inventory cache across ALL GC
+  // phases (quarantined safety checks, finalization, and new-batch inspections) in this GC run!
+  const recInvCache = new Map<string, RecordedInventory>()
 
   if (!dryRun) {
     try {
@@ -3616,9 +4555,11 @@ export async function runGcAsync(
   for (const row of db.outstanding()) {
     protectedTasks.add(row.job.task)
     protectedAttempts.add(row.job.attempt)
+    if (row.job.hostId) protectedAttempts.add(row.job.hostId)
     if (row.job.resumeFrom) protectedAttempts.add(row.job.resumeFrom)
   }
   addResumeProtectedAttempts(db, cutoff, protectedAttempts)
+  addActiveHostProtectedAttempts(db, protectedAttempts)
   const activeNonWorkspaceLeaseHolders = new Set<string>(
     db
       .rows(
@@ -3669,12 +4610,9 @@ export async function runGcAsync(
       const batchSharedIds: string[] = []
       for (const r of preQRows) {
         if (r.kind !== 'git' || !r.repo_path) continue
-        if (
-          existsSync(r.repo_path) &&
-          gitState(r.repo_path) === 'VALID' &&
-          (!r.repo_common || identity(common(r.repo_path)) === r.repo_common)
-        ) {
-          batchSharedIds.push(identity(common(r.repo_path)))
+        if (existsSync(r.repo_path) && (await gitStateAsync(r.repo_path)) === 'VALID') {
+          const sharedId = identity(await commonAsync(r.repo_path))
+          if (!r.repo_common || sharedId === r.repo_common) batchSharedIds.push(sharedId)
         }
       }
 
@@ -3795,6 +4733,7 @@ export async function runGcAsync(
             canonicalWtRoot,
             canonicalCopyRoot,
             r.repo_path ? worktreeLists.get(r.repo_path) : undefined,
+            recInvCache,
           )
           if (!checkRes.ok) {
             if (checkRes.kind === 'open-handle') anyOpenHandle = true
@@ -3816,7 +4755,8 @@ export async function runGcAsync(
             if (r.kind === 'git') report.worktreesRemoved++
             else report.copiesRemoved++
             if (r.branch_state === 'pending') {
-              const bDry = finalizePendingReclaimBranch(db, r, true, r.kind === 'git')
+              // R48 P2-14: Keep dry-run branch probes nonblocking inside `runGcAsync()`!
+              const bDry = await finalizePendingReclaimBranchAsync(db, r, true, r.kind === 'git')
               if (bDry.deleted) report.branchesDeleted++
               else if (bDry.skippedReason) report.skipped.push(bDry.skippedReason)
             }
@@ -3846,6 +4786,7 @@ export async function runGcAsync(
             canonicalWtRoot,
             canonicalCopyRoot,
             freshList,
+            recInvCache,
           )
           if (!finalCheck.ok) {
             if (finalCheck.kind === 'open-handle') postAnyOpen = true
@@ -3908,6 +4849,7 @@ export async function runGcAsync(
             canonicalCopyRoot,
             freshList,
             r.kind === 'git',
+            recInvCache,
           )
           if (fin.status === 'released') {
             if (r.kind === 'git') report.worktreesRemoved++
@@ -3990,13 +4932,9 @@ export async function runGcAsync(
       for (const t of tasks) {
         if (t.work?.kind !== 'git') continue
         const repoPath = cfg.repos[t.spec.repo]?.path
-        if (
-          repoPath &&
-          existsSync(repoPath) &&
-          gitState(repoPath) === 'VALID' &&
-          identity(common(repoPath)) === t.work.common
-        ) {
-          runSharedIds.push(identity(common(repoPath)))
+        if (repoPath && existsSync(repoPath) && (await gitStateAsync(repoPath)) === 'VALID') {
+          const sharedId = identity(await commonAsync(repoPath))
+          if (sharedId === t.work.common) runSharedIds.push(sharedId)
         }
       }
 
@@ -4034,9 +4972,11 @@ export async function runGcAsync(
             canonicalWtRoot,
             repoPath,
             repoPath ? worktreeLists.get(repoPath) : undefined,
+            undefined,
+            recInvCache,
           )
         } else if (t.work.kind === 'copy') {
-          res = await inspectCopyWorktreeAsync(t, canonicalCopyRoot)
+          res = await inspectCopyWorktreeAsync(t, canonicalCopyRoot, undefined, recInvCache)
         } else {
           res = { state: 'no-workspace' }
         }
@@ -4115,7 +5055,7 @@ export async function runGcAsync(
               )
               const reclaimId = id()
               const quarantinePath = join(canonicalWtRoot, '.gc-quarantine-' + reclaimId)
-              const recInv = readRecordedGcInventory(task.ref)
+              const recInv = await readRecordedGcInventoryAsync(task.ref, recInvCache)
               const ts = Date.now()
               const rowObj: GcReclaimRow = {
                 id: reclaimId,
@@ -4186,6 +5126,7 @@ export async function runGcAsync(
                 repoPath,
                 qList,
                 quarantinePath,
+                recInvCache,
               )
               if (recheck.state !== 'removable') {
                 await safeRestoreQuarantinedWorkspaceAsync(db, rowObj, true)
@@ -4213,7 +5154,7 @@ export async function runGcAsync(
               const copyDir = join(canonicalCopyRoot, task.id)
               const reclaimId = id()
               const quarantineDir = join(canonicalCopyRoot, '.gc-quarantine-' + reclaimId)
-              const recInv = readRecordedGcInventory(task.ref)
+              const recInv = await readRecordedGcInventoryAsync(task.ref, recInvCache)
               const ts = Date.now()
               const rowObj: GcReclaimRow = {
                 id: reclaimId,
@@ -4263,7 +5204,12 @@ export async function runGcAsync(
                 batchFailed = true
                 break
               }
-              const recheck = await inspectCopyWorktreeAsync(task, canonicalCopyRoot, quarantineDir)
+              const recheck = await inspectCopyWorktreeAsync(
+                task,
+                canonicalCopyRoot,
+                quarantineDir,
+                recInvCache,
+              )
               if (recheck.state !== 'removable') {
                 await safeRestoreQuarantinedWorkspaceAsync(db, rowObj, false)
                 if (recheck.reason) report.skipped.push(recheck.reason)
@@ -4379,17 +5325,27 @@ export async function runGcAsync(
           if (
             !repoPath ||
             !existsSync(repoPath) ||
-            gitState(repoPath) !== 'VALID' ||
-            identity(common(repoPath)) !== row.repo_common
+            (await gitStateAsync(repoPath)) !== 'VALID'
           ) {
             if (row.state === 'owned')
               report.skipped.push('owned ref repo unavailable: ' + row.ref_name)
             continue
           }
-          const sharedId = identity(common(repoPath))
-          const runRefCleanup = () => {
-            const tip = refOid(repoPath, row.ref_name)
-            if (!tip) {
+          const sharedId = identity(await commonAsync(repoPath))
+          if (sharedId !== row.repo_common) {
+            if (row.state === 'owned')
+              report.skipped.push('owned ref repo unavailable: ' + row.ref_name)
+            continue
+          }
+          const runRefCleanup = async () => {
+            const probe = await refOidAsync(repoPath, row.ref_name)
+            if (probe.state === 'error') {
+              report.skipped.push(
+                'owned ref probe failed (' + probe.reason + '): ' + row.ref_name,
+              )
+              return
+            }
+            if (probe.state === 'absent') {
               if (!dryRun) {
                 db.exec(
                   "UPDATE ref_ownership SET state='deleted',updated=? WHERE repo_common=? AND ref_name=?",
@@ -4400,6 +5356,7 @@ export async function runGcAsync(
               }
               return
             }
+            const tip = probe.oid
             if (row.ref_name.startsWith('refs/heads/omen/run-')) {
               report.skipped.push(
                 'integration branch preserved for explicit user cleanup: ' + row.ref_name.slice(11),
@@ -4424,23 +5381,40 @@ export async function runGcAsync(
             if (row.ref_name.startsWith('refs/omen/')) {
               if (!dryRun) {
                 try {
-                  git(repoPath, 'update-ref', '-d', row.ref_name, tip)
-                  db.exec(
-                    "UPDATE ref_ownership SET state='deleted',updated=? WHERE repo_common=? AND ref_name=?",
-                    Date.now(),
-                    row.repo_common,
+                  // R48 P1-07: Use `--no-deref` so a symbolic internal ref can NEVER delete a user branch!
+                  const delR = await spawnGitGcAsync([
+                    '-C',
+                    repoPath,
+                    '-c',
+                    'core.hooksPath=/dev/null',
+                    '-c',
+                    'core.fsmonitor=false',
+                    'update-ref',
+                    '--no-deref',
+                    '-d',
                     row.ref_name,
-                  )
+                    tip,
+                  ])
+                  if (delR.status === 0 && delR.signal === null) {
+                    db.exec(
+                      "UPDATE ref_ownership SET state='deleted',updated=? WHERE repo_common=? AND ref_name=?",
+                      Date.now(),
+                      row.repo_common,
+                      row.ref_name,
+                    )
+                  }
                 } catch {}
               }
             } else if (row.ref_name.startsWith('refs/heads/omen/')) {
               const shortBranch = row.ref_name.slice(11)
               if (dryRun) {
-                const checked = listWorktrees(repoPath).some((w) => w.branch === row.ref_name)
+                const checked = (await listWorktreesAsync(repoPath)).some(
+                  (w) => w.branch === row.ref_name,
+                )
                 if (checked) report.skipped.push('branch checked out: ' + shortBranch)
                 else report.branchesDeleted++
               } else {
-                const del = deleteBranchRefAtomic(repoPath, row.ref_name, tip)
+                const del = await deleteBranchRefAtomicAsync(repoPath, row.ref_name, tip)
                 if (del.ok) {
                   report.branchesDeleted++
                   db.exec(
@@ -4457,7 +5431,7 @@ export async function runGcAsync(
               }
             }
           }
-          if (runSharedIds.includes(sharedId)) runRefCleanup()
+          if (runSharedIds.includes(sharedId)) await runRefCleanup()
           else await withGitAdminLockAsync(sharedId, runRefCleanup, 30)
         }
         const internalRef = 'refs/omen/runs/' + runId
@@ -4471,20 +5445,33 @@ export async function runGcAsync(
             intRow?.repo_path &&
             expectedOid &&
             existsSync(intRow.repo_path) &&
-            gitState(intRow.repo_path) === 'VALID' &&
-            (!intRow.repo_common || identity(common(intRow.repo_path)) === intRow.repo_common)
+            (await gitStateAsync(intRow.repo_path)) === 'VALID'
           ) {
-            const sharedId = identity(common(intRow.repo_path))
-            const delInt = () => {
-              const tip = refOid(intRow.repo_path, internalRef)
-              if (tip && tip === expectedOid && !dryRun) {
-                try {
-                  git(intRow.repo_path, 'update-ref', '-d', internalRef, tip)
-                } catch {}
+            const sharedId = identity(await commonAsync(intRow.repo_path))
+            if (!intRow.repo_common || sharedId === intRow.repo_common) {
+              const delInt = async () => {
+                const probe = await refOidAsync(intRow.repo_path, internalRef)
+                if (probe.state === 'present' && probe.oid === expectedOid && !dryRun) {
+                  try {
+                    await spawnGitGcAsync([
+                      '-C',
+                      intRow.repo_path,
+                      '-c',
+                      'core.hooksPath=/dev/null',
+                      '-c',
+                      'core.fsmonitor=false',
+                      'update-ref',
+                      '--no-deref',
+                      '-d',
+                      internalRef,
+                      probe.oid,
+                    ])
+                  } catch {}
+                }
               }
+              if (runSharedIds.includes(sharedId)) await delInt()
+              else await withGitAdminLockAsync(sharedId, delInt, 30)
             }
-            if (runSharedIds.includes(sharedId)) delInt()
-            else await withGitAdminLockAsync(sharedId, delInt, 30)
           }
         }
       }
@@ -4556,8 +5543,8 @@ export async function runGcAsync(
       try {
         if (
           !existsSync(wtRow.repo_path) ||
-          gitState(wtRow.repo_path) !== 'VALID' ||
-          identity(common(wtRow.repo_path)) !== wtRow.repo_common
+          (await gitStateAsync(wtRow.repo_path)) !== 'VALID' ||
+          identity(await commonAsync(wtRow.repo_path)) !== wtRow.repo_common
         ) {
           report.skipped.push('orphaned integrate worktree origin unavailable: ' + entry)
           continue
@@ -4724,6 +5711,9 @@ export async function runGcAsync(
     }
   }
 
+  // Step 2D: Sweep unreferenced, expired frozen reader views (`state/reader-views/rv-*`).
+  await sweepReaderViewsAsync(db, cutoff, graceMs, dryRun, report)
+
   // Step 3 (P1-03 & F9): Sweep dead host/egress Unix sockets (`h-<id>.sock`, `e-<id>.sock`) using
   // FRESH per-socket SQLite + fresh per-candidate `/proc/net/unix` checks with ZERO async yields before `unlinkSync`!
   let sockN = 0
@@ -4787,9 +5777,11 @@ export function runGc(
   for (const row of db.outstanding()) {
     protectedTasks.add(row.job.task)
     protectedAttempts.add(row.job.attempt)
+    if (row.job.hostId) protectedAttempts.add(row.job.hostId)
     if (row.job.resumeFrom) protectedAttempts.add(row.job.resumeFrom)
   }
   addResumeProtectedAttempts(db, cutoff, protectedAttempts)
+  addActiveHostProtectedAttempts(db, protectedAttempts)
   const activeNonWorkspaceLeaseHolders = new Set<string>(
     db
       .rows(
@@ -5542,8 +6534,12 @@ export function runGc(
         const shared = common(repoPath)
         const fd = kernelLock(join(state, 'lock-' + hash('git-admin:' + identity(shared))), 30)
         try {
-          const tip = refOid(repoPath, row.ref_name)
-          if (!tip) {
+          const probe = refOid(repoPath, row.ref_name)
+          if (probe.state === 'error') {
+            report.skipped.push('owned ref probe failed (' + probe.reason + '): ' + row.ref_name)
+            continue
+          }
+          if (probe.state === 'absent') {
             if (!dryRun) {
               db.exec(
                 "UPDATE ref_ownership SET state='deleted',updated=? WHERE repo_common=? AND ref_name=?",
@@ -5554,6 +6550,7 @@ export function runGc(
             }
             continue
           }
+          const tip = probe.oid
           if (row.ref_name.startsWith('refs/heads/omen/run-')) {
             report.skipped.push(
               'integration branch preserved for explicit user cleanup: ' + row.ref_name.slice(11),
@@ -5578,7 +6575,8 @@ export function runGc(
           if (row.ref_name.startsWith('refs/omen/')) {
             if (!dryRun) {
               try {
-                git(repoPath, 'update-ref', '-d', row.ref_name, tip)
+                // R48 P1-07: Use `--no-deref` so a symbolic internal ref can NEVER delete a user branch!
+                git(repoPath, 'update-ref', '--no-deref', '-d', row.ref_name, tip)
                 db.exec(
                   "UPDATE ref_ownership SET state='deleted',updated=? WHERE repo_common=? AND ref_name=?",
                   Date.now(),
@@ -5632,10 +6630,10 @@ export function runGc(
           const shared = common(intRow.repo_path)
           const fd = kernelLock(join(state, 'lock-' + hash('git-admin:' + identity(shared))), 30)
           try {
-            const tip = refOid(intRow.repo_path, internalRef)
-            if (tip && tip === expectedOid && !dryRun) {
+            const probe = refOid(intRow.repo_path, internalRef)
+            if (probe.state === 'present' && probe.oid === expectedOid && !dryRun) {
               try {
-                git(intRow.repo_path, 'update-ref', '-d', internalRef, tip)
+                git(intRow.repo_path, 'update-ref', '--no-deref', '-d', internalRef, probe.oid)
               } catch {}
             }
           } finally {
@@ -5868,6 +6866,9 @@ export function runGc(
       }
     }
   }
+
+  // Step 2D: Sweep unreferenced, expired frozen reader views (`state/reader-views/rv-*`).
+  sweepReaderViewsSync(db, cutoff, graceMs, dryRun, report)
 
   // Step 3 (P1-03 & F9): Sweep dead host/egress Unix sockets (`h-<id>.sock`, `e-<id>.sock`) using
   // FRESH per-socket SQLite + fresh per-candidate `/proc/net/unix` checks!

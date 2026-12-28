@@ -2,6 +2,7 @@ import { spawn, spawnSync } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import {
   closeSync,
+  constants,
   existsSync,
   lstatSync,
   readdirSync,
@@ -10,11 +11,13 @@ import {
   renameSync,
   rmSync,
   rmdirSync,
+  statSync,
   unlinkSync,
 } from 'node:fs'
-import { lstat, mkdir, open, readFile, rename, rm, rmdir, unlink, writeFile } from 'node:fs/promises'
+import { lstat, mkdir, open, rename, rm, rmdir, unlink, writeFile } from 'node:fs/promises'
+import { Worker } from 'node:worker_threads'
 import { basename, dirname, join } from 'node:path'
-import { atomic, check, dir, err, hash, id, privateDir, stable, state } from './paths.js'
+import { atomic, check, dir, err, hash, hashStableAsync, id, privateDir, stable, state } from './paths.js'
 import {
   checkedOutBranches,
   decodeStrictUtf8Path,
@@ -40,7 +43,72 @@ import { identity } from './copy.js'
 import { preflightVerify, resolveFacts } from './facts.js'
 import { authorized } from './fingerprints.js'
 import { execute, resolveSafeDepMounts } from './sandbox.js'
-import { memoryAvailable, verifier } from './resources.js'
+import { effectiveMemoryHeadroom } from './admission.js'
+import {
+  charge,
+  measureVerifyCharges,
+  memoryAvailable,
+  readPsiMemory,
+  reconfirmVerifyCharges,
+  sandwichChargeCredits,
+  verifier,
+  verifierCgroupBounds,
+  type Charge,
+} from './resources.js'
+
+// Exported for direct unit testing so fallback charge reconstruction stays provably aligned
+// with HostManager (including pending multiplexed lanes and hardLimit for monotonic adaptive commit).
+export function buildFallbackHostCharges(
+  db: Store,
+  now = Date.now(),
+  readCharge: (reserved: number, group: string, writer: boolean, starting: boolean) => Charge = charge,
+): Charge[] {
+  return db.hosts().map((h) => {
+    const res = h.base + Math.max(0, h.used - 1) * h.extra
+    const hardLimit = h.base + Math.max(0, h.width - 1) * h.extra
+    const c = readCharge(res, h.group_id ?? '', !!h.writer, h.state === 'starting')
+    c.id = h.id
+    c.hardLimit = hardLimit
+    // Without HostManager's live rolling peak history, bound recentPeak conservatively to
+    // hardLimit so standalone fallback verification NEVER undercharges live adaptive accounting.
+    c.recentPeak = hardLimit
+    c.activeLaneFloorMiB = Math.max(0, h.used - 1) * h.extra
+    if (h.width > 1 && h.used > 0) {
+      const openRows = db.rows(
+        `SELECT ha.attempt, json_extract(o.job, '$.admittedIncrement') AS inc
+         FROM host_attempts ha
+         JOIN dispatch_outbox o ON o.attempt_id = ha.attempt
+         WHERE ha.host = ? AND ha.closed = 0`,
+        h.id,
+      ) as { attempt: string; inc: number | null }[]
+      let pendingLaneMiB = 0
+      for (const orow of openRows) {
+        const att = String(orow.attempt)
+        const inc =
+          orow.inc !== null && orow.inc !== undefined
+            ? Number(orow.inc)
+            : att !== h.id
+              ? h.extra
+              : 0
+        if (inc <= 0) continue
+        const claimFile = join(dir(att), 'claimed')
+        if (!existsSync(claimFile)) {
+          pendingLaneMiB += inc
+        } else {
+          try {
+            if (now - statSync(claimFile).mtimeMs < 5000) pendingLaneMiB += inc
+          } catch {
+            pendingLaneMiB += inc
+          }
+        }
+      }
+      if (pendingLaneMiB > 0) c.pendingLaneMiB = pendingLaneMiB
+    }
+    return c
+  })
+}
+
+const fallbackVerifyCharges = new Map<string, { charge: Charge; key?: string }>()
 import { loadCached } from './registry.js'
 import { RESOURCE_PREFIX_BY_KIND } from './resource-cleanup.js'
 export { safeRemoveIntegrationResourceAsync, safeRemoveIntegrationResourceSync } from './resource-cleanup.js'
@@ -94,7 +162,7 @@ export type IntegrateOptions = {
   reqKey?: string
   reqDigest?: string
   configProvider?: () => Config
-  reserveVerifyMemory?: (miB: number, signal: AbortSignal) => Promise<() => void>
+  reserveVerifyMemory?: (miB: number, signal: AbortSignal, key?: string) => Promise<() => void>
   availableMemoryMiB?: () => number
 }
 
@@ -466,11 +534,17 @@ function spawnGitAsync(
       } catch {}
     }, opts.timeoutMs ?? 60000)
     timer.unref?.()
-    child.stdout?.on('data', (c: Buffer) => outChunks.push(c))
-    child.stderr?.on('data', (c: Buffer) => errChunks.push(c))
     child.on('error', (e) => {
       clearTimeout(timer)
       rejectPromise(e)
+    })
+    child.once('spawn', () => {
+      child.stdout?.on('data', (c: Buffer) => outChunks.push(c))
+      child.stderr?.on('data', (c: Buffer) => errChunks.push(c))
+      if (opts.input !== undefined && child.stdin) {
+        child.stdin.on('error', () => {})
+        child.stdin.end(opts.input)
+      }
     })
     child.on('close', (status, signal) => {
       clearTimeout(timer)
@@ -485,9 +559,6 @@ function spawnGitAsync(
         stderr: Buffer.concat(errChunks).toString('utf8'),
       })
     })
-    if (opts.input !== undefined && child.stdin) {
-      child.stdin.end(opts.input)
-    }
   })
 }
 
@@ -1211,39 +1282,101 @@ type VerifiedCheckpointInput = {
   }[]
 }
 
-// P0-01 & P2-03: Validate checkpoint manifest against BOTH `task.expected` AND the ALREADY-COMPUTED
-// async `liveSnap` (zero duplicate synchronous snapshots!).
-function loadVerifiedCheckpointInput(
+// P0-01, P2-03, R54 P1-07/P2-12 & R55 P1-09/P2-15:
+// - Descriptor-validated, `O_NONBLOCK | O_NOFOLLOW`, bounded async regular-file reader for CAS
+//   blobs & staged files (NEVER blocks on a FIFO replacing a referenced CAS object!).
+// - Off-thread Worker decoding, `JSON.parse()`, and manifest hashing for up to 64 MiB checkpoints!
+const MAX_INTEGRATE_CAS_BLOB_BYTES = 256 * 1024 * 1024
+const integrateSnapshotWorkerUrl = new URL('./snapshot-worker.js', import.meta.url)
+
+async function readRegularFileNonBlockingAsync(
+  filePath: string,
+  maxBytes: number,
+  label: string,
+): Promise<Buffer> {
+  let fh
+  try {
+    fh = await open(
+      filePath,
+      constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0),
+    )
+  } catch (e: any) {
+    if (e?.code === 'ENOENT' || e?.code === 'ENOTDIR') {
+      throw Error('Missing ' + label)
+    }
+    throw e
+  }
+  try {
+    const st = await fh.stat()
+    check(st.isFile(), 'Non-regular file at ' + label)
+    check(st.size <= maxBytes, label + ' exceeds size limit')
+    const chunks: Buffer[] = []
+    let total = 0
+    const buf = Buffer.allocUnsafe(64 * 1024)
+    let readOps = 0
+    for (;;) {
+      const toRead = Math.min(buf.length, Math.max(1, st.size - total + 1))
+      const { bytesRead } = await fh.read(buf, 0, toRead, null)
+      if (!bytesRead) break
+      total += bytesRead
+      check(total <= st.size && total <= maxBytes, label + ' grew while reading')
+      chunks.push(Buffer.from(buf.subarray(0, bytesRead)))
+      if (++readOps % 4 === 0) await new Promise<void>((r) => setImmediate(r))
+    }
+    check(total === st.size, label + ' truncated while reading')
+    return chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, total)
+  } finally {
+    await fh.close().catch(() => {})
+  }
+}
+
+export async function loadVerifiedCheckpointInputAsync(
   task: Task,
   liveSnap: { files: unknown[]; digest: string },
-): VerifiedCheckpointInput {
+): Promise<VerifiedCheckpointInput> {
   check(
     task.work?.kind === 'git' && task.ref && task.expected,
     'Expected verified Git writer worktree',
   )
   const w = task.work
-  const ckptPath = join(dir(task.ref), 'checkpoint')
-  check(existsSync(ckptPath), 'Checkpoint artifact missing for writer: ' + task.node.id)
-  const ckpt = JSON.parse(readFileSync(ckptPath, 'utf8'))
-  check(
-    ckpt &&
-      ckpt.digest === task.expected &&
-      stable(ckpt.workspace) === stable(w) &&
-      Array.isArray(ckpt.files),
-    'Checkpoint artifact mismatch for writer: ' + task.node.id,
-  )
-  if (typeof ckpt.filesDigest === 'string') {
-    check(
-      hash(stable(ckpt.files)) === ckpt.filesDigest,
-      'Corrupt checkpoint manifest digest for writer: ' + task.node.id,
-    )
-  }
+  const workerRes = await new Promise<{
+    base: string
+    files: VerifiedCheckpointInput['files']
+    filesHash: string
+  }>((resolve, reject) => {
+    const worker = new Worker(integrateSnapshotWorkerUrl, {
+      workerData: {
+        mode: 'load-integrate-checkpoint',
+        attemptId: task.ref,
+        taskNodeId: task.node.id,
+        expected: task.expected,
+        workspace: w,
+      },
+    })
+    let settled = false
+    worker.once('message', (msg) => {
+      if (settled) return
+      settled = true
+      resolve(msg)
+    })
+    worker.once('error', (errVal) => {
+      if (settled) return
+      settled = true
+      reject(errVal)
+    })
+    worker.once('exit', (code) => {
+      if (settled) return
+      settled = true
+      reject(Error('Checkpoint loader worker exited unexpectedly with code ' + code))
+    })
+  })
   check(liveSnap.digest === task.expected, 'Workspace changed after verification: ' + task.node.id)
+  const liveFilesHash = await hashStableAsync(liveSnap.files)
   check(
-    stable(ckpt.files) === stable(liveSnap.files),
+    workerRes.filesHash === liveFilesHash,
     'Checkpoint manifest does not match verified workspace: ' + task.node.id,
   )
-  return { task, base: w.base, files: ckpt.files }
+  return { task, base: workerRes.base, files: workerRes.files }
 }
 
 // P0-02: Deterministic Git blob OID matching Git's exact `blob <size>\0<bytes>` framing (SHA-1 or SHA-256).
@@ -1652,8 +1785,13 @@ async function buildCandidateCommitFromCasAsync(
       )
       const ftype = f.mode & 0o170000
       const casPath = join(state, 'objects', f.digest)
-      check(existsSync(casPath), 'Missing immutable checkpoint object for ' + f.path)
-      const blobData = await readFile(casPath)
+      // R55 P1-09: Nonblocking regular-file read (`O_NONBLOCK | O_NOFOLLOW` + `st.isFile()`) so a
+      // FIFO replacing a CAS object fails closed immediately instead of hanging integration!
+      const blobData = await readRegularFileNonBlockingAsync(
+        casPath,
+        MAX_INTEGRATE_CAS_BLOB_BYTES,
+        'immutable checkpoint object for ' + f.path,
+      )
       check(hash(blobData) === f.digest, 'Corrupt checkpoint CAS object for ' + f.path)
 
       if (ftype === 0o120000) {
@@ -1746,7 +1884,13 @@ async function buildCandidateCommitFromCasAsync(
     if (attrUpdates.length > 0) {
       const rawAttrItems: { logicalPath: string; data: Buffer; expectedRawOid: string }[] = []
       for (const a of attrUpdates) {
-        const rawBytes = a.data ?? (await readFile(join(state, 'objects', a.digest)))
+        const rawBytes =
+          a.data ??
+          (await readRegularFileNonBlockingAsync(
+            join(state, 'objects', a.digest),
+            MAX_INTEGRATE_CAS_BLOB_BYTES,
+            'checkpoint CAS object for ' + a.path,
+          ))
         check(hash(rawBytes) === a.digest, 'Corrupt checkpoint CAS object for ' + a.path)
         rawAttrItems.push({ logicalPath: a.path, data: rawBytes, expectedRawOid: a.expectedRawOid })
       }
@@ -1926,7 +2070,11 @@ async function buildCandidateCommitFromCasAsync(
                   !postSt.isSymbolicLink() &&
                   casMetaMatches(casMetaFromStat(postSt), item.preMeta)
                 ) {
-                  const postBytes = await readFile(stagedPath)
+                  const postBytes = await readRegularFileNonBlockingAsync(
+                    stagedPath,
+                    MAX_INTEGRATE_CAS_BLOB_BYTES,
+                    'staged file for ' + item.path,
+                  )
                   if (hash(postBytes) === item.digest) {
                     const postSt2 = await lstat(stagedPath, { bigint: true })
                     fileIntact =
@@ -1942,7 +2090,11 @@ async function buildCandidateCommitFromCasAsync(
             if (!fileIntact) {
               // Directory chain or staged leaf changed -> cryptographically recompute normalized OID
               // directly from immutable CAS bytes using the exact same `idxEnv` and immutable `attrTree`!
-              const casBytes = await readFile(join(state, 'objects', item.digest))
+              const casBytes = await readRegularFileNonBlockingAsync(
+                join(state, 'objects', item.digest),
+                MAX_INTEGRATE_CAS_BLOB_BYTES,
+                'checkpoint CAS object for ' + item.path,
+              )
               check(hash(casBytes) === item.digest, 'Corrupt checkpoint CAS object for ' + item.path)
               const expectedNormOut = await spawnGitStrictAsync(
                 [
@@ -3690,7 +3842,7 @@ export async function integrateRun(
       const job = db.job(t.ref)
       const liveSnap = await verifyWorkspaceAsync({ ...job, repo, expected: t.expected })
       check(liveSnap, 'Missing verified workspace snapshot: ' + t.node.id)
-      verifiedInputs.push(loadVerifiedCheckpointInput(t, liveSnap))
+      verifiedInputs.push(await loadVerifiedCheckpointInputAsync(t, liveSnap))
       await yieldImmediate()
     }
 
@@ -3806,22 +3958,54 @@ export async function integrateRun(
     const verifyMiB = verifyCfg.admission.writerMiB
     const reserveMem =
       options.reserveVerifyMemory ??
-      (async (miB: number, signal: AbortSignal) => {
+      (async (miB: number, signal: AbortSignal, key?: string) => {
         signal.throwIfAborted()
         const l = getCfg().admission
-        const activeHosts = db.hosts()
-        let budget = l.workerBudgetMiB
-        let headroom = getAvailMem() - l.hostReserveMiB
-        for (const h of activeHosts) {
-          const res = h.base + Math.max(0, h.used - 1) * h.extra
-          budget -= res
-          headroom -= res
-        }
+        const psi = readPsiMemory()
+        const psiRed = Boolean(psi && (psi.fullAvg10 >= 0.2 || psi.someAvg10 >= 5.0))
+        check(!psiRed, 'Insufficient host memory headroom for integration verification (memory pressure)')
+        const preHosts = buildFallbackHostCharges(db)
+        const preVerify = measureVerifyCharges(fallbackVerifyCharges.values())
+        const avail = getAvailMem()
+        const cgBounds = verifierCgroupBounds()
+        const charges: Charge[] = [
+          ...sandwichChargeCredits(preHosts, buildFallbackHostCharges(db)),
+          ...reconfirmVerifyCharges(preVerify, fallbackVerifyCharges.values()),
+        ]
+        const headroom = effectiveMemoryHeadroom(
+          l,
+          charges,
+          avail,
+          cgBounds.sharedHeadroomMiB,
+          cgBounds.privateHeadroomMiB,
+          Infinity,
+          {
+            sharedLimitMiB: cgBounds.sharedLimitMiB,
+            daemonPrivateLimitMiB: cgBounds.privateLimitMiB,
+          },
+        )
         check(
-          miB <= Math.min(budget, headroom),
+          miB <= headroom.effectiveRemaining,
           'Insufficient host memory headroom for integration verification',
         )
-        return () => {}
+        const token = id()
+        fallbackVerifyCharges.set(token, {
+          key,
+          charge: {
+            kind: 'verify',
+            reserved: miB,
+            measured: 0,
+            cgroupMeasured: 0,
+            measurementValid: false,
+            settled: false,
+            hardLimit: miB,
+            writer: true,
+            starting: false,
+          },
+        })
+        return () => {
+          fallbackVerifyCharges.delete(token)
+        }
       })
 
     let releaseMemory: (() => void) | undefined
@@ -3858,7 +4042,7 @@ export async function integrateRun(
       // - Materializes `/work` exclusively from `candidateTree` + mounts frozen `gitViewFromCommit`
       //   read-only + computes non-overlapping `resolveSafeDepMounts` so host deps NEVER shadow
       //   candidate files and mutable worktree HEAD can NEVER alter verification!
-      releaseMemory = await reserveMem(verifyMiB, ctrl.signal)
+      releaseMemory = await reserveMem(verifyMiB, ctrl.signal, verifyId)
       permit = await verifier(() => getCfg().admission.maxVerifiers, ctrl.signal)
 
       const tmpRoot = privateDir(join(state, 'tmp'))

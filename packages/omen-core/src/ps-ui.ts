@@ -328,8 +328,12 @@ export function formatPs(
         const mode = h.writer ? 'rw' : 'ro'
         const src = h.source ? clean(h.source, 128) : '—'
         const repo = h.repo ? clean(h.repo, 96) : '—'
+        const memCell =
+          h.measuredMiB !== undefined && h.committedMiB !== undefined
+            ? `${h.measuredMiB}/${h.committedMiB} MiB (cap ${h.hardLimitMiB ?? h.reservedMiB})`
+            : `${String(h.reservedMiB).padStart(4)} MiB`
         lines.push(
-          `  ${padRight(hid, idWidth)}  ${padRight(clean(h.state, 10), 10)}  lanes ${padRight(`${h.used}/${h.width}`, 5)}  ${padRight(mode, 2)}  ${padRight(src, srcWidth)}  ${padRight(repo, repoWidth)}  ${String(h.reservedMiB).padStart(4)} MiB  age ${formatDuration(h.ageMs)}`,
+          `  ${padRight(hid, idWidth)}  ${padRight(clean(h.state, 10), 10)}  lanes ${padRight(`${h.used}/${h.width}`, 5)}  ${padRight(mode, 2)}  ${padRight(src, srcWidth)}  ${padRight(repo, repoWidth)}  ${memCell}  age ${formatDuration(h.ageMs)}`,
         )
       }
     }

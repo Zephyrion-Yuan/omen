@@ -1,4 +1,6 @@
 import {
+  constants,
+  fstatSync,
   mkdirSync,
   writeFileSync,
   renameSync,
@@ -57,7 +59,7 @@ export const portable =
   process.platform === 'darwin' ||
   (process.platform === 'linux' && process.env.OMEN_SUPERVISION === 'process')
 export function groupAlive(pid: number) {
-  check(Number.isSafeInteger(pid) && pid > 1, 'Invalid process group')
+  check(Number.isSafeInteger(pid) && pid > 1 && pid <= 0x7fffffff, 'Invalid process group')
   try {
     process.kill(-pid, 0)
     return true
@@ -123,18 +125,42 @@ export function atomicFast(path: string, body: string | Buffer) {
     throw e
   }
 }
-// Exclusive durable fence: creates the file with wx+flush and fsyncs its parent directory entry.
-export function writeExclusiveDurable(path: string, body: string | Buffer) {
-  writeFileSync(path, body, { flag: 'wx', mode: 0o600, flush: true })
-  const f = openSync(dirname(path), 'r')
+// Exclusive durable fence: creates the file with wx+flush and fsyncs its immediate directory
+// PLUS its enclosing `runs/` and `state/` directory entries (R44 P1-10) so a power loss can
+// never lose a newly created attempt directory entry while the SQLite outbox stays pending!
+function fsyncDirBestEffort(p: string) {
+  const f = openSync(p, 'r')
   try {
     fsyncSync(f)
   } finally {
     closeSync(f)
   }
 }
+export function writeExclusiveDurable(path: string, body: string | Buffer) {
+  writeFileSync(path, body, { flag: 'wx', mode: 0o600, flush: true })
+  const parent = dirname(path)
+  fsyncDirBestEffort(parent)
+  const grandParent = dirname(parent)
+  if (grandParent !== parent) {
+    fsyncDirBestEffort(grandParent)
+    const rootDir = dirname(grandParent)
+    if (rootDir !== grandParent && rootDir === state) {
+      fsyncDirBestEffort(rootDir)
+    }
+  }
+}
+// R46 P1-04: Nonblocking, descriptor-validated JSON reader (`O_NONBLOCK | O_NOFOLLOW` +
+// `fstatSync` regular-file & size check) so a FIFO at `job`/`result` can never hang a supervisor!
 export function json(path: string) {
-  return JSON.parse(readFileSync(path, 'utf8'))
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+  try {
+    const st = fstatSync(fd)
+    check(st.isFile(), 'Expected regular JSON file: ' + path)
+    check(st.size <= 64 * 1024 * 1024, 'JSON file too large: ' + path)
+    return JSON.parse(readFileSync(fd, 'utf8'))
+  } finally {
+    closeSync(fd)
+  }
 }
 export function stable(value: unknown): string {
   if (Array.isArray(value)) return '[' + value.map(stable).join(',') + ']'
@@ -148,4 +174,94 @@ export function stable(value: unknown): string {
       '}'
     )
   return JSON.stringify(value)
+}
+
+// R52 P2-10 & R53 P2-08: Incremental event-loop-yielding SHA-256 canonical digest that produces
+// the exact byte-for-byte identical digest as `hash(stable(value))` without allocating a giant
+// serialized string or blocking the scheduler thread on large manifests OR multi-MiB strings!
+const STREAM_STRING_CHUNK = 65536
+export async function hashStableAsync(value: unknown, yieldEvery = 128): Promise<string> {
+  const h = createHash('sha256')
+  let ops = 0
+  const streamString = async (s: string): Promise<void> => {
+    if (s.length <= STREAM_STRING_CHUNK) {
+      h.update(JSON.stringify(s))
+      return
+    }
+    h.update('"')
+    let off = 0
+    while (off < s.length) {
+      let end = Math.min(s.length, off + STREAM_STRING_CHUNK)
+      if (end < s.length) {
+        const last = s.charCodeAt(end - 1)
+        const next = s.charCodeAt(end)
+        // R54 P2-13: Only extend across the chunk boundary when `last` and `next` form a genuine
+        // UTF-16 surrogate pair (`0xD800..0xDBFF` followed by `0xDC00..0xDFFF`) so a lone high
+        // surrogate followed by a valid pair never splits the pair!
+        if (last >= 0xd800 && last <= 0xdbff && next >= 0xdc00 && next <= 0xdfff) end++
+      }
+      const chunk = JSON.stringify(s.slice(off, end))
+      h.update(chunk.slice(1, -1))
+      off = end
+      if (off < s.length) {
+        ops = 0
+        await new Promise<void>((r) => setImmediate(r))
+      }
+    }
+    h.update('"')
+  }
+  const write = async (v: unknown): Promise<void> => {
+    if (typeof v === 'string') {
+      await streamString(v)
+      return
+    }
+    if (Array.isArray(v)) {
+      h.update('[')
+      for (let i = 0; i < v.length; i++) {
+        if (i > 0) h.update(',')
+        const item = v[i]
+        if (Array.isArray(item)) {
+          await write(item)
+        } else if (typeof item === 'string' && item.length > STREAM_STRING_CHUNK) {
+          await streamString(item)
+        } else {
+          const s = stable(item)
+          if (s !== undefined) h.update(s)
+        }
+        if (++ops >= yieldEvery) {
+          ops = 0
+          await new Promise<void>((r) => setImmediate(r))
+        }
+      }
+      h.update(']')
+      return
+    }
+    if (v && typeof v === 'object') {
+      h.update('{')
+      const keys = Object.keys(v).sort()
+      for (let i = 0; i < keys.length; i++) {
+        if (i > 0) h.update(',')
+        const k = keys[i]
+        h.update(JSON.stringify(k) + ':')
+        const child = (v as Record<string, unknown>)[k]
+        if (child && typeof child === 'object') {
+          await write(child)
+        } else if (typeof child === 'string' && child.length > STREAM_STRING_CHUNK) {
+          await streamString(child)
+        } else {
+          h.update(String(stable(child)))
+        }
+        if (++ops >= yieldEvery) {
+          ops = 0
+          await new Promise<void>((r) => setImmediate(r))
+        }
+      }
+      h.update('}')
+      return
+    }
+    const s = stable(v)
+    h.update(s ?? '')
+  }
+  await write(value)
+  return h.digest('hex')
 }

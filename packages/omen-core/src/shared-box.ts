@@ -1,10 +1,10 @@
 import type { Job, Outcome } from './types.js'
-import { isModelTextEvent, journal, startBox } from './sandbox.js'
+import { isModelTextEvent, journal, openAppendLogStreamNonBlocking, startBox } from './sandbox.js'
 import { join } from 'node:path'
 import { createWriteStream, type WriteStream } from 'node:fs'
 import { rename, unlink } from 'node:fs/promises'
 import { createInterface } from 'node:readline'
-import { check, dir, err } from './paths.js'
+import { check, dir, err, prepareFailure } from './paths.js'
 import { finished } from 'node:stream/promises'
 import { once } from 'node:events'
 type Sink = { receive: (frame: any) => void; fail: (reason: string) => void }
@@ -32,9 +32,22 @@ export class SharedBox {
     const box = await startBox(j, false, signal)
     const p = box.process
     p.stdin.on('error', () => {})
-    p.stderr.pipe(
-      createWriteStream(join(dir(j.hostId!), 'host-stderr'), { flags: 'a', mode: 0o600 }),
-    )
+    // R44 P1-11, R48 P1-13 & R49 P1-10: Open `host-stderr` nonblockingly so a FIFO can never
+    // stall startup, and explicitly unpipe + resume `p.stderr` on destination error!
+    const hostStderrOpen = openAppendLogStreamNonBlocking(join(dir(j.hostId!), 'host-stderr'))
+    const hostStderr = hostStderrOpen.stream
+    p.stderr.on('error', () => {})
+    if (hostStderr) {
+      hostStderr.on('error', () => {
+        try {
+          p.stderr.unpipe(hostStderr)
+        } catch {}
+        p.stderr.resume()
+      })
+      p.stderr.pipe(hostStderr)
+    } else {
+      p.stderr.resume()
+    }
     const lines = createInterface({ input: p.stdout, crlfDelay: Infinity })[Symbol.asyncIterator]()
     try {
       const first = await Promise.race([
@@ -55,6 +68,7 @@ export class SharedBox {
       throw e
     }
   }
+  private archiveTotalBytes = 0
   private handleArchive(attempt: string, x: any) {
     const sink = this.archiveSinks.get(attempt)
     if (!sink || sink.finalizing) return
@@ -62,15 +76,29 @@ export class SharedBox {
       if (!sink.failed) {
         const chunk = Buffer.from(x.archive, 'base64')
         sink.size += chunk.length
-        if (sink.size > 96 * 1024 * 1024) sink.failed = true
-        else {
+        this.archiveTotalBytes += chunk.length
+        if (sink.size > 96 * 1024 * 1024 || this.archiveTotalBytes > 128 * 1024 * 1024) {
+          sink.failed = true
+          sink.stream?.destroy()
+        } else {
           if (!sink.stream) {
             sink.stream = createWriteStream(sink.temp, { flags: 'wx', mode: 0o600 })
             sink.stream.on('error', () => {
               sink.failed = true
             })
           }
-          sink.stream.write(chunk)
+          // Bound buffered disk write memory WITHOUT ever blocking the shared engine frame reader!
+          let totalBuffered = 0
+          for (const s of this.archiveSinks.values()) totalBuffered += s.stream?.writableLength ?? 0
+          if (
+            sink.stream.writableLength + chunk.length > 8 * 1024 * 1024 ||
+            totalBuffered + chunk.length > 32 * 1024 * 1024
+          ) {
+            sink.failed = true
+            sink.stream.destroy()
+          } else {
+            sink.stream.write(chunk)
+          }
         }
       }
       return
@@ -87,22 +115,30 @@ export class SharedBox {
     resumable: boolean,
     warning?: string,
   ) {
+    // R46 P1-09: Isolate `onArchived` callback failures so a host-event append error never
+    // produces an unhandled rejection from this background archive promise!
+    const notifyArchived = (ok: boolean, msg?: string) => {
+      try {
+        sink.onArchived?.(ok, msg)
+      } catch {}
+    }
     try {
       if (sink.stream) {
         sink.stream.end()
         await finished(sink.stream)
         if (!sink.failed && resumable && sink.size > 0) {
           await rename(sink.temp, join(dir(attempt), 'native-session'))
-          sink.onArchived?.(true)
+          notifyArchived(true)
           return
         }
         await unlink(sink.temp).catch(() => {})
       }
-      sink.onArchived?.(false, warning ?? 'Session archive failed')
+      notifyArchived(false, warning ?? 'Session archive failed')
     } catch {
       await unlink(sink.temp).catch(() => {})
-      sink.onArchived?.(false, 'Session archive failed')
+      notifyArchived(false, 'Session archive failed')
     } finally {
+      this.archiveTotalBytes = Math.max(0, this.archiveTotalBytes - sink.size)
       this.archiveSinks.delete(attempt)
       sink.resolveDone()
     }
@@ -114,7 +150,9 @@ export class SharedBox {
         check(!done && value && value.length < 8e6, 'Engine channel closed')
         const x = JSON.parse(value)
         if (x.drain) {
-          this.drain(x.drain)
+          try {
+            this.drain(x.drain)
+          } catch {}
           continue
         }
         if (typeof x.archive === 'string' || x.archiveDone) {
@@ -125,7 +163,9 @@ export class SharedBox {
       }
     } catch (e) {
       this.streamClosed = true
-      this.drain(err(e))
+      try {
+        this.drain(err(e))
+      } catch {}
       for (const sink of this.sinks.values()) sink.fail(err(e))
       for (const [attempt, sink] of [...this.archiveSinks.entries()]) {
         if (sink.finalizing) continue
@@ -153,7 +193,12 @@ export class SharedBox {
   ): Promise<Outcome> {
     const id = j.attempt
     check(!this.streamClosed && !this.disposed && !this.sinks.has(id), 'Host unavailable')
-    const log = createWriteStream(join(dir(id), 'events'), { flags: 'a', mode: 0o600 })
+    const logOpen = openAppendLogStreamNonBlocking(join(dir(id), 'events'))
+    const log = logOpen.stream
+    let logFailed = logOpen.failed
+    log?.on('error', () => {
+      logFailed = true
+    })
     const observe = journal(j)
     let session: string | undefined,
       turn: string | undefined,
@@ -167,17 +212,29 @@ export class SharedBox {
       send({ cancel: id })
     }
     try {
-      if (signal.aborted) return { answer: '', fault: 'task', reason: 'Cancelled' }
+      // R44 P1-06: Cancellation before `send(j)` is definitively pre-submission — return
+      // `prepareFailure` so reservations refund cleanly with zero provider billing or cost_review!
+      if (signal.aborted) return prepareFailure('Cancelled before engine submission')
       const result = await new Promise<Outcome>((resolve) => {
         this.sinks.set(id, {
           receive: (x) => {
             if (x.started) {
               startedAt = Date.now()
-              ready()
+              try {
+                ready()
+              } catch {}
               return
             }
             if (x.outcome) {
-              check(typeof x.outcome.answer === 'string', 'Malformed result')
+              if (typeof x.outcome.answer !== 'string') {
+                resolve({
+                  answer: '',
+                  fault: 'transport',
+                  uncertain: Boolean(j.workspace.writer || j.repo.network),
+                  reason: 'Malformed result',
+                })
+                return
+              }
               const out: Outcome = x.outcome
               // Register background archive receiver before resolving outcome so zero frames drop.
               if (out.session && !j.workspace.writer && !out.fault) {
@@ -210,13 +267,31 @@ export class SharedBox {
               if (typeof sid === 'string' && (!session || (!turn && typeof tid === 'string'))) {
                 session = sid
                 if (typeof tid === 'string') turn = tid
-                bound(session, turn)
+                try {
+                  bound(session, turn)
+                } catch {}
               }
-              observe(x.event)
-              log.write(JSON.stringify({ seq: ++seq, at: now, event: x.event }) + '\n')
+              // R45 P1-08: Isolate per-lane operations-journal append failures so one lane's
+              // `EACCES`/`EROFS` cannot escape into `SharedBox.read()` and terminate sibling lanes!
+              try {
+                observe(x.event)
+              } catch {
+                if (j.repo.network) observe.possiblyExternal = true
+              }
+              if (!logFailed && log) {
+                log.write(JSON.stringify({ seq: ++seq, at: now, event: x.event }) + '\n')
+              }
             }
           },
-          fail: (reason) => resolve({ answer: '', fault: 'host_lost', reason }),
+          // R44 P1-01: Mark lost engine channel uncertain for BOTH writers AND network readers so
+          // a channel drop before remote operation notification can never silently retry!
+          fail: (reason) =>
+            resolve({
+              answer: '',
+              fault: 'host_lost',
+              uncertain: Boolean(j.workspace.writer || j.repo.network),
+              reason,
+            }),
         })
         signal.addEventListener('abort', abort, { once: true })
         send(j)
@@ -237,9 +312,11 @@ export class SharedBox {
     } finally {
       signal.removeEventListener('abort', abort)
       this.sinks.delete(id)
-      await observe.close()
-      log.end()
-      await finished(log).catch(() => {})
+      await observe.close().catch(() => {})
+      if (log) {
+        log.end()
+        await finished(log).catch(() => {})
+      }
     }
   }
   dispose(): Promise<void> {

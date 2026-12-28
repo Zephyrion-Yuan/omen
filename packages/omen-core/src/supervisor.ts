@@ -14,6 +14,7 @@ import {
   unlinkSync,
 } from 'node:fs'
 import { atomic, check, dir, hash, id, json, privateDir, state, stable } from './paths.js'
+import { readRegularFileNonBlockingSync } from './profiles.js'
 import { safeRemoveIntegrationResourceSync } from './resource-cleanup.js'
 import {
   materializeFrozenGitVerifyDir,
@@ -25,10 +26,12 @@ import {
   copySnapshot,
   loadValidatedCopyManifest,
   materializeFrozenCopyVerifyDir,
+  validateCopyBaselineVerifyManifest,
   verifyFrozenCopyVerifyDir,
+  type ValidatedCopyBaselineSnapshot,
 } from './copy.js'
-import { resolveFacts } from './facts.js'
-import type { Config, Job, Outcome } from './types.js'
+import { resolveCopyFactsFromValidatedSnapshot, resolveFacts } from './facts.js'
+import type { Config, Job, Outcome, Repo, RepoFacts, WorkspaceLease } from './types.js'
 import type { Store } from './storage/store.js'
 import { execute, resolveSafeDepMounts } from './sandbox.js'
 
@@ -92,7 +95,16 @@ function cleanBwrapStubsFromFrozenDir(vdir: string, preMissingTargets: string[])
   }
 }
 
-export async function verifyResult(job: Job, result: Outcome, ctrl: AbortController) {
+export async function verifyResult(
+  job: Job,
+  result: Outcome,
+  ctrl: AbortController,
+  opts?: {
+    trustedCopyBaselineSnap?: ValidatedCopyBaselineSnapshot
+    trustedPreSnap?: ReturnType<typeof copySnapshot>
+    skipPermit?: boolean
+  },
+) {
   const folder = dir(job.attempt)
   if ((result.deniedOps ?? 0) > 0 && !result.fault) {
     result = {
@@ -106,12 +118,42 @@ export async function verifyResult(job: Job, result: Outcome, ctrl: AbortControl
   if (!result.fault) {
     if (!result.answer.trim()) result = { ...result, fault: 'task', reason: 'Empty result' }
     else if (job.workspace.writer) {
-      const facts = job.facts ?? resolveFacts(job.repo, true)
-      const effectiveJob = job.facts ? job : { ...job, facts }
-      const verifyCmd = facts.scopedVerify ?? facts.verify
+      const workspaceKind: 'git' | 'copy' = job.workspace.kind === 'copy' ? 'copy' : 'git'
+      // R34 P1-04, R35 P1-01, R36 P1-02 & R38 P1-04: Validate Copy baseline verification markers
+      // against the allocated Copy manifest and derive BOTH `verifyDiscoverySig` AND refreshed
+      // facts from that EXACT SAME single validated snapshot (ZERO second file opens)!
+      const rawFacts = job.facts
+      const hasExplicitVerify = Boolean(rawFacts?.verifyExplicit)
+      const needsCopyBaseline =
+        workspaceKind === 'copy' &&
+        (!hasExplicitVerify ||
+          !rawFacts ||
+          (rawFacts.writerKind && rawFacts.writerKind !== 'copy') ||
+          Boolean(rawFacts.scopedVerify))
+      const copyBaselineSnap = needsCopyBaseline
+        ? (opts?.trustedCopyBaselineSnap ??
+            validateCopyBaselineVerifyManifest(job.workspace.path, job.repo.path, job.workspace))
+        : undefined
+      const discoveryStale =
+        workspaceKind === 'copy' &&
+        !hasExplicitVerify &&
+        (!rawFacts?.verifyDiscoverySig ||
+          rawFacts.verifyDiscoverySig !== copyBaselineSnap!.verifyDiscoverySig)
+      const facts =
+        rawFacts &&
+        (!rawFacts.writerKind || rawFacts.writerKind === workspaceKind) &&
+        !(workspaceKind === 'copy' && rawFacts.scopedVerify) &&
+        !discoveryStale
+          ? rawFacts
+          : workspaceKind === 'copy'
+            ? resolveCopyFactsFromValidatedSnapshot(job.repo, copyBaselineSnap!)
+            : resolveFacts(job.repo, true, undefined, job.repo.path, 'git')
+      const effectiveJob = facts === job.facts ? job : { ...job, facts }
+      const verifyCmd =
+        workspaceKind === 'copy' ? facts.verify : (facts.scopedVerify ?? facts.verify)
       // Only opted-in, deterministic verification commands may reuse evidence.
       const cache = job.repo.cacheVerification
-      const live = snapshot(job.workspace, false)
+      const live = opts?.trustedPreSnap ?? snapshot(job.workspace, false)
       const digest = live.digest
       let evidence: string | undefined
       if (cache) {
@@ -148,13 +190,28 @@ export async function verifyResult(job: Job, result: Outcome, ctrl: AbortControl
           result.fault = 'task'
           result.reason = 'Empty copy'
         }
-      } else if (cache && evidence && existsSync(evidence) && Date.now() - json(evidence).at < 300000) {
-        atomic(join(folder, 'verify'), readFileSync(join(dir(json(evidence).attempt), 'verify')))
-        result.verified = true
-        result.verifiedDigest = digest
       } else {
-        check(verifyCmd.length > 0, 'A writer requires a verification command')
-        const permit = await verifier(() => loadCached().cfg.admission.maxVerifiers, ctrl.signal)
+        // R50 P1-09: Read cached verification log nonblockingly (`O_NONBLOCK | O_NOFOLLOW` +
+        // `fstatSync().isFile()`); treat FIFO/unreadable cache logs as cache miss instead of blocking!
+        let cachedVerifyData: Buffer | undefined
+        if (cache && evidence && existsSync(evidence)) {
+          try {
+            const ev = json(evidence)
+            if (typeof ev?.at === 'number' && Date.now() - ev.at < 300000 && typeof ev?.attempt === 'string') {
+              const r = readRegularFileNonBlockingSync(join(dir(ev.attempt), 'verify'), 64 * 1024 * 1024)
+              if (r.ok) cachedVerifyData = r.data
+            }
+          } catch {}
+        }
+        if (cachedVerifyData !== undefined) {
+          atomic(join(folder, 'verify'), cachedVerifyData)
+          result.verified = true
+          result.verifiedDigest = digest
+        } else {
+          check(verifyCmd.length > 0, 'A writer requires a verification command')
+        const permit = opts?.skipPermit
+          ? { slot: -1, release: () => {} }
+          : await verifier(() => loadCached().cfg.admission.maxVerifiers, ctrl.signal)
         // P0-01: Execute verifier EXCLUSIVELY against a private, frozen snapshot directory
         // materialized from `live` (NEVER mounting the mutable live workspace!).
         // Acquire `try/finally` IMMEDIATELY after `permit` so initialization failures NEVER leak permits.
@@ -310,8 +367,17 @@ export async function verifyResult(job: Job, result: Outcome, ctrl: AbortControl
           fault: verification.fault,
           reason: verification.reason,
         }
-        if (cache && evidence && result.verified)
+        // R50 P1-09: Only publish verification cache evidence when our own `verify` log is a valid
+        // readable regular file (never caching a FIFO/unusable log for future cache hits!).
+        if (
+          cache &&
+          evidence &&
+          result.verified &&
+          readRegularFileNonBlockingSync(join(folder, 'verify'), 64 * 1024 * 1024).ok
+        ) {
           atomic(evidence, JSON.stringify({ attempt: job.attempt, at: Date.now() }))
+        }
+        }
       }
       result = {
         ...result,
@@ -331,7 +397,24 @@ const activeReverifies = new Set<string>()
 
 export type ReverifyCopyOptions = {
   ctrl?: AbortController
-  reserveVerifyMemory?: (miB: number, signal: AbortSignal) => Promise<() => void>
+  reserveVerifyMemory?: (miB: number, signal: AbortSignal, key?: string) => Promise<() => void>
+  resolveCopyBaselineOffThread?: (
+    repo: Repo,
+    work: WorkspaceLease,
+    expectedDigest: string,
+  ) => Promise<{
+    snap: ValidatedCopyBaselineSnapshot
+    facts: RepoFacts
+    preSnap: ReturnType<typeof copySnapshot>
+  }>
+  runCopyReverifyOffThread?: (args: {
+    job: Job
+    summary: string
+    trustedCopyBaselineSnap: ValidatedCopyBaselineSnapshot
+    trustedPreSnap: ReturnType<typeof copySnapshot>
+    expectedDigest: string
+    signal: AbortSignal
+  }) => Promise<{ verifiedOut: Outcome; postDigest?: string }>
 }
 
 // P1-05: Strict verify-only recovery EXCLUSIVELY for historical Schema <16 upgraded Copy Writers
@@ -346,6 +429,10 @@ export async function reverifyCopyTask(
   const ctrl = ctrlOrOpts instanceof AbortController ? ctrlOrOpts : ctrlOrOpts?.ctrl
   const reserveVerifyMemory =
     ctrlOrOpts instanceof AbortController ? undefined : ctrlOrOpts?.reserveVerifyMemory
+  const resolveCopyBaselineOffThread =
+    ctrlOrOpts instanceof AbortController ? undefined : ctrlOrOpts?.resolveCopyBaselineOffThread
+  const runCopyReverifyOffThread =
+    ctrlOrOpts instanceof AbortController ? undefined : ctrlOrOpts?.runCopyReverifyOffThread
   check(!activeReverifies.has(taskId), 'Reverification already in progress for task')
   activeReverifies.add(taskId)
   const reverifyCtrl = new AbortController()
@@ -391,11 +478,25 @@ export async function reverifyCopyTask(
 
     const repo = cfg.repos[t.spec.repo]
     check(repo && repo.write && repo.path === t.work.origin, 'Copy repository grant changed')
-    const preSnap = copySnapshot(t.work)
-    check(preSnap.digest === origExpected, 'Copy workspace changed since original checkpoint')
 
     const origJob = db.job(origRef)
-    const freshFacts = resolveFacts(repo, true, t.node.verify)
+    // R36 P1-02/P1-07, R37 P1-04, R38 P1-04, R39 P2-12 & R40 P2-10: Perform BOTH the pre-verify
+    // Copy snapshot AND manifest-validated baseline discovery OFF-THREAD (zero synchronous tree
+    // hashing on the scheduler thread!), then reuse BOTH snapshots inside `verifyResult()`!
+    let baselineSnap: ValidatedCopyBaselineSnapshot
+    let freshFacts: RepoFacts
+    let preSnap: ReturnType<typeof copySnapshot>
+    if (resolveCopyBaselineOffThread) {
+      const resolved = await resolveCopyBaselineOffThread(repo, t.work, origExpected)
+      baselineSnap = resolved.snap
+      freshFacts = resolved.facts
+      preSnap = resolved.preSnap
+    } else {
+      preSnap = copySnapshot(t.work)
+      check(preSnap.digest === origExpected, 'Copy workspace changed since original checkpoint')
+      baselineSnap = validateCopyBaselineVerifyManifest(t.work.path, repo.path, t.work)
+      freshFacts = resolveCopyFactsFromValidatedSnapshot(repo, baselineSnap)
+    }
     const reverifyAttempt = 'reverify-' + id()
     // P2-03: Register reverification evidence under GC-managed `integration_artifacts` so
     // `Store.artifactDir()` recognizes it and both sync & async GC reclaim it cleanly after TTL!
@@ -404,7 +505,7 @@ export async function reverifyCopyTask(
       reverifyAttempt,
       t.run,
       'reverify:' + t.id,
-      JSON.stringify(freshFacts.scopedVerify ?? freshFacts.verify ?? []),
+      JSON.stringify(freshFacts.verify ?? []),
       origExpected,
       Date.now(),
     )
@@ -417,15 +518,44 @@ export async function reverifyCopyTask(
       workspace: t.work,
     }
     let verifiedOut: Outcome
+    let postDigest: string | undefined
+    let releasePermit: (() => void) | undefined
     try {
       if (reserveVerifyMemory && freshFacts.verifyKind !== 'integrity') {
-        releaseMemory = await reserveVerifyMemory(cfg.admission.writerMiB, reverifyCtrl.signal)
+        releaseMemory = await reserveVerifyMemory(
+          cfg.admission.writerMiB,
+          reverifyCtrl.signal,
+          reverifyAttempt,
+        )
       }
-      verifiedOut = await verifyResult(
-        reverifyJob,
-        { answer: t.summary || 'reverify preserved copy workspace' },
-        reverifyCtrl,
-      )
+      if (runCopyReverifyOffThread) {
+        // Hold `maxVerifiers` permit on the scheduler thread and delegate frozen verification +
+        // post-snapshot hashing entirely to a Worker thread (R40 P2-10).
+        if (freshFacts.verifyKind !== 'integrity') {
+          const p = await verifier(
+            () => loadCached().cfg.admission.maxVerifiers,
+            reverifyCtrl.signal,
+          )
+          releasePermit = () => p.release()
+        }
+        const off = await runCopyReverifyOffThread({
+          job: reverifyJob,
+          summary: t.summary || 'reverify preserved copy workspace',
+          trustedCopyBaselineSnap: baselineSnap,
+          trustedPreSnap: preSnap,
+          expectedDigest: origExpected,
+          signal: reverifyCtrl.signal,
+        })
+        verifiedOut = off.verifiedOut
+        postDigest = off.postDigest
+      } else {
+        verifiedOut = await verifyResult(
+          reverifyJob,
+          { answer: t.summary || 'reverify preserved copy workspace' },
+          reverifyCtrl,
+          { trustedCopyBaselineSnap: baselineSnap, trustedPreSnap: preSnap },
+        )
+      }
     } catch (e) {
       if (reverifyCtrl.signal.aborted) {
         return {
@@ -438,6 +568,8 @@ export async function reverifyCopyTask(
         }
       }
       throw e
+    } finally {
+      releasePermit?.()
     }
     if (reverifyCtrl.signal.aborted) {
       return {
@@ -457,8 +589,8 @@ export async function reverifyCopyTask(
         reason: verifiedOut.reason ?? 'Reverification failed',
       }
     }
-    const postSnap = copySnapshot(t.work)
-    check(postSnap.digest === origExpected, 'WORKSPACE_CHANGED_AFTER_VERIFICATION')
+    const finalDigest = postDigest ?? copySnapshot(t.work).digest
+    check(finalDigest === origExpected, 'WORKSPACE_CHANGED_AFTER_VERIFICATION')
 
     db.tx(() => {
       const liveRun = db.row('SELECT epoch FROM runs WHERE id=?', t.run)

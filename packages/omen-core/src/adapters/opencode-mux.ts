@@ -12,14 +12,40 @@ export class OpenCodeMux {
     private headers: Record<string, string>,
     private fatal: (s: string) => void = () => {},
   ) {}
-  async subscribe(attempt: string, sid: string, onEvent: Handler) {
+  async subscribe(attempt: string, sid: string, onEvent: Handler, signal?: AbortSignal) {
+    if (signal?.aborted) throw Error('Cancelled before prompt')
     check(
       !this.dead && !this.sessions.has(sid) && !this.attempts.has(attempt),
       'Invalid OpenCode session binding',
     )
     this.sessions.set(sid, onEvent)
     this.attempts.set(attempt, sid)
-    await (this.connected ??= this.start())
+    let onAbort: (() => void) | undefined
+    try {
+      const conn = (this.connected ??= this.start())
+      if (signal) {
+        // R47 P1-06: Race lane cancellation against shared SSE startup WITHOUT aborting
+        // `this.ctrl`, so cancelling one pre-prompt lane never disrupts healthy siblings!
+        await Promise.race([
+          conn,
+          new Promise<never>((_, reject) => {
+            if (signal.aborted) {
+              reject(Error('Cancelled before prompt'))
+              return
+            }
+            onAbort = () => reject(Error('Cancelled before prompt'))
+            signal.addEventListener('abort', onAbort, { once: true })
+          }),
+        ])
+      } else {
+        await conn
+      }
+    } catch (e) {
+      this.release(attempt)
+      throw e
+    } finally {
+      if (signal && onAbort) signal.removeEventListener('abort', onAbort)
+    }
   }
   release(attempt: string) {
     const sid = this.attempts.get(attempt)
@@ -48,18 +74,27 @@ export class OpenCodeMux {
     this.ctrl.abort()
   }
   private async start() {
-    const ev = await fetch(this.base + '/api/event', {
-      headers: this.headers,
-      signal: this.ctrl.signal,
-      redirect: 'error',
-    })
-    check(ev.ok && ev.body, 'Missing OpenCode event stream')
-    void this.read(ev.body).catch(() => {
+    try {
+      const ev = await fetch(this.base + '/api/event', {
+        headers: this.headers,
+        signal: this.ctrl.signal,
+        redirect: 'error',
+      })
+      check(ev.ok && ev.body, 'Missing OpenCode event stream')
+      void this.read(ev.body).catch(() => {
+        this.dead = true
+        if (this.ctrl.signal.aborted) return
+        this.fatal('OpenCode event stream closed')
+        for (const notify of this.sessions.values()) notify({ type: 'omen.stream.closed' })
+      })
+    } catch (e) {
+      // R44 P2-13: Clear poisoned `connected` promise, mark dead, and drain host on initial
+      // stream connection failure instead of permanently replaying the rejection to new lanes!
+      this.connected = undefined
       this.dead = true
-      if (this.ctrl.signal.aborted) return
-      this.fatal('OpenCode event stream closed')
-      for (const notify of this.sessions.values()) notify({ type: 'omen.stream.closed' })
-    })
+      if (!this.ctrl.signal.aborted) this.fatal('OpenCode event stream unavailable')
+      throw e
+    }
   }
   private async read(body: ReadableStream<Uint8Array>) {
     const reader = body.getReader(),
