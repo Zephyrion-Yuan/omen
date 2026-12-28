@@ -1,42 +1,65 @@
+<div align="center">
+
 # ⚡ Omen
 
-**让 Codex、OpenCode、Antigravity 互相调用，组建你的跨模型 AI Agent 团队。**
+### 让 Codex、OpenCode、Antigravity 互相调用，组建你的跨模型 AI Agent 军团。
 
-[English](./README.en.md) · [快速开始](#quickstart) · [谁能调用谁](#compatibility) · [完整手册](./GUIDE.md) · [下载 v3.1.0](https://github.com/Zephyrion-Yuan/omen/releases/tag/v3.1.0) · [MIT](./LICENSE)
+**一个 MCP，打通三大 AI 编程工具。谁都可以当指挥官，谁都可以当执行者。**
+
+[![Release](https://img.shields.io/github/v/release/Zephyrion-Yuan/omen?label=Release&color=5865F2)](https://github.com/Zephyrion-Yuan/omen/releases/latest)
+![Platform](https://img.shields.io/badge/Linux%20%7C%20macOS-24292f)
+![MCP](https://img.shields.io/badge/MCP-Multi--Agent%20Swarm-0e8388)
+[![License](https://img.shields.io/badge/License-MIT-27834a)](./LICENSE)
+
+[English](./README.en.md)　·　[快速开始](#quickstart)　·　[谁能调用谁](#compatibility)　·　[五种玩法](#examples)　·　[完整手册](./GUIDE.md)　·　[性能测试](./AUDIT.md)
+
+</div>
+
+---
 
 ## 如果你的 AI 编程助手也能摇人呢？
 
-你正在用 Codex 重构任务队列。改到一半，发现取消任务偶尔会让队列卡住。你想找人查原因、补测试，还想有人独立审查最后的改动。
+想象一下，你正在使用 Codex 开发一个复杂项目。
 
-接入 Omen 后，你可以直接在当前对话里说：
+你只需要对它说：
 
-> 用 Omen 让 Antigravity 先查清任务从入队到取消的完整路径。接着派两个 Codex，一个修复问题，一个补回归测试。最后让 OpenCode 独立审查合并后的改动。你负责统筹，告诉我怎么复现、改了什么、哪些测试过了。
+> 帮我重构这个项目的任务调度模块。先让 Gemini 通读整个仓库，找出潜在问题，再让两个 Codex 分别负责核心实现和测试，最后请 Claude 独立审查他们的代码。你负责统筹，全部完成后向我汇报。
 
-你不用再开四个终端，来回复制代码和审查意见。主 Agent 通过 **一个 MCP** 派工，Omen 在后台启动各个执行引擎、隔离工作区、保存结果。你还可以留在原来的对话里追问：
+然后，你就可以去喝杯咖啡了。☕
 
-> 审查的人提到的那条竞态，能不能写个测试证明一下？
+Omen 在后台启动多个 Agent，让它们并行探索、独立开发、交叉验证，并将结果交回你的主 Agent。
+
+你依然待在自己最喜欢的编程工具里。
+
+**不用打开十几个终端，不用在不同模型之间复制粘贴，不用自己充当 AI 之间的传话筒。**
 
 ```mermaid
-flowchart TD
-    A["你和主 Agent 的对话"] <-->|"派工与汇报"| B["Omen"]
-    B --> C["Antigravity · 追踪取消路径"]
-    C --> D["Codex A · 修复实现"]
-    C --> E["Codex B · 补回归测试"]
-    D --> F["检查冲突，验证合并结果"]
-    E --> F
-    F --> G["OpenCode · 独立审查"]
-    G --> B
+flowchart TB
+    User["你"] <--> Lead["主 Agent · 你正在使用的编程助手"]
+    Lead <-->|MCP| Omen["⚡ Omen"]
+    Omen --> A["Antigravity · Gemini<br/>通读仓库，定位问题"]
+    Omen --> B["Codex × 2<br/>实现与测试并行"]
+    Omen --> C["OpenCode · Claude<br/>独立审查代码"]
+    A --> Report["汇总发现、代码改动和验证结果"]
+    B --> Report
+    C --> Report
+    Report --> Lead
+    style Omen fill:#4f46e5,stroke:#4338ca,color:#fff
 ```
 
-上面是一种分工示例。先在本机配置要用的引擎和模型，再给项目授权。只安装了一种引擎也能用，同一个 Codex 可以同时派出多个独立的 Codex Agent。
+> Omen 复用你已有的 CLI、模型订阅和 API 配置。上图是一种分工示例，具体可用模型取决于你的账号与供应商。
+
+---
 
 <a id="compatibility"></a>
 
 ## 🔥 一个 MCP，三大引擎，任意组合
 
+你喜欢在哪个工具里工作，就让哪个工具担任指挥官。
+
 ### 谁可以指挥谁？
 
-**左边是你正在聊天的主客户端，顶部是 Omen 在后台启动的执行引擎。** 想知道能不能在 OpenCode 里叫 Codex 帮忙？看第二行第一列。
+**左边是你正在使用的主客户端，顶部是 Omen 在后台启动的执行引擎。**
 
 | 主客户端 ↓ / 执行引擎 → | Codex CLI | OpenCode | Antigravity CLI | Claude Code CLI |
 | --- | :---: | :---: | :---: | :---: |
@@ -48,7 +71,9 @@ flowchart TD
 
 ✅ 已实现对应调用路径　·　🟡 可通过标准 MCP 接入，尚未逐项实测　·　❌ 尚无原生执行引擎
 
-**想请 Claude 审查代码？** 如果 Antigravity 或 OpenCode 已配置可用的 Claude 模型，就可以通过该引擎派工。右侧一列的 ❌ 表示 Omen 目前还不能直接启动 Claude Code CLI。用 `omen models table` 查看本机实际可用的模型。
+**对角线上的 ✅ 也很重要。** Codex 可以摇来更多 Codex，OpenCode 和 Antigravity 同样可以组建自己的并行团队。只装了一种引擎，也能用上 Swarm。
+
+> **想请 Claude 审查代码？** 只要 Antigravity 或 OpenCode 已配置可用的 Claude 模型，就能把任务交给它。右侧一列的 ❌ 表示 Omen 目前还不能直接启动 Claude Code CLI。
 
 ### 各执行引擎支持哪些能力？
 
@@ -68,45 +93,85 @@ flowchart TD
 
 一个 Host 是 Omen 管理的一个引擎宿主进程。兼容的 Codex 和 OpenCode 只读会话默认每个 Host 最多 8 路，可调至 64 路。Antigravity 每个会话独占一个 Host，**仍然可以启动多个 Host 并行工作**。写任务也使用独立 Host。
 
+---
+
+<a id="examples"></a>
+
 ## 🎮 你可以拿它干什么？
 
-下面这些提示词可以直接发给接入 Omen 的主 Agent。
+以下提示词可以直接发给接入 Omen 的主 Agent。
 
-### 01 / 让四个 Agent 同时审查你的代码
+### 01 / 让一群 AI 同时审查你的代码
 
-> 用 Omen 的 review4 审查这个项目。分别检查正确性、测试覆盖、并发和可维护性。每条发现都要给出文件路径和行号。最后合并重复意见，按严重程度排序。
+> 派出 4 个独立 Agent，分别从代码正确性、测试覆盖、并发安全和可维护性审查这个仓库。让它们独立给出结论，最后汇总去重，按严重程度排序。
 
-`review4` 一次派出四个只读任务。想知道某条结论是怎么来的，可以单独调出那个 Agent 的执行记录。
+四个视角，四份独立意见。Omen 内置 `review4` 工作流，一次提交即可并行执行。
 
-### 02 / 一个人带一支开发团队
+### 02 / 一个人拥有一支开发团队
 
-> 把导出功能拆成后端接口、前端下载和测试三个任务。先约定接口，再让三个 Agent 在各自的工作区实现。合并前检查冲突，跑完测试，把结果交给我确认。
+> 把这个需求拆成前端、后端、数据库和测试四个部分。安排不同 Agent 同时实现，各自在独立工作区开发。完成后检查冲突，统一验证，再交给我确认合入。
 
-Git 写手在独立工作树中开发。`omen integrate <RUN>` 检查冲突、验证合并树，再生成 `omen/run-<id>` 分支供你审阅。你可以继续在原目录工作，保留尚未提交的改动。
+每个 Git 写手都有独立的工作树，避免多个 Agent 同时修改同一份代码。
+
+```mermaid
+flowchart LR
+    A["需求拆解"] --> B["前端 Agent"]
+    A --> C["后端 Agent"]
+    A --> D["数据库 Agent"]
+    A --> E["测试 Agent"]
+    B --> F["冲突检测"]
+    C --> F
+    D --> F
+    E --> F
+    F --> G["合并验证"]
+    G --> H["独立 Git 分支"]
+    style H fill:#0f766e,stroke:#115e59,color:#fff
+```
+
+执行 `omen integrate <RUN>` 后，在 `omen/run-<id>` 分支审阅合并成果。你的工作目录和未提交修改可以继续保留。
 
 ### 03 / 让不同模型互相挑刺
 
-> 让 GPT 和 Gemini 各自设计一套缓存失效方案，先别给它们看对方的答案。再请 Claude 针对两套方案各找一个反例，最后告诉我哪一套更适合现有代码。
+> 让 GPT 和 Gemini 分别独立设计解决方案，再让 Claude 对比两种方案的正确性、复杂度和工程可行性。最后综合各方意见，给出推荐方案。
 
-用不同模型独立推演，再把两份结果交给第三方复核。主 Agent 可以只取最终答案，遇到争议再按需读取日志和证据。
+遇到复杂算法、架构选型、疑难 Bug 时，多一个独立视角，往往比让同一个模型反复思考更有价值。
 
-### 04 / 把大仓库分给几十个 Agent 阅读
+### 04 / 把整个大型仓库分给几十个 Agent 阅读
 
-> 按模块拆分仓库，派 20 个只读 Agent 并行分析。每人找出负责模块的入口、依赖和最容易改坏的地方。最后给我一张架构图和一份新人阅读路线。
+> 这个仓库太大了。按模块拆分，派出 20 个只读 Agent 并行分析。每个 Agent 负责一个模块，最后生成完整的架构图、依赖关系和技术债清单。
 
-多个任务可以一次提交。Omen 根据机器余量和模型配额安排启动顺序，主客户端断线后仍可用原提交键续等。
+让适合批量阅读的模型负责收集信息，把昂贵的推理能力留给真正需要决策的地方。
 
-### 05 / 让已有的模型订阅一起干活
+### 05 / 榨干你已经购买的模型额度
 
-> 批量阅读优先用便宜、快速的模型，把复杂推理留给能力更强的模型。某个来源限流时，在允许的候选池里找替代。
+> 优先使用我已有订阅里的模型处理任务。简单工作交给便宜快速的模型，复杂问题交给高能力模型。遇到限流时自动寻找其他可用来源。
 
-配置好角色和模型池后，Omen 会结合优先级、可用额度和历史表现选择来源。遇到可恢复故障时，按策略退避或切换。[模型路由与配置](./GUIDE.md#2-模型发现逻辑池与智能路由)
+Omen 支持[逻辑模型池、优先级、额度感知路由](./GUIDE.md#2-模型发现逻辑池与智能路由)、故障切换和费用预算。让你的多个模型订阅真正协同工作。
 
-## 🚀 v3.1 · 百路任务一起提交，电脑还能干别的
+---
 
-上午只开了一个终端，下午又打开 IDE、浏览器和 Docker，旁边还跑着编译。你大概不想每次都手动修改并发数。
+## 🧠 为什么需要 Omen？
 
-### 让 Agent 看机器余量开工
+启动几个 Agent 并不难。真正麻烦的是，当它们同时开始工作之后。
+
+- **跑到一半，某个模型限流了。** Omen 按策略退避，或从允许的候选池里选择其他来源。
+- **几个 Agent 改到了同一个文件。** 各自的改动留在独立工作树里，合入前先检查冲突，再验证合并结果。
+- **十几个 Agent 同时汇报，主对话被日志淹没。** 最终答案、过程日志和验证证据分开保存，遇到争议再按需调阅。
+- **关掉终端，回头才想起任务还没跑完。** 后台服务继续工作，重新连接后用原来的提交键就能找回进度。
+
+## 🚀 v3.1 新特性：让你的电脑从容应对百路任务
+
+能同时启动 100 个 Agent，和能让 100 个 Agent 高效地完成工作，是两件不同的事。
+
+### 动态内存预算，让 Agent 学会看机器脸色
+
+上午，你的电脑只开着一个终端，有大量空闲内存。
+
+下午，你打开了 IDE、浏览器、Docker，还在编译一个大型项目。
+
+为什么这两种情况下要使用相同的并发配置？
+
+Omen 可以根据实时内存余量、进程实际占用和近期峰值，动态判断还能启动多少任务。
 
 把以下字段合并到 `~/.config/omen/models.jsonc` 已有的 `admission` 对象中，运行 `omen models validate` 检查配置。默认仍是固定的 6144 MiB 预算。
 
@@ -123,7 +188,7 @@ Git 写手在独立工作树中开发。`omen integrate <RUN>` 检查冲突、�
 - 🟡 **内存吃紧**，减少冷启动，暂停新增写任务。
 - 🔴 **内存高压**，暂停新增读写任务，等待资源释放。
 
-小任务源源不断时，调度器还会为久候的写任务逐步留出空间。你也可以为读取和验证预留容量。[16 / 32 / 64 GiB 配置示例](./GUIDE.md#adaptive-memory)
+[查看 16 / 32 / 64 GiB 配置示例 →](./GUIDE.md#adaptive-memory)
 
 ### 100 个 Agent，不必重复做 100 次准备工作
 
@@ -136,6 +201,12 @@ Git 写手在独立工作树中开发。`omen integrate <RUN>` 检查冲突、�
 
 [复现调度基准](./GUIDE.md#io-bench) · [历史百路并发与快照测试](./AUDIT.md)
 
+### 别让大任务永远排在队尾
+
+当小型只读任务持续涌入时，大型编码任务很容易因为始终凑不齐资源而长期等待。
+
+Omen 会为等待已久的写任务逐步腾出资源，同时支持为读取、验证和冷启动预留独立容量。
+
 ## 🛡️ 放手让 AI 干活，也要守住边界
 
 Linux 使用 Bubblewrap，macOS 使用 Apple Seatbelt。项目默认只读，写入需要单独授权。后台服务由 systemd 或 launchd 管理，任务状态保存在 SQLite 中。
@@ -143,6 +214,8 @@ Linux 使用 Bubblewrap，macOS 使用 Apple Seatbelt。项目默认只读，写
 联网任务可以向获准的模型供应商发送数据。OAuth 引擎可能需要只读凭据投影。不同信任域建议使用独立账号。远程接入时只转发普通 `omend.sock`，切勿转发 `admin.sock`。
 
 [仓库授权](./GUIDE.md#4-仓库授权与自动授权) · [账号隔离](./GUIDE.md#3-认证管理账号隔离与代理配置)
+
+---
 
 <a id="quickstart"></a>
 
@@ -199,15 +272,16 @@ omen repo my-project "$PWD" --network
 
 重连 MCP 客户端，回到你的主 Agent，对它说：
 
-> 先用 omen_roster 看看有哪些可用角色和模型，再用 Omen 派出多个只读 Agent，从不同角度审查 my-project，最后向我汇总发现。
+> 使用 Omen，派出多个独立 Agent，从不同角度审查当前项目，最后向我汇总它们的发现。
 
-想看看谁在干活？打开另一个终端。
+打开另一个终端，看看你的 AI 团队正在做什么。
 
 ```bash
 omen ps --watch
 ```
 
-也可以直接从 CLI 试跑单个任务。
+<details>
+<summary>也想从命令行试跑一单？</summary>
 
 ```bash
 omen run '{"key":"map-001","repo":"my-project","goal":"找出项目入口和主要测试，引用文件路径。"}'
@@ -216,7 +290,9 @@ omen wait '{"key":"map-001"}'
 
 单任务可以省略 `role`。名字猜错时，错误会列出当前可用角色。超时后用原 `key` 继续等待，避免重复派工。
 
-## 🧰 五个工具，四种工作流
+</details>
+
+## 🧰 只有五个 MCP 工具
 
 - `omen_run` 派出单个 Agent 或整支团队。
 - `omen_wait` 等待进度，断线后继续查询。
@@ -234,6 +310,18 @@ omen wait '{"key":"map-001"}'
 
 可选技能包括 [Squad Omen](./squad-omen/SKILL.md)（协作完成一个复杂目标）、[Swarm Omen](./swarm-omen/SKILL.md)（并行处理多个独立目标）和 [Roster Omen](./roster-omen/SKILL.md)（管理角色与模型）。
 
-灵感来自 [WncFht/codex-run-mcp](https://github.com/WncFht/codex-run-mcp)。Omen 以 TypeScript 独立实现，采用 [MIT 许可](./LICENSE)。
+## 致谢
+
+Omen 的最初灵感来自 [WncFht/codex-run-mcp](https://github.com/WncFht/codex-run-mcp)。
+
+感谢所有让 AI 编程工具变得更加开放、更加自由的开发者。
+
+---
+
+<div align="center">
 
 **One MCP. Any Agent. Your Swarm.**
+
+[MIT](./LICENSE) © Zephyrion-Yuan
+
+</div>
