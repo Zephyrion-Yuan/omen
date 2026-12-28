@@ -576,7 +576,9 @@ export class Router {
     const c = this.cfg,
       r = c.roles[role],
       repo = c.repos[spec.repo]
-    check(r && repo, 'Unknown role or repository')
+    if (!Object.hasOwn(c.roles, role))
+      throw new Error(`Unknown role "${role}". Available roles: ${Object.keys(c.roles).join(', ')}`)
+    check(Object.hasOwn(c.repos, spec.repo), `Unknown repository "${spec.repo}"`)
     const profile = spec.profile ? c.profiles[spec.profile] : {}
     check(profile, 'Unknown profile')
     const pools = model ? [model] : (spec.overrides[role] ?? profile[role] ?? r.chain)

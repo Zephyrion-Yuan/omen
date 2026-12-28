@@ -1,6 +1,6 @@
 {
   "name": "omen-mcp",
-  "version": "3.0.1",
+  "version": "3.1.0",
   "description": "Local headless multi-engine AI agent scheduler and MCP server with Linux bubblewrap and macOS Apple Seatbelt kernel isolation (inspired by WncFht/codex-run-mcp)",
   "license": "MIT",
   "author": "Zephyrion-Yuan",
@@ -41,6 +41,7 @@
     "dist",
     "LICENSE",
     "README.md",
+    "README.en.md",
     "GUIDE.md",
     "AUDIT.md",
     "squad-omen/SKILL.md",

@@ -2,7 +2,7 @@
 name: squad-omen
 description: Coordinate a bounded Omen Core task graph for one engineering goal. Use for authorized parallel work, independent review, and verification across Codex, OpenCode and Agy.
 ---
-# Squad Omen (Omen Core 3.0.1)
+# Squad Omen (Omen Core 3.1.0)
 
 Always route multi-model delegation through the five Omen MCP tools (`omen_run`, `omen_wait`, `omen_read`, `omen_control`, `omen_roster`) — or `omen run|wait|read|control|roster '<JSON>'` when MCP is unavailable. Never bypass Omen by shelling out directly to `opencode run`, `codex exec`, or `agy`.
 

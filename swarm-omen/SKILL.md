@@ -2,7 +2,7 @@
 name: swarm-omen
 description: Dispatch multiple independent top-level engineering goals through Omen Core. Each run can have a planning Coordinator and an authorized Worker DAG.
 ---
-# Swarm Omen (Omen Core 3.0.1)
+# Swarm Omen (Omen Core 3.1.0)
 
 Split work along independent deliverables and submit every top-level goal through `omen_run` (fields: key, repo, goal, role, model, caps, access, profile, overrides, resume, workflow, waitMs, nodes) before waiting. Never shell out directly to `opencode run`, `codex exec`, or `agy` to bypass Omen's shared admission, kernel sandbox, and resource ledger.
 

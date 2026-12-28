@@ -32,7 +32,11 @@ export const tools = [
       key: s,
       repo: s,
       goal: s,
-      role: s,
+      role: {
+        ...s,
+        description:
+          'Optional for single tasks. Defaults to scout, or core_coder with both model and rw access. Standard roles: coordinator, core_coder, strict_auditor, scout, bulk_reader, quick_runner, algorithm_specialist, documentation_artisan, sanitized_auditor. Use omen_roster(op: "list") for configured roles.',
+      },
       model: { ...s, description: 'Pool name or exact source ID. Node model overrides run model.' },
       caps: a,
       access: en('ro', 'rw'),

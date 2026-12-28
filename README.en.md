@@ -1,0 +1,79 @@
+# Omen · A local scheduler for AI agents
+
+[中文](./README.md) · [Download v3.1.0](https://github.com/Zephyrion-Yuan/omen/releases/tag/v3.1.0) · [Operations guide in Chinese](./GUIDE.md) · [MIT](./LICENSE)
+
+**Run Codex, OpenCode and Antigravity (Agy) through one MCP server.** Omen queues work on Linux and macOS, chooses eligible models, isolates changes and keeps results available after the client disconnects.
+
+Submit one `review4` request to review correctness, tests, concurrency and maintainability in parallel. The four readers can share environment discovery. When a local build puts memory under pressure, Omen reduces cold starts and defers new work until capacity returns.
+
+## What changed in 3.1
+
+- **Adaptive memory budgeting.** Allow for OS headroom, applicable cgroup limits, pending commitments and recent peaks. Green admits work within budget. Amber reduces cold starts and pauses new writers. Red pauses new reader and writer admissions.
+- **Less repeated I/O.** Readers share a repository signature check within a scheduling pass. Compatible requests share in-flight view preparation. Host events reach SQLite in bounded batches.
+- **Fair access to capacity.** Long-waiting writers can accumulate headroom. Reserve slots and memory for readers and verification. Compatible read-only Codex and OpenCode sessions share a Host, with 8 lanes by default and up to 64.
+- **Actionable role errors.** Single tasks can omit `role`. A rejected role comes back with the configured names. Use `omen_roster` with `{"op":"list"}` to inspect them.
+
+To opt in, merge these fields into `admission` in `~/.config/omen/models.jsonc` and run `omen models validate`. The default fixed worker budget remains 6144 MiB.
+
+```json
+{"workerBudgetMiB":"auto","hostReserveMiB":4096}
+```
+
+### One signature check for 100 readers
+
+A Linux microbenchmark submitted a read-only graph and scanned the first scheduling pass in a fresh Node process per size. All four sizes triggered **one signature check and one environment warmup** each.
+
+| Nodes | Storage reads / writes (KiB) | Sampled RSS (MiB) |
+| ---: | ---: | ---: |
+| 1 | 0 / 88 | 96 |
+| 10 | 0 / 100 | 97 |
+| 50 | 0 / 128 | 96 |
+| 100 | 0 / 212 | 97 |
+
+Reproduce from source with `npm ci --ignore-scripts`, `npm run build` and `node tests/bench-io.mjs`. Linux `/proc/self/io` can show zero storage reads when the page cache serves file accesses. The single-process harness resolves environment facts locally and excludes model execution, builds and database close. Live concurrency depends on memory, quotas and provider windows.
+
+**Checkpoint writes also benefit.** Omen reuses verified, unchanged content-addressed objects. In the [historical 3.0.1 benchmark](./AUDIT.md), batching cut SQLite commits for 100 changed files from 200 to 14. Reusing trusted objects required no temporary payload files.
+
+## First review
+
+Install Node.js 22.13+ on 22.x or 23.5+, Git and a supported engine CLI. Linux uses bubblewrap and systemd by default. macOS uses Seatbelt and launchd. Download the tarball and checksum from [Releases](https://github.com/Zephyrion-Yuan/omen/releases/tag/v3.1.0).
+
+```bash
+shasum -a 256 -c SHA256SUMS.txt
+npm install -g ./omen-mcp-3.1.0.tgz
+omen init
+omen auth import codex
+omen models table
+omen doctor
+```
+
+From your project directory, grant read access and provider connectivity.
+
+```bash
+omen repo my-app "$PWD" --network
+omen run '{"key":"map-001","repo":"my-app","goal":"Locate entry points and tests. Cite paths."}'
+omen ps
+omen wait '{"key":"map-001"}'
+```
+
+Use the absolute path from `command -v omen-mcp` in your MCP client.
+
+```json
+{"mcpServers":{"omen":{"command":"/absolute/path/to/omen-mcp","args":[]}}}
+```
+
+Once the required model pools are enabled, call `omen_run` with the following request.
+
+```json
+{"key":"review-001","repo":"my-app","workflow":"review4","goal":"Review queue cancellation. Cite files and lines."}
+```
+
+## Beyond reviews
+
+Route by role or select a model pool. Omen can retry recoverable failures on eligible sources. Use `plan` for a dependency graph or `implement-audit` for one writer followed by two reviewers. Explicitly authorized Git writers work in separate worktrees. `omen integrate <RUN>` checks conflicts and verifies the combined tree on a dedicated branch.
+
+Use `omen_wait` with the original key after a disconnect, `omen_read` for evidence and `omen_control` for lifecycle operations. Inspect uncertain side effects before reconciling.
+
+Networked tasks can transmit data to authorized providers. OAuth engines may require read-only credential projections. Separate accounts across trust domains. Forward only `omend.sock` over SSH. Keep `admin.sock` local.
+
+Inspired by [WncFht/codex-run-mcp](https://github.com/WncFht/codex-run-mcp).

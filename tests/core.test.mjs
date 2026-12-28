@@ -433,3 +433,30 @@ test('no implicit multi-branch fan-in or writer inheritance', () => {
   ]
   assert.throws(() => compile(spec('a', { nodes })), /single read-only/)
 })
+
+test('role discovery, single-task defaults and actionable routing errors', async (t) => {
+  const { tools } = await import('../dist/tools.js')
+  const { c, db, r, spec } = setup()
+  t.after(() => db.db.close())
+  const schema = tools.find((tool) => tool.name === 'omen_run').inputSchema
+  assert.ok(!schema.required.includes('role'))
+  const help = schema.properties.role.description
+  for (const name of [...Object.keys(c.roles), 'omen_roster']) assert.ok(help.includes(name))
+  for (const [access, model, role] of [
+    ['ro', undefined, 'scout'],
+    ['rw', undefined, 'scout'],
+    ['ro', 'sol', 'scout'],
+    ['rw', 'sol', 'core_coder'],
+  ]) {
+    assert.equal(compile(spec('defaults', { role: undefined, access, model }))[0].role, role)
+  }
+  c.roles = { custom: c.roles.scout, scout: c.roles.scout }
+  for (const role of ['auditor', 'constructor']) {
+    assert.throws(() => r.candidates(spec('missing'), role, 0, 0), {
+      message: `Unknown role "${role}". Available roles: custom, scout`,
+    })
+  }
+  assert.throws(() => r.candidates(spec('repo', { repo: 'missing' }), 'custom', 0, 0), {
+    message: 'Unknown repository "missing"',
+  })
+})

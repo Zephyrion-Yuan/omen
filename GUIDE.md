@@ -4,6 +4,8 @@
 
 > 想先快速了解核心能力与实测性能，请先阅读 [README.md](./README.md)；想查阅底层架构改造与百路验收原始数据，请查看 [AUDIT.md](./AUDIT.md)。
 
+**3.1 快速入口**　[动态内存预算](#adaptive-memory) · [并发 I/O 基准](#io-bench) · [角色速查](#roles) · [升级与回滚](#16-无缝升级与现有机器迁移)
+
 ## 目录
 
 1. [安装与部署](#1-安装与部署)
@@ -72,7 +74,7 @@ OMEN_SUPERVISION=process omend
 
 ### 1.3 macOS 原生部署（Apple Seatbelt + `launchd`）
 
-Omen 3.0.1 原生支持 macOS（Apple Silicon & Intel），使用 macOS 内置 **Apple Seatbelt（`sandbox-exec`）** 实现与 Linux `bwrap --unshare-all` 对等的内核级读写隔离、`$HOME` 读保护与单端口本地回环网络隔离，并通过 `~/Library/LaunchAgents/io.omen.omend.plist` 托管后台守护进程。
+Omen 3.1 原生支持 macOS（Apple Silicon & Intel），使用 macOS 内置 **Apple Seatbelt（`sandbox-exec`）** 实现与 Linux `bwrap --unshare-all` 对等的内核级读写隔离、`$HOME` 读保护与单端口本地回环网络隔离，并通过 `~/Library/LaunchAgents/io.omen.omend.plist` 托管后台守护进程。
 
 系统要求：
 - macOS（自带 `/usr/bin/sandbox-exec`、`/usr/bin/python3`、`/usr/sbin/lsof`、`/usr/bin/vm_stat`、`launchctl`）
@@ -482,7 +484,7 @@ omen auth status
 
 #### B. 触发发版与 Dry-Run 演练
 
-1. 如需首次发包（沿用当前 `package.json` 版本号如 `3.0.1`），先可在 GitHub Actions 页面手动点一次 **Run workflow** 执行纯 Dry-Run 校验，确认全绿后直接打附注 Tag 推送：
+1. 如需首次发包（沿用当前 `package.json` 版本号如 `3.1.0`），先可在 GitHub Actions 页面手动点一次 **Run workflow** 执行纯 Dry-Run 校验，确认全绿后直接打附注 Tag 推送：
    ```bash
    VER="$(node -p 'require("./package.json").version')"
    git tag -a "v${VER}" -m "Release v${VER}"
@@ -501,7 +503,7 @@ omen auth status
    ```
 3. 推送 `v*` 附注 Tag 后，Workflow 自动执行两阶段流水线：
    - **`verify` 阶段（`ubuntu-latest` + `macos-latest`，只读 `contents: read`）**：校验 npm 发布用 SemVer 规范（严格 SemVer 2.0.0 子集，禁止 npm 不允许的 `+build` 元数据且主/次/修订号不超过 `Number.MAX_SAFE_INTEGER`）与锁文件一致性、密钥/宿主路径防泄密检查、`npm ci --ignore-scripts`、类型检查与构建（生成 `dist/version.json`）、`SKILL.md` 一致性校验、跨平台单测（含 macOS Apple Seatbelt 实测），以及**双平台 `npm pack` + 隔离安装 `omen --version` 冒烟校验**。
-   - **`publish` 阶段（仅 Tag 触发，按需授予 `actions: read` + `contents: write` + `id-token: write`）**：下载并校验 `verify` 阶段同一份 `.tgz` 产物与 `SHA256SUMS.txt` / `sha512` 完整性；按 `(run_started_at, run_id)` 票据序分页检查全部活跃 `push` 运行实现串行发布（45 分钟等待上限，不取消并发推送的多个 Tag，同时消除并发修改 npm dist-tag 竞争）；先发布至哈希隔离临时 dist-tag，再基于 npm 已发布全集做 `BigInt` SemVer 比较以单调推进 `latest`/`next`/`maintenance-vN`（自动补齐缺失 channel，并在重跑时校验 `dist.integrity` 一致性），最后幂等创建或恢复（同步 `draft`/`prerelease` 状态）GitHub Release。
+   - **`publish` 阶段**核验同一份安装包及校验值，按票据顺序发布 GitHub Release。有对应的 `releases/vX.Y.Z.md` 时使用手写说明。随后尝试 npm 发布并更新分发标签。缺少 `NPM_TOKEN` 时保留 GitHub 产物，补齐凭证后可重跑失败的发布任务。
 4. 也可以在 GitHub Actions 页面手动触发 `workflow_dispatch` 执行纯 Dry-Run 演练（全程仅使用 `contents: read` 权限，不发布 npm、不创建 Release，仅上传可下载校验的 tarball 构建产物）。
 
 ---
@@ -716,6 +718,26 @@ omen auto off
 
 ### 5.2 `omen_run`：单任务、内置工作流与自定义 DAG
 
+<a id="roles"></a>
+
+#### 角色速查
+
+单任务省略 `role` 时默认使用 `scout`，只有同时指定 `model` 和 `access: "rw"` 时默认使用 `core_coder`。自定义 `nodes` 的每个节点都要提供 `role`。内置多节点工作流自行分配角色。角色决定路由，写入仍需仓库授权与任务访问权限。
+
+| 标准角色 | 常见用途 |
+| --- | --- |
+| `scout` | 只读探索、定位代码 |
+| `bulk_reader` | 批量阅读 |
+| `coordinator` | 规划与协调 |
+| `core_coder` | 实现与修改 |
+| `quick_runner` | 小型编码、测试检查 |
+| `strict_auditor` | 严格审查 |
+| `sanitized_auditor` | 审查已脱敏材料，调用方负责脱敏 |
+| `algorithm_specialist` | 算法推理 |
+| `documentation_artisan` | 文档梳理 |
+
+可用 `omen_roster` 传入 `{"op":"list"}` 查看当前名称，或用 `{"op":"show"}` 查看路由配置。若只配置了两个角色，输入 `auditor` 可能直接返回 `Unknown role "auditor". Available roles: scout, strict_auditor`。从返回列表选取名称更正即可。
+
 支持 4 种内置 `workflow`：
 - `single`（默认）：单节点执行
 - `review4`：4 视角并发只读审查
@@ -883,6 +905,7 @@ omen control '{"op":"accept","target":"<RUN_ID>","epoch":1,"key":"accept-01"}'
   "admission": {
     "hostReserveMiB": 4096,
     "workerBudgetMiB": 6144,
+    "adaptiveMemory": false,
     "maxColdStarts": 4,
     "maxWriters": 3,
     "maxVerifiers": 2,
@@ -900,10 +923,86 @@ omen control '{"op":"accept","target":"<RUN_ID>","epoch":1,"key":"accept-01"}'
 ```
 
 关键机制：
-- **双轨内存准入**：实时读取 `/proc/meminfo` 的 `MemAvailable`，扣除 `hostReserveMiB` 与在途未驻留预留量；总占用统计活跃/准备/空闲进程在“预留估算”与“cgroup 实际占用”之间的较大值，不足时优雅排队而非 OOM 崩盘。
+- **内存准入**结合 Linux 可用内存或 macOS 系统采样与任务承诺量。余量不足时排队，自动预算的配置方法见下节。
 - **硬件级上限**：`systemd` 监管下每个 Host 单元自动绑定 `MemoryMax` 与 `MemorySwapMax=0`（禁止把重型编译挤进 swap 拖垮整机）。跑大型 Rust/C++ 编译时可按项目实测调高 `writerMiB` 与 `workerBudgetMiB`。
-- **同域进程复用（`maxMux`）**：Codex 与 OpenCode 同域只读会话支持单进程多路复用（默认 8 路，可配 `1–16`），空闲默认保活 `warmMs: 30000`；Agy、Writer、显式 `resume` 与依赖上游工作树的审查节点始终独占 Host。
+- **同域进程复用（`maxMux`）**：Codex 与 OpenCode 同域只读会话支持单进程多路复用（默认 8 路，可配 `1–64`），空闲默认保活 `warmMs: 30000`；Agy、Writer、显式 `resume` 与依赖上游工作树的审查节点始终独占 Host。
 - **AIMD 动态限流窗口**：每个联网源与上游账号维护独立 AIMD 窗口（初始宽度 `4`），稳定完成一窗则 `+1`，遇 HTTP 429 或过载立即减半并尊重 `Retry-After`（默认退避 3 秒），到期先放单路探针恢复。
+
+<a id="adaptive-memory"></a>
+
+### 7.1.1 让预算跟随机器负载
+
+在 `${XDG_CONFIG_HOME:-$HOME/.config}/omen/models.jsonc` 现有的 `admission` 内合并下列字段，保留原有模型与授权。下面以一台同时运行 IDE 的 16 GiB 机器为例。
+
+```json
+{
+  "workerBudgetMiB": "auto",
+  "hostReserveMiB": 4096,
+  "workerMaxMiB": 8192,
+  "maxColdStarts": 2,
+  "maxWriters": 1,
+  "readerReserveMiB": 512,
+  "readerReserveSlots": 1,
+  "readerReserveColdStarts": 1,
+  "verifyReserveMiB": 512
+}
+```
+
+执行 `omen models validate`，再用 `omen usage` 查看服务端 `admission`。如果仍显示旧值，先检查配置路径与校验结果，等待服务重新载入。
+
+| 模式 | 配置 | 适用场景 |
+| --- | --- | --- |
+| 固定预算 | `workerBudgetMiB: 6144`，`adaptiveMemory: false` | 希望保留默认行为，按预留和实测值保守计费 |
+| 固定上限内动态估算 | 数值预算加 `adaptiveMemory: true` | 给 Omen 固定份额，允许稳定后的轻量进程释放部分预留 |
+| 自动预算 | `workerBudgetMiB: "auto"` | 直接启用动态估算，可额外设 `workerMaxMiB` 限制总预算 |
+
+调度器同时检查主机可用内存、`hostReserveMiB`、适用的 cgroup 余量和已承诺的容量。数值预算与 `workerMaxMiB` 同时存在时取较小值。进程刚启动或测量不可靠时保留保守预估，稳定后参考近期峰值、会话增量和安全余量。验证进程仍保守计入。预算用于判断能否派工，无法保证外部进程突然抢占内存时系统永远不发生 OOM。
+
+| 机器内存 | 主机预留 MiB | 自动预算上限 MiB | 冷启动 / Writer 上限 |
+| --- | ---: | ---: | ---: |
+| 16 GiB | 4096 | 8192 | 2 / 1 |
+| 32 GiB | 6144 | 20480 | 4 / 2 |
+| 64 GiB | 8192 | 45056 | 6 / 3 |
+
+这些是调优起点。先固定同一份工作负载，再逐项调整。大型编译先看单个 Writer 峰值，再增加并发。
+
+| 压力 | 新任务的处理方式 |
+| --- | --- |
+| Green | 按剩余预算、槽位和来源窗口准入 |
+| Amber | 冷启动上限减半向下取整，最低 1。暂停新 Writer，Reader 仍需满足预算 |
+| Red | 暂停新 Reader 和 Writer 的准入，等待压力缓解 |
+
+读任务持续涌入时，调度器会为久候的 Writer 积累余量。反过来，`readerReserveMiB`、`readerReserveSlots`、`readerReserveColdStarts` 为 Reader 保留内存、槽位和冷启动机会，`verifyReserveMiB` 为验证留出内存。四项默认均为 0。需要写入时让预留冷启动数小于 `maxColdStarts`，预留槽位小于 `capacity`。
+
+**排队排查顺序**
+
+1. `omen ps --hosts` 区分等待、运行与空闲 Host。`omen usage` 的 `hosts[].used / width` 显示复用情况，`reservedMiB` 是预留估算。
+2. 对照 `admission` 里的并发上限、系统可用内存与 Linux cgroup 限制。压力持续偏高时先降低 `maxColdStarts` 或 `maxWriters`。
+3. 若内存充足，检查 `providerWindows`、`cooldowns` 和 `quota`。来源退避时，调高内存预算无助于恢复吞吐。
+
+<a id="io-bench"></a>
+
+### 7.1.2 验证高并发下的重复 I/O
+
+同轮同仓库的只读候选任务复用一次环境签名计算。多个审查任务需要相同冻结视图时，调度器合并在途构建，复用前检查依赖与视图状态。依赖变化会触发重新检查。Host 的实时事件按事务批量应用，每轮最多处理 200 条。每个任务的独立证据仍需持久化。
+
+写入侧也会去重。保存检查点时，内容寻址存储（CAS）复核已验证对象的文件身份和元数据。命中后复用已有对象，跳过相同内容的临时文件写入。对象被驱逐或损坏时回到完整校验与写入路径。清单、引用和事务仍需更新。
+
+在 Linux 源码目录运行以下命令，无需模型账号。
+
+```bash
+npm ci --ignore-scripts
+npm run build
+node tests/bench-io.mjs
+```
+
+脚本依次启动四个独立的 Node 进程，每档一个，分别提交 1、10、50、100 个同仓库只读节点。每档使用临时仓库和新的 SQLite 文件。测量从数据库初始化后到首次扫描、环境预热完成为止，关闭数据库和清理临时文件在计时范围外。为隔离调度开销，环境解析在同一进程执行，模型进程数为 0。
+
+- `scans` 和 `warms` 分别统计签名计算与环境预热次数，每档均断言为 1。
+- `readKiB` 和 `writeKiB` 来自 `/proc/self/io` 的 `read_bytes` 和 `write_bytes` 差值。页缓存、临时目录所在文件系统和 SQLite 写回时机都会影响结果。
+- `rssMiB` 是扫描结束时进程的常驻内存，包含 Node 运行时。[样本数据](./README.md)使用 Linux 和 Node.js 22.23.4。
+
+该测试无法推算整机 SSD 寿命或 Agent 的实际文件读取量。完整引擎验收见第 9 节。
 
 ### 7.2 额度策略（`quota`）
 

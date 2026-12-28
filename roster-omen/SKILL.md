@@ -2,7 +2,7 @@
 name: roster-omen
 description: Inspect and configure Omen Core model sources, role pools and session routing. Use when the user asks about model availability, preferred providers, or role overrides.
 ---
-# Roster Omen (Omen Core 3.0.1)
+# Roster Omen (Omen Core 3.1.0)
 
 Use `omen_roster` (ops: list, check, show, resolve, sync, enable, disable, prefer, bind, chain, add, remove; fields: op, repo, access, role, source, pool, chain, rev, scope) to inspect grants, live per-attempt repo facts (`op: "check"`), role chains, source priorities, and cooldowns.
 
