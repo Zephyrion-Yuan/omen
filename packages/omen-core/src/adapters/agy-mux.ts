@@ -1,0 +1,380 @@
+import type { ChildProcessWithoutNullStreams } from 'node:child_process'
+import { mkdirSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
+import type { Job, Outcome } from '../types.js'
+import { atomicFast, check, err, prepareFailure } from '../paths.js'
+import { agyPolicy } from '../policy.js'
+import { VERSION } from '../version.js'
+import { classify, rejection } from './engines.js'
+
+export const AGY_UPGRADE =
+  'Agy requires ACP v1 with session management. Run "agy update" and restart Omen.'
+const MAX_RECORD = 4 * 1024 * 1024
+const SETUP_MS = 20000
+type Frame = Record<string, any>
+type Pending = {
+  resolve: (value: Frame) => void
+  reject: (e: Error) => void
+  timer?: NodeJS.Timeout
+}
+type Lane = {
+  emit: (event: Frame) => void
+  answer: string
+  denied: number
+  fault?: Outcome['fault']
+  sessionId?: string
+  promptId?: number
+  cancelTimer?: NodeJS.Timeout
+}
+class RpcError extends Error {
+  constructor(readonly detail: Frame) {
+    super(String(detail.message ?? 'Agy RPC error').slice(0, 400))
+  }
+}
+
+// ACP reads settings.json rather than the print-mode --settings argument.
+// Both sandbox backends supply a private, disposable HOME for the engine.
+export function agyAcpArgs(web: boolean) {
+  const darwin = process.platform === 'darwin' && process.env.OMEN_DARWIN_SEATBELT === '1'
+  check(darwin || homedir() === '/home/omen', 'Agy ACP requires an isolated Omen HOME')
+  const settings = join(homedir(), '.gemini/antigravity-cli')
+  mkdirSync(settings, { recursive: true, mode: 0o700 })
+  atomicFast(join(settings, 'settings.json'), JSON.stringify(agyPolicy(false, web)))
+  return [
+    'acp',
+    '--disable-telemetry',
+    '--include-default-customizations=false',
+    ...(darwin ? [] : ['--sandbox']),
+  ]
+}
+
+// A single JSON-RPC reader owns the pipe. RPC ids correlate replies; session ids
+// route notifications and client callbacks, including callbacks racing cancellation.
+export class AgyMux {
+  private nextId = 0
+  private readonly pending = new Map<number, Pending>()
+  private readonly sessions = new Map<string, Lane>()
+  private readonly seen = new Set<string>()
+  private readonly attempts = new Set<string>()
+  private ready?: Promise<void>
+  private failure?: Error
+  private draining = false
+  private initialized = false
+
+  constructor(
+    private readonly child: ChildProcessWithoutNullStreams,
+    private readonly cwd = '/work',
+    private readonly fatal: (reason: string) => void = () => {},
+  ) {
+    child.stdin.on('error', (e) => this.fail(e))
+    void this.read()
+  }
+
+  private drain(reason: string) {
+    if (this.draining) return
+    this.draining = true
+    this.fatal(reason)
+  }
+  private fail(error: Error) {
+    if (this.failure) return
+    this.failure = error
+    for (const p of this.pending.values()) {
+      clearTimeout(p.timer)
+      p.reject(error)
+    }
+    this.pending.clear()
+    this.drain(error.message)
+  }
+  private send(frame: Frame) {
+    if (this.failure) throw this.failure
+    this.child.stdin.write(JSON.stringify({ jsonrpc: '2.0', ...frame }) + '\n')
+  }
+  private rpc(method: string, params: Frame, ms = SETUP_MS, lane?: Lane): Promise<Frame> {
+    const id = ++this.nextId
+    return new Promise((resolve, reject) => {
+      const p: Pending = { resolve, reject }
+      this.pending.set(id, p)
+      try {
+        this.send({ id, method, params })
+      } catch (e) {
+        this.pending.delete(id)
+        throw e
+      }
+      if (lane) lane.promptId = id
+      if (ms > 0)
+        p.timer = setTimeout(() => {
+          this.pending.delete(id)
+          const reason = 'Agy ' + method + ' timed out'
+          this.drain(reason)
+          reject(Error(reason))
+        }, ms)
+    })
+  }
+  private async initialize() {
+    const r = await this.rpc('initialize', {
+      protocolVersion: 1,
+      clientCapabilities: {},
+      clientInfo: { name: 'omen', version: VERSION },
+    })
+    const caps = r.agentCapabilities?.sessionCapabilities
+    check(r.protocolVersion === 1 && caps?.close && caps.resume, AGY_UPGRADE)
+    this.initialized = true
+  }
+  private async read() {
+    try {
+      let buf = ''
+      this.child.stdout.setEncoding('utf8')
+      for await (const chunk of this.child.stdout) {
+        buf += chunk
+        let end: number
+        while ((end = buf.indexOf('\n')) !== -1) {
+          const line = buf.slice(0, end)
+          buf = buf.slice(end + 1)
+          check(Buffer.byteLength(line) <= MAX_RECORD, 'Oversized Agy frame')
+          if (line.trim()) this.frame(JSON.parse(line))
+        }
+        check(buf.length <= MAX_RECORD, 'Oversized Agy frame')
+      }
+      throw Error('Agy ACP stream closed')
+    } catch (e) {
+      this.fail(Error(err(e)))
+    }
+  }
+  private frame(x: Frame) {
+    check(x?.jsonrpc === '2.0', 'Invalid Agy JSON-RPC frame')
+    if (!x.method) {
+      const p = this.pending.get(x.id)
+      if (!p) return
+      this.pending.delete(x.id)
+      clearTimeout(p.timer)
+      if (x.error) p.reject(new RpcError(x.error))
+      else if (!x.result || typeof x.result !== 'object')
+        p.reject(Error('Malformed Agy RPC result'))
+      else p.resolve(x.result)
+      return
+    }
+    const sid = x.params?.sessionId
+    const lane = this.sessions.get(sid)
+    if (x.id !== undefined) {
+      if (x.method === 'session/request_permission') {
+        if (lane) lane.denied++
+        this.send({ id: x.id, result: { outcome: { outcome: 'cancelled' } } })
+      } else {
+        if (lane) lane.fault = 'unsupported_tool'
+        this.send({ id: x.id, error: { code: -32601, message: 'Client capability unavailable' } })
+      }
+      return
+    }
+    if (
+      !lane ||
+      x.method !== 'session/update' ||
+      !lane.promptId ||
+      !this.pending.has(lane.promptId)
+    )
+      return
+    const u = x.params.update
+    if (!u) return
+    if (u.sessionUpdate === 'agent_message_chunk' && u.content?.type === 'text') {
+      check(typeof u.content.text === 'string', 'Invalid Agy response chunk')
+      lane.answer += u.content.text
+      if (lane.answer.length > MAX_RECORD) throw Error('Oversized Agy answer')
+      lane.emit({ type: 'agy.text.delta', sessionID: sid, data: { delta: u.content.text } })
+    } else if (u.sessionUpdate === 'tool_call' || u.sessionUpdate === 'tool_call_update') {
+      const name = u._meta?.antigravity?.toolName ?? u.title ?? u.kind
+      const error = u.rawOutput?.error ?? u.error
+      if (
+        rejection(error) ||
+        u.status === 'denied' ||
+        (u.status === 'failed' &&
+          rejection({
+            type: 'TOOL_ERROR',
+            message:
+              u.content
+                ?.filter?.((v: Frame) => v.type === 'content')
+                .map((v: Frame) => v.content?.text)
+                .join(' ') ?? String(u.rawOutput ?? ''),
+          }))
+      )
+        lane.denied++
+      lane.emit({
+        type: 'agy.tool.' + (u.status ?? 'update'),
+        sessionID: sid,
+        data: { tool: name, toolCallID: u.toolCallId, kind: u.kind, status: u.status },
+      })
+    }
+  }
+
+  private cancel(sid: string, lane: Lane) {
+    const id = lane.promptId
+    if (!id || !this.pending.has(id) || lane.cancelTimer) return
+    try {
+      this.send({ method: 'session/cancel', params: { sessionId: sid } })
+    } catch (e) {
+      this.fail(Error(err(e)))
+      return
+    }
+    lane.cancelTimer = setTimeout(() => {
+      const p = this.pending.get(id)
+      if (!p) return
+      this.pending.delete(id)
+      this.drain('Agy cancellation unacknowledged')
+      p.reject(Error('Agy cancellation unacknowledged'))
+    }, 2500)
+  }
+  async run(
+    j: Job,
+    emit: Lane['emit'],
+    started?: () => void,
+    signal?: AbortSignal,
+  ): Promise<Outcome> {
+    if (signal?.aborted) return prepareFailure('Cancelled before Agy prompt')
+    if (this.draining) return prepareFailure(this.initialized ? 'Agy host draining' : AGY_UPGRADE)
+    check(!j.workspace.writer && !this.attempts.has(j.attempt), 'Invalid Agy reader attempt')
+    this.attempts.add(j.attempt)
+    const lane: Lane = { emit, answer: '', denied: 0 }
+    // A cancelled new/resume request may still allocate a session. Let its
+    // bounded setup finish and close that session, without stalling other lanes.
+    let cancelled!: (value: Outcome) => void
+    const beforePrompt = new Promise<Outcome>((resolve) => {
+      cancelled = resolve
+    })
+    const abort = () => {
+      if (!lane.promptId) cancelled(prepareFailure('Cancelled before Agy prompt'))
+      else if (lane.sessionId) this.cancel(lane.sessionId, lane)
+    }
+    signal?.addEventListener('abort', abort, { once: true })
+    try {
+      return await Promise.race([this.turn(j, lane, started, signal), beforePrompt])
+    } finally {
+      signal?.removeEventListener('abort', abort)
+    }
+  }
+
+  private async turn(
+    j: Job,
+    lane: Lane,
+    started?: () => void,
+    signal?: AbortSignal,
+  ): Promise<Outcome> {
+    try {
+      try {
+        await (this.ready ??= this.initialize())
+      } catch {
+        this.drain(AGY_UPGRADE)
+        return prepareFailure(AGY_UPGRADE)
+      }
+      signal?.throwIfAborted()
+      const r = await this.rpc(j.session ? 'session/resume' : 'session/new', {
+        cwd: this.cwd,
+        mcpServers: [],
+        ...(j.session ? { sessionId: j.session } : {}),
+      })
+      const sessionId = r.sessionId
+      if (
+        typeof sessionId !== 'string' ||
+        !/^[\w-]{1,140}$/.test(sessionId) ||
+        this.seen.has(sessionId) ||
+        (j.session && sessionId !== j.session)
+      ) {
+        this.fail(Error('Agy session identity mismatch'))
+        return prepareFailure('Agy session identity mismatch')
+      }
+      lane.sessionId = sessionId
+      this.seen.add(sessionId)
+      this.sessions.set(sessionId, lane)
+      // Limit the lifetime of a warm process without ever rebinding retired ids.
+      if (this.seen.size >= 1024) this.drain('Agy host session rotation')
+      signal?.throwIfAborted()
+      if (!Array.isArray(r.models?.availableModels)) {
+        this.drain(AGY_UPGRADE)
+        return prepareFailure(AGY_UPGRADE)
+      }
+      const modelId = j.endpoint.model
+      check(
+        r.models.availableModels.some((m: Frame) => m.modelId === modelId),
+        'Agy model unavailable: ' + modelId + '. Refresh with omen models sync.',
+      )
+      await this.rpc('session/set_mode', { sessionId, modeId: 'plan' })
+      signal?.throwIfAborted()
+      await this.rpc('session/set_model', { sessionId, modelId })
+      if (j.endpoint.effort) {
+        signal?.throwIfAborted()
+        await this.rpc('session/set_config_option', {
+          sessionId,
+          configId: 'thought_level',
+          value: j.endpoint.effort,
+        })
+      }
+      signal?.throwIfAborted()
+      if (this.failure) throw this.failure
+      check(!lane.denied && !lane.fault, 'Agy setup requested an unsupported permission')
+      lane.emit({ type: 'agy.routed', sessionID: sessionId })
+      signal?.throwIfAborted()
+      const prompt = this.rpc(
+        'session/prompt',
+        {
+          sessionId,
+          prompt: [{ type: 'text', text: j.goal }],
+        },
+        0,
+        lane,
+      )
+      started?.()
+      const result = await prompt
+      const out: Outcome = { session: sessionId, answer: lane.answer, model: modelId }
+      if (lane.denied)
+        return { ...out, deniedOps: lane.denied, fault: 'policy', reason: 'Agy permission denied' }
+      if (lane.fault) return { ...out, fault: lane.fault, reason: 'Unsupported ACP client request' }
+      if (signal?.aborted || result.stopReason !== 'end_turn') {
+        return { ...out, fault: 'task', reason: 'Agy stopped: ' + String(result.stopReason) }
+      }
+      if (result.usage) {
+        const u = result.usage
+        if (Number.isSafeInteger(u.inputTokens) && Number.isSafeInteger(u.outputTokens)) {
+          out.usage = { input_tokens: u.inputTokens, output_tokens: u.outputTokens }
+          if (Number.isSafeInteger(u.cachedReadTokens))
+            out.usage.cache_read_tokens = u.cachedReadTokens
+        }
+      }
+      return out
+    } catch (e) {
+      if (e instanceof RpcError && e.detail.code === -32601) {
+        this.drain(AGY_UPGRADE)
+        return prepareFailure(AGY_UPGRADE)
+      }
+      if (!lane.promptId) {
+        // ACP can require sign-in during session/new, before any billable prompt.
+        if (
+          e instanceof RpcError &&
+          (e.detail.code === -32000 || classify(e.detail).fault === 'auth')
+        )
+          return { ...prepareFailure(e), fault: 'auth' }
+        return prepareFailure(e)
+      }
+      if (lane.denied)
+        return {
+          answer: '',
+          fault: 'policy',
+          deniedOps: lane.denied,
+          reason: 'Agy permission denied',
+        }
+      if (e instanceof RpcError) return { answer: '', ...classify(e.detail) }
+      return { answer: '', fault: 'host_lost', reason: err(e), uncertain: !!j.repo.network }
+    } finally {
+      const sid = lane.sessionId
+      clearTimeout(lane.cancelTimer)
+      this.attempts.delete(j.attempt)
+      if (sid) {
+        this.sessions.delete(sid)
+        if (!this.failure) {
+          try {
+            await this.rpc('session/close', { sessionId: sid }, 1500)
+          } catch {
+            this.drain('Agy session cleanup failed')
+          }
+        }
+      }
+    }
+  }
+}

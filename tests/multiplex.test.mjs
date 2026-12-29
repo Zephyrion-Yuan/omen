@@ -48,7 +48,7 @@ const job = {
 }
 const defaults = initial().admission
 test('host placement separates trust, generations, workspaces and all exclusive operations', () => {
-  assert.deepEqual(defaults.maxMux, { codex: 8, opencode: 8, agy: 1, gemini: 8 })
+  assert.deepEqual(defaults.maxMux, { codex: 8, opencode: 8, agy: 8, gemini: 8 })
   assert.equal(layout(job, defaults).width, 8)
   for (const change of [
     { source: 'y' },
@@ -64,13 +64,13 @@ test('host placement separates trust, generations, workspaces and all exclusive 
   for (const change of [
     { workspace: { ...ro, writer: true } },
     { session: 'resume' },
-    { endpoint: { ...ep, engine: 'agy' } },
+    { resumeFrom: 'previous' },
   ]) {
     const j = { ...job, ...change }
     assert.equal(layout(j, defaults).width, 1)
     assert.notEqual(layout(j, defaults).key, layout({ ...j, attempt: 'b' }, defaults).key)
   }
-  for (const maxMux of [{ agy: 2 }, { codex: 65 }, { opencode: 0 }])
+  for (const maxMux of [{ agy: 65 }, { codex: 65 }, { opencode: 0 }])
     assert.throws(() => config.parse({ ...initial(), admission: { maxMux } }))
 })
 test('128 logical slots pack by host, including incremental charging in one transaction', () => {
@@ -314,4 +314,36 @@ test('schema 2 to 3 preserves run IDs and old durable attempts without inventing
   assert.equal(after.task(j.task).phase, 'succeeded')
   assert.equal(after.row('SELECT count(*) AS n FROM leases').n, 0)
   after.db.close()
+})
+
+test('Agy packs compatible lanes and refunds pre-prompt auth failures before rerouting', (t) => {
+  const cfg = initial()
+  cfg.repos.test = { ...repo, sources: ['x', 'y'] }
+  cfg.sources.x = { ...ep, engine: 'agy', priority: 1 }
+  cfg.sources.y = { ...ep, engine: 'agy', account: 'second', priority: 2 }
+  const router = new Router(cfg)
+  const db = new Store(':memory:')
+  t.after(() => db.db.close())
+  const tasks = Array.from({ length: 9 }, (_, i) => {
+    const req = requests.run.parse({ goal: 'inspect', repo: 'test', key: 'agy-' + i, model: 'sol' })
+    return { task: db.submit(req, router).task, work: ro }
+  })
+  Object.assign(cfg.admission, { initialWindow: 16, maxColdStarts: 1, workerMaxMiB: 512 + 7 * 64 })
+  const lanes = db.admit(tasks, router, new Admission(cfg.admission, [], 20000))
+  assert.equal(lanes.length, 8)
+  assert.equal(db.hosts().length, 1)
+  assert.equal(db.hosts()[0].extra, 64)
+  assert.equal(db.hosts()[0].used, 8)
+  assert.equal(lanes[0].hostLimitMiB, 960)
+  assert.equal(lanes[0].source, 'x')
+  db.finish(
+    lanes[0],
+    { answer: '', fault: 'auth', prepareFailed: true, reason: 'Authentication required' },
+    cfg,
+  )
+  assert.equal(db.task(tasks[0].task).phase, 'queued')
+  assert.equal(db.row('SELECT count(*) AS n FROM charges').n, 0)
+  assert.equal(db.row('SELECT sum(spent) AS n FROM funds').n, 0)
+  const [retry] = db.admit([tasks[0]], router, new Admission(cfg.admission, [], 20000))
+  assert.equal(retry.source, 'y')
 })

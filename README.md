@@ -88,10 +88,12 @@ flowchart TB
 | 原生账号导入 | ✅ | ✅ | ✅ | ✅ | ❌ |
 | 内核级沙箱隔离 | ✅ | ✅ | ✅ | ✅ | ❌ |
 | 独立 Git Worktree / 本地写入 | ✅ | ✅ | ✅ | ❌ | ❌ |
-| 单进程多会话复用 | ✅ | ✅ | ❌ | ✅ | ❌ |
-| 单个 Host 最大会话数 | 64 | 64 | 1 | 64 | — |
+| 单进程多会话复用 | ✅ | ✅ | ✅ | ✅ | ❌ |
+| 单个 Host 最大会话数 | 64 | 64 | 64 | 64 | — |
 
-一个 Host 是 Omen 管理的一个引擎宿主进程。兼容的 Codex、OpenCode 和 Gemini Web 只读会话默认每个 Host 最多 8 路，可调至 64 路。Antigravity 每个会话独占一个 Host，**仍然可以启动多个 Host 并行工作**。写任务也使用独立 Host。
+一个 Host 是 Omen 管理的一个引擎宿主进程。四种引擎的兼容只读会话默认每个 Host 最多 8 路，可调至 64 路。写任务、显式续接和审查写手工作树的任务仍独占 Host。
+
+> **Antigravity 也能一进程多会话了。** 本分支使用 [Agy ACP](https://antigravity.google/docs/ide/extensions/acp/) 给每个只读任务创建独立会话，可以单独取消。旧配置里的 `admission.maxMux.agy` 若为 `1`，升级 Omen 后改为 `8` 即可启用并行复用。遇到 ACP 不兼容提示时运行 `agy update`。[配置和验证](./GUIDE.md#agy-acp)
 
 > **关于 Gemini Web（`gemini-run-mcp`）**：定位为**纯只读云端推理 / 审查 / 规划引擎**，不支持本地写文件或独立 Git Worktree，而是通过显式 `context`（`files`、`gitDiff`、`includeWriterDiff`）投递经校验的代码与差异证据。运行于 `bwrap`/`Seatbelt` 内核沙箱与 **4 域名 Google 严格出口白名单**内，并通过 `omen auth import gemini` 仅导入脱敏后的 `auth.json`。
 

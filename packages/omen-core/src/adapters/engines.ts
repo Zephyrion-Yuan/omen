@@ -8,6 +8,7 @@ import { once } from 'node:events'
 import { createInterface } from 'node:readline'
 import { randomUUID } from 'node:crypto'
 import { setTimeout as sleep } from 'node:timers/promises'
+import { AgyMux, agyAcpArgs } from './agy-mux.js'
 import { CodexMux } from './codex-mux.js'
 import { GeminiMux } from './gemini-mux.js'
 import { OpenCodeMux } from './opencode-mux.js'
@@ -480,6 +481,7 @@ export function prepareGeminiHostState(
 }
 export class Connection {
   private child?: ChildProcessWithoutNullStreams
+  private acp?: AgyMux
   private codex?: CodexMux
   private open?: OpenCodeMux
   private gemini?: GeminiMux
@@ -495,6 +497,7 @@ export class Connection {
     const p = this.child
     this.child = undefined
     this.base = undefined
+    this.acp = undefined
     this.gemini = undefined
     this.geminiDataDir = undefined
     this.open?.close()
@@ -550,7 +553,9 @@ export class Connection {
       engine === 'codex'
         ? ['app-server', '--stdio', '-c', 'features.shell_snapshot=false']
         : engine === 'agy'
-          ? agyArgs(j.endpoint, j.workspace.writer, j.session, !!j.repo.web)
+          ? j.workspace.writer
+            ? agyArgs(j.endpoint, true, j.session, !!j.repo.web)
+            : agyAcpArgs(!!j.repo.web)
           : ['serve', '--hostname', '127.0.0.1', '--port', process.env.OMEN_OPENCODE_PORT || '0']
     this.password = randomUUID()
     const p = (this.child = spawn(this.exe, args, {
@@ -622,6 +627,7 @@ export class Connection {
       )
       p.once('exit', () => this.fatal('OpenCode exited'))
     } else if (engine === 'codex') this.codex = new CodexMux(p, this.cwd, this.fatal)
+    else if (engine === 'agy' && !j.workspace.writer) this.acp = new AgyMux(p, this.cwd, this.fatal)
   }
   async run(j: Job, emit: Emit, started?: () => void, signal?: AbortSignal): Promise<Outcome> {
     const contract = JSON.stringify([
@@ -670,6 +676,7 @@ export class Connection {
     }
     signal?.addEventListener('abort', cancel, { once: true })
     try {
+      if (this.acp) return { ...(await this.acp.run(j, emit, started, signal)), warm }
       if (!this.codex && !this.open && !this.gemini) started?.()
       const out = this.codex
         ? await this.codex.run(j, emit, started)

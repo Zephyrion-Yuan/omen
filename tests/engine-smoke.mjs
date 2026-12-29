@@ -1,6 +1,7 @@
 import { readerProfile, readerSandboxMatches, cacheRoots } from '../dist/policy.js'
 import { proxies } from '../dist/network.js'
-import { rules, agyArgs } from '../dist/adapters/engines.js'
+import { AgyMux } from '../dist/adapters/agy-mux.js'
+import { rules } from '../dist/adapters/engines.js'
 import { binary } from '../dist/sandbox.js'
 import { spawn, execFileSync } from 'node:child_process'
 import { createInterface } from 'node:readline'
@@ -201,18 +202,30 @@ assert.equal((await once(oc, 'close'))[0], 0)
 // Avoid reusing paths.js from the parent, which was loaded before test XDG roots.
 execFileSync(process.execPath, ['tests/real-permissions.mjs'], { stdio: 'inherit' })
 
-// Authentication only: each Agy conversation owns a different process and HOME.
-const agyChecks = Array.from({ length: 16 }, () => {
-  const child = wrap('agy', agyArgs({ model: 'offline' }, false))
-  let output = ''
-  for (const s of [child.stdout, child.stderr]) s.on('data', (b) => (output += b))
-  const completed = once(child, 'close').then(() =>
-    assert.match(output, /authentication failed or timed out|authentication required/i),
+// All readers must reach the offline sign-in check through one native ACP process.
+// The temporary sandbox HOME has no credentials and no provider network.
+const acp = wrap('agy', ['acp', '--disable-telemetry', '--include-default-customizations=false', '--sandbox'])
+acp.stderr.resume()
+const acpClosed = once(acp, 'close')
+const agy = new AgyMux(acp)
+try {
+  const results = await Promise.all(
+    Array.from({length: 8}, (_,i) =>
+      agy.run({
+        attempt: 'offline-' + i,
+        endpoint: {engine:'agy', model:'offline'},
+        workspace: {writer:false},
+        repo: {network:false},
+        goal: 'offline',
+      }, () => {}),
+    ),
   )
-  child.stdin.on('error', () => {})
-  return { child, completed }
-})
-for (const { child } of agyChecks)
-  child.stdin.end(JSON.stringify({ event: 'user', message: { content: 'offline' } }) + '\n')
-await Promise.all(agyChecks.map((c) => c.completed))
-console.log('Agy 16 isolated processes reached offline authentication checks')
+  for (const r of results) {
+    assert.equal(r.prepareFailed, true)
+    assert.equal(r.fault, 'auth', r.reason)
+  }
+  console.log('Agy ACP: 8 isolated session requests reached authentication on one process')
+} finally {
+  acp.stdin.end()
+  await acpClosed
+}

@@ -1,8 +1,9 @@
 #!/usr/bin/env node
+import { AGY_UPGRADE } from './adapters/agy-mux.js'
 import { status, refreshCodex } from './auth.js'
 import { importProfile } from './auth-import.js'
 import { childEnv, environmentFileDirective, proxies, proxyFile, withDarwinSystemProxies } from './network.js'
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawnSync } from 'node:child_process'
 import { mkdirSync, readFileSync, realpathSync, existsSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join, dirname } from 'node:path'
@@ -199,6 +200,11 @@ async function main() {
       service = 'connected'
       if (typeof info?.version === 'string' && info.version) daemonVersion = info.version
     } catch {}
+    const acpHelp = bin('agy')
+      ? spawnSync('agy', ['acp', '--help'], { encoding: 'utf8', timeout: 1500, killSignal: 'SIGKILL' })
+      : undefined
+    const help = acpHelp?.status === 0 ? acpHelp.stdout + acpHelp.stderr : ''
+    const agyAcp = help.includes('--stdio') && help.includes('--sandbox')
     const checkedBins =
       process.platform === 'darwin'
         ? ['sandbox-exec', 'python3', 'git', 'codex', 'opencode', 'agy', 'gemini-run-mcp']
@@ -214,6 +220,7 @@ async function main() {
         process.env.OMEN_SUPERVISION ||
         (process.platform === 'darwin' ? 'launchd' : 'systemd'),
       commands: Object.fromEntries(checkedBins.map((k) => [k, bin(k)])),
+      agyAcp: { available: agyAcp, ...(!agyAcp && bin('agy') ? { reason: AGY_UPGRADE } : {}) },
       geminiRuntime: inspectGeminiRuntime(),
     })
   }

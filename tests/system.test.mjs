@@ -321,6 +321,19 @@ test(
       ),
     )
     assert.equal(agyWait(agyNext.run).state, 'succeeded')
+    const acp = await call('run', {
+      key: 'acp-pair',
+      repo: 'demo',
+      model: 'first',
+      goal: 'acp-parallel',
+      nodes: ['left', 'right'].map((id) => ({ id, goal: 'read', role: 'core_coder' })),
+      waitMs: 10000,
+    })
+    assert.equal(acp.state, 'succeeded', JSON.stringify(acp))
+    const [leftPid, leftId] = acp.results.left.split(' ')
+    const [rightPid, rightId] = acp.results.right.split(' ')
+    assert.equal(leftPid, rightPid, 'both readers reached the barrier in one ACP process')
+    assert.notEqual(leftId, rightId)
     const req = { key: 'once', repo: 'demo', role: 'core_coder', goal: 'slow' }
     const countBefore = (await call('wait', {})).runs.length
     assert.equal((await call('wait', { key: req.key })).state, 'not_found')
@@ -380,6 +393,7 @@ test(
       cli('run', JSON.stringify({ ...req, key: 'inline', goal: 'check offline', waitMs: 10000 })),
     )
     assert.match(inline.results.main, /^channel /)
+    const warmBefore = JSON.parse(cli('usage')).metrics.warm
     const again = JSON.parse(
       cli('run', JSON.stringify({ ...req, key: 'hot', goal: 'second read', waitMs: 10000 })),
     )
@@ -390,7 +404,7 @@ test(
     const read = JSON.parse(cli('read', JSON.stringify({ ref: inline.run, task: 'main' })))
     assert.equal(read.content, inline.results.main)
     const usage = JSON.parse(cli('usage'))
-    assert.equal(usage.metrics.warm, 1)
+    assert.equal(usage.metrics.warm, warmBefore + 1)
     const nativeRun = JSON.parse(
       cli(
         'run',
@@ -609,7 +623,10 @@ test(
       cfg.admission.hostReserveMiB = 4096
       cfg.admission.maxColdStarts = 1
     })
-    const resumedGate = wait(gated.run)
+    // Restoring the memory budget traverses two 5s pressure holds before the Writer starts.
+    const resumedGate = JSON.parse(
+      cli('wait', JSON.stringify({ run: gated.run, mode: 'all', ms: 20000 })),
+    )
     assert.equal(resumedGate.state, 'succeeded', JSON.stringify(resumedGate))
     const getJob = (ref) => JSON.parse(readFileSync(join(state, 'runs', ref, 'job'), 'utf8'))
     assert.equal(getJob(resumedGate.ready[0].ref).source, 'fast/m')

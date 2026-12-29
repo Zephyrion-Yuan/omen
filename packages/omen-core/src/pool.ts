@@ -20,7 +20,6 @@ export function domain(j: Job) {
 }
 export function eligible(j: Job) {
   return (
-    j.endpoint.engine !== 'agy' &&
     !j.session &&
     !j.resumeFrom &&
     !j.workspace.writer &&

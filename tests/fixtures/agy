@@ -46,15 +46,76 @@ if (process.argv[2] === 'login') {
   fs.writeFileSync(join(dirname(paths[0]),'history.jsonl'),'private')
   process.exit(0)
 }
-process.stdin.once('data',async buf=>{
+if (process.argv[2] === 'acp') {
+  const assert = require('node:assert/strict')
+  if (process.argv.includes('--help')) {
+    console.error('agy acp --stdio --sandbox')
+    process.exit(0)
+  }
+  assert.ok(process.argv.includes('--sandbox'))
+  assert.ok(!process.argv.includes('--process-per-session'))
+  const base = process.env.HOME + '/.gemini/antigravity-cli'
+  const policy = JSON.parse(fs.readFileSync(base + '/settings.json', 'utf8'))
+  assert.ok(policy.permissions.deny.includes('write_file(/work/*)'))
+  assert.ok(policy.permissions.deny.includes('mcp(*)'))
+  const sessions = new Map()
+  const processId = require('node:crypto').randomUUID()
+  const barrier = []
+  const send = frame => console.log(JSON.stringify({jsonrpc:'2.0', ...frame}))
+  require('node:readline').createInterface({input:process.stdin}).on('line', async line => {
+    const {id,method,params:p} = JSON.parse(line)
+    const reply = result => send({id,result})
+    if (method === 'initialize') return reply({
+      protocolVersion:1, agentCapabilities:{sessionCapabilities:{close:{},resume:{}}}
+    })
+    if (method === 'session/new' || method === 'session/resume') {
+      const sessionId = p.sessionId ?? require('node:crypto').randomUUID()
+      const path = base + '/conversations/' + sessionId + '.db'
+      fs.mkdirSync(base + '/conversations', {recursive:true})
+      if (method === 'session/resume') assert.equal(fs.readFileSync(path,'utf8'), 'archived')
+      fs.writeFileSync(path, 'archived')
+      sessions.set(sessionId, {resumed:method === 'session/resume'})
+      return reply({sessionId, models:{availableModels:[{modelId:'one'},{modelId:'two'}]}})
+    }
+    const sessionId = p.sessionId
+    const lane = sessions.get(sessionId)
+    assert.ok(lane)
+    if (method === 'session/set_mode') {
+      assert.equal(p.modeId, 'plan')
+      return reply({})
+    }
+    if (method === 'session/set_model') {
+      lane.model = p.modelId
+      return reply({})
+    }
+    if (method === 'session/close') {
+      sessions.delete(sessionId)
+      return reply({})
+    }
+    if (method === 'session/cancel') {
+      lane.cancelled = true
+      return
+    }
+    assert.equal(method, 'session/prompt')
+    const goal = p.prompt[0].text
+    if (goal === 'simulate expired login') return send({id,error:{code:-32000,message:'unauthorized'}})
+    if (goal === 'agy checkpoint resume') assert.ok(lane.resumed)
+    assert.throws(()=>fs.writeFileSync('should-not-exist','x'))
+    if (goal.includes('acp-parallel')) {
+      await new Promise(resolve => {
+        barrier.push(resolve)
+        if (barrier.length === 2) barrier.forEach(done => done())
+      })
+    }
+    if (goal.includes('slow')) await new Promise(r=>setTimeout(r,1800))
+    if (lane.cancelled) return reply({stopReason:'cancelled'})
+    send({method:'session/update',params:{sessionId,update:{
+      sessionUpdate:'agent_message_chunk',content:{type:'text',text:goal.includes('acp-parallel') ? processId + ' ' + sessionId : 'done '+lane.model}
+    }}})
+    reply({stopReason:'end_turn',usage:{inputTokens:5,outputTokens:2}})
+  })
+} else process.stdin.once('data',async buf=>{
  const goal=JSON.parse(String(buf)).message.content
- if(goal.startsWith('agy checkpoint')){
-  const base=process.env.HOME+'/.gemini/antigravity-cli/conversations'
-  const path=base+'/test.db'
-  fs.mkdirSync(base,{recursive:true})
-  if(goal.endsWith('resume')&&(!process.argv.includes('--conversation')||fs.readFileSync(path,'utf8')!=='archived'))throw Error('Missing Agy session')
-  fs.writeFileSync(path,'archived')
- }
  const model=process.argv[process.argv.indexOf('--model')+1]
  const result=(status,extra={})=>{
  console.log(JSON.stringify({event:'result',result:{conversation_id:'test',status,...extra}}))

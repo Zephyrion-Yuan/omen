@@ -3698,7 +3698,7 @@ export class Store {
         feasible = true
         continue
       }
-      if (!unverifiable && !t.spec.resume && e.engine !== 'agy' && checkTargetsRepoPath()) {
+      if (!unverifiable && !t.spec.resume && checkTargetsRepoPath()) {
         const byRepoSource = loadAttachableHosts()
         const compatibleList = byRepoSource.get(t.spec.repo + '\0' + key)
         if (!compatibleList?.length) continue
@@ -3848,7 +3848,7 @@ export class Store {
         }
         throw err
       }
-      if (!writer && !t.spec.resume && e.engine !== 'agy' && normalizedWork) {
+      if (!writer && !t.spec.resume && normalizedWork) {
         const probeJob = {
           attempt: '',
           source: key,
@@ -7075,6 +7075,21 @@ export class Store {
             if (t.spec.resume && t.resumeFrom && t.resumeSession && t.resumeSource) {
               const jobCheck = this.inspectOutstandingResumeJob(t, job, { checkArchive: false })
               if (!jobCheck.ok) this.restoreRoutingStateFromHistoryInTx(t, [])
+            }
+            // ACP may reject a session before prompt submission. Keep the refund
+            // above, but cool the account and allow normal routing to another source.
+            if (
+              job.endpoint.engine === 'agy' &&
+              !job.workspace.writer &&
+              job.repo.network &&
+              result.fault === 'auth' &&
+              t.phase !== 'cancelling'
+            ) {
+              this.cool(job, result)
+              if (!t.spec.resume && t.tries < cfg.maxAttempts) {
+                this.persist(t, 'queued', 'Agy authentication required before prompt')
+                return true
+              }
             }
             this.persist(
               t,
