@@ -31,7 +31,7 @@ Always route multi-model delegation through the five Omen MCP tools (\`omen_run\
 - For read-only cloud engines like \`gemini\` (Gemini Web via \`gemini-run-mcp\`), pass explicit \`context\` (\`files\`, \`gitDiff\`, \`includeWriterDiff\`) on \`omen_run\` or \`nodes[i].context\` so verified code/diff evidence is delivered (required for review/audit roles and post-writer audits). \`gemini\` is strictly read-only — never assign \`access: "rw"\` to it.
 
 ## Waiting, Evidence & Integration
-- Track \`run\`, \`epoch\`, and \`seq\`. Call \`omen_wait\` (${props('omen_wait')}) using the returned \`next: { after, ms }\` while running.
+- Track \`run\`, \`epoch\`, and \`seq\`. Call \`omen_wait\` (${props('omen_wait')}) using the returned \`next\` while running. For multiple runs use one call with \`runs: [id1, id2], mode: "any"\` and handle ready results immediately.
 - Read evidence with \`omen_read\` (${props('omen_read')}) — parts: ${readParts}. Use \`part: "transcript"\` for full multi-turn narration when needed.
 - Control runs with \`omen_control\` (${props('omen_control')}) — ops: ${controlOps}.
 - For multi-Writer Git runs, call \`omen_control(op: "integrate")\` or \`omen integrate <RUN> [--merge]\` to run zero-side-effect \`git merge-tree\` conflict detection, one final repo-level verification, and advance \`omen/run-<id>\` without touching a dirty working tree. Review diff and verify evidence before accepting. Stop on \`reconcile\` state.
@@ -47,7 +47,7 @@ Split work along independent deliverables and submit every top-level goal throug
 
 - Give each independent goal a distinct stable \`key\`, canonical \`repo\` path, \`goal\`, \`workflow\` (\`plan\` for Coordinator-emitted DAGs, or ${workflows}), and granted \`access\` ceiling (\`ro\` or \`rw\`).
 - Specify \`model\` (pool or exact source ID) at run or per-node (\`nodes[i].model\`) granularity. For read-only cloud engines such as \`gemini\` (never \`access: "rw"\`), pass \`context\` (\`files\`, \`gitDiff\`, \`includeWriterDiff\`) at run or \`nodes[i].context\` level to deliver verified code/diff evidence.
-- Track \`run\`, \`epoch\`, and \`seq\` per goal. Poll with \`omen_wait\` (${props('omen_wait')}) following the returned \`next: { after, ms }\`, and inspect evidence via \`omen_read\` (parts: ${readParts}).
+- Track \`run\`, \`epoch\`, and \`seq\` per goal. Call \`omen_wait\` (${props('omen_wait')}) ONCE for all concurrent runs with \`{"runs":["id1","id2"],"mode":"any"}\`. Omit ms for a long wait. Process ready tasks immediately, pass the entire returned \`next\` object to continue, and inspect evidence via \`omen_read\` (parts: ${readParts}).
 - Use \`omen_control\` (ops: ${controlOps}) with the current \`epoch\`. Integrate succeeded multi-Writer runs sequentially via \`omen_control(op: "integrate")\` or \`omen integrate <RUN> [--merge]\` (which runs \`git merge-tree\` conflict detection + final repo verification into \`omen/run-<id>\`).
 - Reclaim expired worktrees, branches, and artifacts via \`omen gc\`. Never replay an uncertain side effect; escalate \`reconcile\` runs to the local operator.
 `,

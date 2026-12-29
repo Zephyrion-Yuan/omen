@@ -641,6 +641,10 @@ async function main() {
     const body = arg === '-' ? readFileSync(0, 'utf8') : arg || '{}'
     print(await client.call(op, JSON.parse(body)))
   } else if (op === 'watch' || op === 'attach') {
+    if (arg && args.length) {
+      for await (const batch of client.watchRuns([arg, ...args])) print(batch)
+      return
+    }
     let after = 0
     while (true) {
       const res = await client.call('wait', { run: arg, after, ms: after ? 30000 : 0 })
@@ -662,7 +666,7 @@ async function main() {
     }
   } else
     console.log(
-      'omen --version\nomen doctor\nomen init [--offline] [--no-service] [--preserve-proxy]\nomen ps [-a|--all] [-n|--limit N] [--repo FILTER] [--caller FILTER] [--hosts] [-w|--wide] [--json] [-W|--watch]\nomen models [list|table|sync|configure|validate|enable|disable|prefer|add|remove|bind|chain]\nomen auto [off|ROOT [SOURCE...|*] [--write] [--network] [--web] [--by-name]]\nomen repo [NAME [--write]]\nomen repo NAME PATH [SOURCE...|*] [--network] [--web] [--egress-host HOST] [--isolated] [--tool-dir DIR] [--deps DIR] [--write] [--verify COMMAND ...]\nomen run|wait|read|control|roster JSON|-\nomen auth status [ENGINE | REPO SOURCE] [--account NAME] [--offline]\nomen auth import [all | ENGINE [PROVIDER] | REPO SOURCE] [--account NAME] [--from DIR] [--offline]\nomen auth login|path ENGINE [PROVIDER] [--account NAME]\nomen auth login|path REPO SOURCE\nomen auth refresh codex [--account NAME]\nomen apply TASK\nomen integrate RUN [--merge]\nomen gc [--ttl-hours HOURS] [--dry-run] [--prune-objects]\nomen receipt ATTEMPT MICRO_USD\nomen usage [refresh|set REPO SOURCE PERCENT]\nomen reconcile ATTEMPT TASK | --integration INTEGRATION_ID RUN_ID [--accept-published|--abort]\nomen watch|attach RUN\nomen logs ATTEMPT [--follow]',
+      'omen --version\nomen doctor\nomen init [--offline] [--no-service] [--preserve-proxy]\nomen ps [-a|--all] [-n|--limit N] [--repo FILTER] [--caller FILTER] [--hosts] [-w|--wide] [--json] [-W|--watch]\nomen models [list|table|sync|configure|validate|enable|disable|prefer|add|remove|bind|chain]\nomen auto [off|ROOT [SOURCE...|*] [--write] [--network] [--web] [--by-name]]\nomen repo [NAME [--write]]\nomen repo NAME PATH [SOURCE...|*] [--network] [--web] [--egress-host HOST] [--isolated] [--tool-dir DIR] [--deps DIR] [--write] [--verify COMMAND ...]\nomen run|wait|read|control|roster JSON|-\nomen auth status [ENGINE | REPO SOURCE] [--account NAME] [--offline]\nomen auth import [all | ENGINE [PROVIDER] | REPO SOURCE] [--account NAME] [--from DIR] [--offline]\nomen auth login|path ENGINE [PROVIDER] [--account NAME]\nomen auth login|path REPO SOURCE\nomen auth refresh codex [--account NAME]\nomen apply TASK\nomen integrate RUN [--merge]\nomen gc [--ttl-hours HOURS] [--dry-run] [--prune-objects]\nomen receipt ATTEMPT MICRO_USD\nomen usage [refresh|set REPO SOURCE PERCENT]\nomen reconcile ATTEMPT TASK | --integration INTEGRATION_ID RUN_ID [--accept-published|--abort]\nomen watch|attach RUN [RUN ...]\nomen logs ATTEMPT [--follow]',
     )
 }
 try {

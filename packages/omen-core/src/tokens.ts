@@ -19,6 +19,9 @@ export function clip(text: string, max: number) {
   return ''
 }
 export function fill(texts: string[], budget: number) {
+  // UTF-8 bytes upper-bound the BPE token count. Fast-path short wait
+  // summaries, including failed and cancelled tasks without any answer.
+  if (texts.reduce((n, s) => n + Buffer.byteLength(s), 0) <= budget) return texts.slice()
   const result = texts.map(() => ''),
     ordered = texts.map((s, i) => ({ s, i, n: encode(s).length })).sort((a, b) => a.n - b.n)
   for (const [j, t] of ordered.entries()) {

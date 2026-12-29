@@ -77,10 +77,16 @@ export const tools = [
   ),
   tool(
     'wait',
-    'Read local run status by run ID or original submission key. Returns next={after,ms} while running. Supports up to 600s with MCP progressToken heartbeats (120s without). Never starts or retries tasks.',
+    'For concurrent runs make ONE call with runs:[id,...], mode:any. Omit ms for a long wait. Each new terminal result can wake you. Pass next unchanged. Single run or key also supported. Agy may yield early with alsoReady run IDs. ms:0 checks once. Max 600s with progressToken, 120s without. Never starts work.',
     {
       run: s,
       key: s,
+      runs: { ...a, minItems: 1, maxItems: 256, uniqueItems: true },
+      cursors: {
+        type: 'object',
+        additionalProperties: i,
+        description: 'Per-run event offsets from next. Batch only.',
+      },
       targets: a,
       after: i,
       mode: en('any', 'all'),

@@ -2831,6 +2831,7 @@ export class Store {
     }
     return false
   }
+  onEvent?: (run: string) => void
   event(t: Task, kind = t.phase, detail = '') {
     this.exec(
       'INSERT INTO events(run,task,kind,detail,at) VALUES(?,?,?,?,?)',
@@ -2840,6 +2841,7 @@ export class Store {
       detail,
       Date.now(),
     )
+    this.onEvent?.(t.run)
   }
   // O(log E) indexed check via `task_deps(run, dep, access)` whether any pending task of class
   // `cls` in `runId` directly depends on `depNodeName`.

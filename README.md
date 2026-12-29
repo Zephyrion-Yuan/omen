@@ -299,10 +299,22 @@ omen wait '{"key":"map-001"}'
 
 </details>
 
+## 谁先做完，先看谁的结果
+
+你同时派出三个 Agent，一个查调用链，一个补测试，一个跑全量验证。调用链已经查清时，你可以直接开始看结论，另外两个任务继续跑。
+
+本分支的 `omen_wait` 可以一次等多个运行。把三次 `omen_run` 返回的 ID 放进同一个请求。
+
+```json
+{"runs":["run-a","run-b","run-c"],"mode":"any"}
+```
+
+处理 `ready` 里的结果，把返回的 `next` 整体交给下一次 `omen_wait`。想在终端持续查看结果，可以运行 `omen watch run-a run-b run-c`。[等待策略、断线续接和延迟指标](./GUIDE.md#wait-many)
+
 ## 🧰 只有五个 MCP 工具
 
 - `omen_run` 派出单个 Agent 或整支团队。
-- `omen_wait` 等待进度，断线后继续查询。
+- `omen_wait` 一次等待多个运行，按完成顺序获取新结果。
 - `omen_read` 读取回答、日志、代码差异和验证证据。
 - `omen_control` 控制任务、重试和合入。
 - `omen_roster` 查询模型、角色和配置。

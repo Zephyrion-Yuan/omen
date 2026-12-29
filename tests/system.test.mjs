@@ -38,7 +38,7 @@ const cli = (...args) =>
   execFileSync(process.execPath, ['dist/cli.js', ...args], { env, encoding: 'utf8' })
 async function until(pred) {
   for (let i = 0; i < 200; i++) {
-    if (pred()) return
+    if (await pred()) return
     await sleep(50)
   }
   throw Error('Timed out waiting for test signal')
@@ -334,6 +334,21 @@ test(
     const [rightPid, rightId] = acp.results.right.split(' ')
     assert.equal(leftPid, rightPid, 'both readers reached the barrier in one ACP process')
     assert.notEqual(leftId, rightId)
+    // Submit the slow run first. A separate connection and a second model
+    // round must not be necessary to discover the later, fast result.
+    const slowRun = await call('run', {
+      key: 'wait-slow', repo: 'demo', model: 'first', goal: 'slow',
+    })
+    const fastRun = await call('run', {
+      key: 'wait-fast', repo: 'demo', model: 'first', goal: 'fast',
+    })
+    const fastPage = await call('wait', { runs: [slowRun.run, fastRun.run], ms: 10000 })
+    assert.deepEqual(fastPage.ready.map((r) => r.run), [fastRun.run])
+    assert.equal(fastPage.ready[0].summary, 'done one')
+    assert.deepEqual(fastPage.next.runs, [slowRun.run])
+    const slowPage = await call('wait', fastPage.next)
+    assert.deepEqual(slowPage.ready.map((r) => r.run), [slowRun.run])
+    assert.equal(slowPage.complete, true)
     const req = { key: 'once', repo: 'demo', role: 'core_coder', goal: 'slow' }
     const countBefore = (await call('wait', {})).runs.length
     assert.equal((await call('wait', { key: req.key })).state, 'not_found')
@@ -342,8 +357,12 @@ test(
     assert.equal((await call('wait', {})).runs.length, countBefore + 1)
     assert.equal((await call('run', req)).run, session.run)
     const wait = (run) => JSON.parse(cli('wait', JSON.stringify({ run, mode: 'all', ms: 12000 })))
-    const first = JSON.parse(cli('wait', JSON.stringify({ run: session.run }))).pending[0].ref
-    await until(() => existsSync(join(state, 'runs', first, 'events')))
+    let first
+    await until(async () => {
+      // An immediate snapshot can still be queued with no attempt reference.
+      first = (await call('wait', { run: session.run })).pending[0]?.ref
+      return first && existsSync(join(state, 'runs', first, 'events'))
+    })
     const update = (fn) => {
       const cfg = JSON.parse(cli('models', 'list'))
       delete cfg.rev

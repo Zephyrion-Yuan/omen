@@ -1,3 +1,4 @@
+import { WaitHub } from './wait.js'
 import { authorized } from './fingerprints.js'
 import {
   Admission,
@@ -124,7 +125,6 @@ import {
   type Job,
   type PersistedCaller,
   type WorkspaceLease,
-  type Query,
   type RepoFacts,
   type Roster,
   type Submit,
@@ -143,7 +143,8 @@ let current = loadCached(),
   router = new Router(current.cfg)
 const memoryMonitor = new MemoryMonitor()
 const manager = new HostManager(db, schedule, () => memoryMonitor.invalidate())
-const waits = new Map<string, { args: Query; timer: NodeJS.Timeout; inline?: boolean }>()
+const waits = new WaitHub(db, reply)
+db.onEvent = (run) => waits.notify(run)
 const overrides = new Map<string, Record<string, string[]>>()
 const liveSessions = new Set<string>()
 const launching = new Set<string>()
@@ -3038,53 +3039,14 @@ function tick() {
       }
       scheduleRecovery()
     }
-    for (const [id, w] of waits) {
-      const out = db.query(w.args)
-      if ('complete' in out && (out.complete || (w.args.mode === 'any' && out.ready?.length)))
-        reply(id, out)
-    }
+    // Catch up raw SQL transitions and writes from other connections.
+    waits.flush()
   } catch (e) {
     console.error('Scheduler:', err(e))
   }
 }
-function compact(value: any) {
-  if (!value.complete || value.state !== 'succeeded') return value
-  const ready = value.ready ?? []
-  return {
-    run: value.run,
-    epoch: value.epoch,
-    seq: value.seq,
-    state: value.state,
-    ...(value.summary
-      ? { summary: value.summary, reviewRounds: value.reviewRounds }
-      : { results: Object.fromEntries(ready.map((r: any) => [r.name, r.summary])) }),
-  }
-}
 function reply(id: string, value: unknown, error?: string) {
-  if (waits.get(id)?.inline && !error) value = compact(value)
-  clearTimeout(waits.get(id)?.timer)
-  waits.delete(id)
   port.postMessage({ id, value, error })
-}
-function wait(id: string, a: Query, inline = false) {
-  if (a.key !== undefined) {
-    check(a.run === undefined, 'Specify key or run, not both')
-    const saved = db.row('SELECT response FROM requests WHERE k=?', 'run:' + a.key)
-    if (!saved) return reply(id, { found: false, state: 'not_found' })
-    a = { ...a, run: JSON.parse(saved.response).run }
-  }
-  const value = db.query(a)
-  if (
-    !a.run ||
-    !a.ms ||
-    ('complete' in value && (value.complete || (a.mode === 'any' && value.ready?.length)))
-  )
-    return reply(id, inline ? compact(value) : value)
-  waits.set(id, {
-    args: a,
-    inline,
-    timer: setTimeout(() => reply(id, { ...db.query(a), expired: true }), a.ms),
-  })
 }
 async function roster(a: Roster, session: string, admin: boolean, cwd?: string) {
   if (a.op === 'list' || a.op === 'check') refresh(true)
@@ -3206,8 +3168,7 @@ port.on('message', async ({ id, op, args, session, admin, cwd, caller }) => {
     }
     if (session) liveSessions.add(session)
     if (op === 'abort') {
-      clearTimeout(waits.get(id)?.timer)
-      waits.delete(id)
+      waits.abort(id)
       return
     }
     if (op === 'reauthorized') {
@@ -3345,7 +3306,7 @@ port.on('message', async ({ id, op, args, session, admin, cwd, caller }) => {
       }
       return reply(id, {
         ...db.balances(),
-        metrics: db.metrics(),
+        metrics: { ...db.metrics(), waits: waits.metrics() },
         hosts: db.hosts().map(({ id, state, width, used, base, extra, cursor }) => ({
           id,
           state,
@@ -3383,7 +3344,7 @@ port.on('message', async ({ id, op, args, session, admin, cwd, caller }) => {
     }
     if (op === 'roster')
       return reply(id, await roster(requests.roster.parse(args), session, !!admin, cwd))
-    if (op === 'wait') return wait(id, requests.wait.parse(args))
+    if (op === 'wait') return waits.wait(id, requests.wait.parse(args))
     if (op === 'run') {
       const a: Submit = requests.run.parse(args)
       a.overrides = { ...overrides.get(session), ...a.overrides }
@@ -3438,7 +3399,7 @@ port.on('message', async ({ id, op, args, session, admin, cwd, caller }) => {
       }
       const res = db.submit(a, router, persistedCaller)
       schedule()
-      if (a.waitMs) return wait(id, { run: res.run, after: 0, mode: 'all', ms: a.waitMs }, true)
+      if (a.waitMs) return waits.wait(id, { run: res.run, after: 0, mode: 'all', ms: a.waitMs }, true)
       return reply(id, res)
     }
     if (op === 'reconcile') {

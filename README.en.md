@@ -78,6 +78,8 @@ Once the required model pools are enabled, call `omen_run` with the following re
 
 Route by role or select a model pool. Omen can retry recoverable failures on eligible sources. Use `plan` for a dependency graph or `implement-audit` for one writer followed by two reviewers. Explicitly authorized Git writers work in separate worktrees. `omen integrate <RUN>` checks conflicts and verifies the combined tree on a dedicated branch. Gemini Web (`gemini-run-mcp`) is strictly read-only (no local writes or worktrees) and receives verified `context` bundles (`files`, `gitDiff`, `includeWriterDiff`) for cloud reasoning, planning and post-writer audits.
 
+On this branch, submit independent runs first, then make **one** `omen_wait` call with `{"runs":["run-a","run-b"],"mode":"any"}`. Process `ready` immediately and pass the full `next` object to the next wait. In a terminal, `omen watch run-a run-b` streams results as they arrive. [Wait semantics and recovery](./GUIDE.md#wait-many)
+
 Use `omen_wait` with the original key after a disconnect, `omen_read` for evidence and `omen_control` for lifecycle operations. Inspect uncertain side effects before reconciling.
 
 Networked tasks can transmit data to authorized providers. OAuth engines may require read-only credential projections. Separate accounts across trust domains. Forward only `omend.sock` over SSH. Keep `admin.sock` local.

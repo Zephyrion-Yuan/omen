@@ -12202,6 +12202,8 @@ test('41. R33 regressions: bounded pre-claim seed failure counter & backoff vs f
       assert.equal(tAfter.phase, 'queued', `round ${round} should requeue with backoff`)
       assert.equal(tAfter.preClaimRetries, round)
       assert.ok(tAfter.preClaimNotBefore > Date.now(), 'P1-01: preClaimNotBefore must set backoff')
+      // Store.admit now enforces this deadline even for direct callers.
+      await new Promise((resolve) => setTimeout(resolve, tAfter.preClaimNotBefore - Date.now() + 10))
     } else {
       assert.equal(tAfter.phase, 'failed', 'P1-01: 4th consecutive pre-claim seed exit must fail cleanly instead of looping')
       assert.match(tAfter.reason ?? '', /PRE_CLAIM_HOST_EXIT_LIMIT/)

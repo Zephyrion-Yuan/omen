@@ -483,6 +483,28 @@ export type PsSnapshot = {
   agents: PsAgentRow[]
   hosts: PsHostRow[]
 }
+const singleWait = z.strictObject({
+  key: key.optional(),
+  run: name.optional(),
+  targets: z.array(name).max(258).optional(),
+  after: z.int().nonnegative().default(0),
+  mode: z.enum(['any', 'all']).default('any'),
+  ms: ms.default(0),
+})
+const batchWait = z
+  .strictObject({
+    runs: z.array(name).min(1).max(256),
+    cursors: z.record(name, z.int().nonnegative()).optional(),
+    mode: z.enum(['any', 'all']).default('any'),
+    ms: ms.default(120000),
+  })
+  .superRefine(({ runs, cursors }, ctx) => {
+    const ids = new Set(runs)
+    if (ids.size !== runs.length) ctx.addIssue({ code: 'custom', message: 'Duplicate run ID' })
+    if (Object.keys(cursors ?? {}).some((id) => !ids.has(id)))
+      ctx.addIssue({ code: 'custom', message: 'Cursor for run outside wait set' })
+  })
+export type BatchWait = z.infer<typeof batchWait>
 export const requests = {
   run: z.strictObject({
     key,
@@ -500,14 +522,7 @@ export const requests = {
     waitMs: ms.default(0),
     resume: name.optional(),
   }),
-  wait: z.strictObject({
-    key: key.optional(),
-    run: name.optional(),
-    targets: z.array(name).max(258).optional(),
-    after: z.int().nonnegative().default(0),
-    mode: z.enum(['any', 'all']).default('any'),
-    ms: ms.default(0),
-  }),
+  wait: z.union([singleWait, batchWait]),
   read: z.strictObject({
     ref: name,
     task: name.optional(),
@@ -572,7 +587,7 @@ export const requests = {
 }
 export type Submit = z.infer<typeof requests.run>
 export type Control = z.infer<typeof requests.control>
-export type Query = z.infer<typeof requests.wait>
+export type Query = z.infer<typeof singleWait>
 export type View = z.infer<typeof requests.read>
 export type Roster = z.infer<typeof requests.roster>
 export type PsQuery = z.infer<typeof requests.ps>

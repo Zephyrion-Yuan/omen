@@ -78,6 +78,17 @@ export class Client {
       )
     }).finally(() => signal?.removeEventListener('abort', cancel))
   }
+  // Pull the next batch only when the consumer requests it. An idle timeout
+  // does not wake the consumer or reset its event positions.
+  async *watchRuns(runs: string[], signal?: AbortSignal) {
+    let query = { runs, mode: 'any', ms: 600000 }
+    for (;;) {
+      const out = await this.call('wait', query, signal)
+      if (out.ready?.length || out.complete) yield out
+      if (out.complete || !out.next) return
+      query = out.next
+    }
+  }
   close() {
     this.conn?.destroy()
   }
