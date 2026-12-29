@@ -10,7 +10,7 @@ import { classify, rejection } from './engines.js'
 
 export const AGY_UPGRADE =
   'Agy requires ACP v1 with session management. Run "agy update" and restart Omen.'
-const MAX_RECORD = 4 * 1024 * 1024
+export const MAX_RECORD = 16 * 1024 * 1024
 const SETUP_MS = 20000
 type Frame = Record<string, any>
 type Pending = {

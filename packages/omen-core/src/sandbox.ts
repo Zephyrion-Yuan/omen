@@ -1920,7 +1920,7 @@ export async function execute(
   }
   const collect = (async () => {
     for await (const line of createInterface({ input: child.stdout, crlfDelay: Infinity })) {
-      if (line.length > 8e6) {
+      if (line.length > 32e6) {
         child.kill('SIGKILL')
         throw Error('Output limit')
       }

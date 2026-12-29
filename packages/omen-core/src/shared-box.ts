@@ -147,7 +147,7 @@ export class SharedBox {
     try {
       for (;;) {
         const { value, done } = await lines.next()
-        check(!done && value && value.length < 8e6, 'Engine channel closed')
+        check(!done && value && value.length < 32e6, 'Engine channel closed')
         const x = JSON.parse(value)
         if (x.drain) {
           try {

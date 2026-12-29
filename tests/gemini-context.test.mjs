@@ -10,6 +10,7 @@ import {
   mkdtempSync,
   rmSync,
   symlinkSync,
+  truncateSync,
   writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -369,6 +370,11 @@ test('readBoundedGeminiOutput enforces boundary, symlink, hardlink, size, and mi
   const bigFile = join(allowedDir, 'big.md')
   writeFileSync(bigFile, 'x'.repeat(1024), 'utf8')
   assert.throws(() => readBoundedGeminiOutput(bigFile, allowedDir, 512), /TOO_LARGE/)
+  assert.equal(MAX_GEMINI_OUTPUT_BYTES, 16 * 1024 * 1024)
+  truncateSync(bigFile, MAX_GEMINI_OUTPUT_BYTES)
+  assert.equal(readBoundedGeminiOutput(bigFile, allowedDir).length, MAX_GEMINI_OUTPUT_BYTES)
+  truncateSync(bigFile, MAX_GEMINI_OUTPUT_BYTES + 1)
+  assert.throws(() => readBoundedGeminiOutput(bigFile, allowedDir), /GEMINI_OUTPUT_TOO_LARGE/)
 
   assert.throws(
     () => readBoundedGeminiOutput(join(allowedDir, 'nonexistent.md'), allowedDir),
@@ -632,7 +638,6 @@ test('R1-03, R1-04, R1-05 & Neon #10: staged/working Git patch, Git untracked + 
   // Neon #10: Resuming strict_auditor without expectedWriter does not require re-uploading context
   const resumed = prepareGeminiContext({ cwd: srcDir, role: 'strict_auditor', resuming: true })
   assert.equal(resumed.evidence.files.length, 0)
-  assert.equal(MAX_GEMINI_OUTPUT_BYTES, 4 * 1024 * 1024)
   assert.equal(MAX_DIFF_BYTES, 16 * 1024 * 1024)
 })
 

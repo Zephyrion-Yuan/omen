@@ -17,6 +17,8 @@ import {
 import http from 'node:http'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
+import { createInterface } from 'node:readline'
+import { PassThrough } from 'node:stream'
 
 // Isolate all Omen state/config/archive paths before importing dist modules.
 delete process.env.OMEN_SOCKET
@@ -59,7 +61,9 @@ const { startDarwinBox } = await import('../dist/sandbox-darwin.js')
 const { allowedProfileFiles, profileHome, generation } = await import('../dist/profiles.js')
 const { sanitizeGeminiAuth, importProfile } = await import('../dist/auth-import.js')
 const { status: authStatus } = await import('../dist/auth.js')
-const { GeminiMux, parseToolPayload, classifyGeminiError } = await import('../dist/adapters/gemini-mux.js')
+const { GeminiMux, MAX_FRAME_BYTES, parseToolPayload, classifyGeminiError } =
+  await import('../dist/adapters/gemini-mux.js')
+const { MAX_GEMINI_OUTPUT_BYTES } = await import('../dist/gemini-context.js')
 const { Connection, prepareGeminiHostState } = await import('../dist/adapters/engines.js')
 const { snapshotSession, restoreSession, archivePath } = await import('../dist/sessions.js')
 const { layout, eligible } = await import('../dist/pool.js')
@@ -776,6 +780,93 @@ test('profiles, auth-import, and auth: strict allowlist, sanitizeGeminiAuth, mul
   assert.equal(JSON.stringify(stExpired).includes('secret-expired'), false)
 })
 
+function makeMockMux(t, handler) {
+  const stdin = new PassThrough()
+  const stdout = new PassThrough()
+  const dataDir = makeTempDir(t, 'mux-data-')
+  const repoDir = makeTempDir(t, 'mux-repo-')
+  const rl = createInterface({ input: stdin })
+  const send = (frame) => stdout.write(JSON.stringify(frame) + '\n')
+  rl.on('line', (line) => {
+    const msg = JSON.parse(line)
+    if (msg.method === 'initialize') {
+      send({
+        jsonrpc: '2.0',
+        id: msg.id,
+        result: { protocolVersion: '2025-11-25', serverInfo: { name: 'mock', version: '1.1.0' } },
+      })
+      return
+    }
+    if (msg.method !== 'notifications/initialized') handler(msg, send)
+  })
+  t.after(() => {
+    rl.close()
+    stdin.end()
+    stdout.end()
+  })
+  return { mux: new GeminiMux({ stdin, stdout }, repoDir, dataDir), repoDir }
+}
+
+function toolReply(id, payload) {
+  return {
+    jsonrpc: '2.0',
+    id,
+    result: { content: [{ type: 'text', text: JSON.stringify({ ok: true, ...payload }) }] },
+  }
+}
+
+test('gemini-mux: a 16 MiB inline answer survives JSON-RPC escaping', async (t) => {
+  const target = { sessionId: 'g_aaaaaaaaaaaaaaaa', runId: 'run_aaaaaaaaaaaaaaaa' }
+  const output = '"line"\n'.padEnd(MAX_GEMINI_OUTPUT_BYTES, 'x')
+  const { mux, repoDir } = makeMockMux(t, (msg, send) => {
+    if (msg.params?.name === 'gemini_run') send(toolReply(msg.id, target))
+    if (msg.params?.name === 'gemini_wait') {
+      send(toolReply(msg.id, { items: [{ ...target, status: 'completed', output }] }))
+    }
+  })
+  const result = await mux.run(makeGeminiJob(repoDir, { attempt: 'inline' }), () => {})
+  assert.equal(result.fault, undefined)
+  assert.equal(result.answer, output)
+})
+
+for (const [name, idLast] of [
+  ['R2-14: an oversized Gemini frame fails only its own request', false],
+  ['R3-08: the top-level id after an oversized payload wins over a nested sibling id', true],
+]) {
+  test(name, async (t) => {
+    assert.equal(MAX_FRAME_BYTES, 32 * 1024 * 1024)
+    const big = { sessionId: 'g_aaaaaaaaaaaaaaaa', runId: 'run_aaaaaaaaaaaaaaaa' }
+    const healthy = { sessionId: 'g_bbbbbbbbbbbbbbbb', runId: 'run_bbbbbbbbbbbbbbbb' }
+    const waits = new Map()
+    const { mux, repoDir } = makeMockMux(t, (msg, send) => {
+      if (msg.params?.name === 'gemini_run') {
+        send(toolReply(msg.id, msg.params.arguments.prompt === 'big-frame' ? big : healthy))
+      } else if (msg.params?.name === 'gemini_wait') {
+        waits.set(msg.params.arguments.targets[0].sessionId, msg.id)
+        if (waits.size < 2) return
+        const id = waits.get(big.sessionId)
+        const siblingId = waits.get(healthy.sessionId)
+        const content = [{ type: 'text', text: '' }]
+        const frame = idLast
+          ? { jsonrpc: '2.0', result: { nested: { id: siblingId }, content }, id }
+          : { jsonrpc: '2.0', id, result: { content } }
+        // Include the JSON-RPC envelope in the wire size, excluding the newline.
+        content[0].text = 'X'.repeat(MAX_FRAME_BYTES + 1 - Buffer.byteLength(JSON.stringify(frame)))
+        send(frame)
+        const item = { ...healthy, status: 'completed', output: 'healthy sibling ok', conversationId: 'c_healthy_sib' }
+        send(toolReply(siblingId, { items: [item] }))
+      }
+    })
+    const run = (goal) => mux.run(makeGeminiJob(repoDir, { attempt: goal, goal }), () => {})
+    const [resBig, resHealthy] = await Promise.all([run('big-frame'), run('healthy')])
+    assert.equal(resBig.fault, 'transport')
+    assert.match(resBig.reason, /Oversized Gemini MCP frame/)
+    assert.equal(resBig.uncertain, true)
+    assert.equal(resHealthy.fault, undefined)
+    assert.equal(resHealthy.answer, 'healthy sibling ok')
+  })
+}
+
 test('gemini-mux: 4-lane concurrent multiplexing with confirmed and unconfirmed single-lane cancellation leaving sibling lanes unaffected', async (t) => {
   const workDir = makeTempDir(t, 'mux-work-')
   const dataDir = makeTempDir(t, 'mux-data-')
@@ -1321,9 +1412,7 @@ test('Wave 4 regressions: R1-07/09/11/14/15/16 & Neon #5/#6/#8/#9', async (t) =>
   assert.equal(rStale.uncertain, true)
 })
 
-test('Wave 5 regressions: R2-01 ambiguous submission uncertain, R2-06 pre-launch auth prepareFailed, R2-07 g_ session retention, R2-08 strict wait/cancel identity, R2-13 nested RESOURCE_EXHAUSTED, R2-14 per-id oversized isolation', async (t) => {
-  const { PassThrough } = await import('node:stream')
-  const { createInterface } = await import('node:readline')
+test('Wave 5 regressions: R2-01 ambiguous submission uncertain, R2-06 pre-launch auth prepareFailed, R2-07 g_ session retention, R2-08 strict wait/cancel identity, R2-13 nested RESOURCE_EXHAUSTED', async (t) => {
   const { classify } = await import('../dist/adapters/engines.js')
 
   // R2-13: Nested symbolic status RESOURCE_EXHAUSTED
@@ -1331,29 +1420,9 @@ test('Wave 5 regressions: R2-01 ambiguous submission uncertain, R2-06 pre-launch
   assert.equal(classify({ error: { status: 'RESOURCE_EXHAUSTED', message: 'No capacity' } }).fault, 'limit')
   assert.equal(classify({ errorCode: 'RESOURCE_EXHAUSTED', message: 'Quota hit' }).fault, 'limit')
 
-  const makeMockMux = (handler) => {
-    const stdin = new PassThrough()
-    const stdout = new PassThrough()
-    const proc = { stdin, stdout }
-    const dataDir = makeTempDir(t, 'w5-mux-data-')
-    const repoDir = makeTempDir(t, 'w5-mux-repo-')
-    const rl = createInterface({ input: stdin })
-    rl.on('line', (line) => {
-      const msg = JSON.parse(line)
-      if (msg.method === 'initialize') {
-        stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: '2025-11-25', serverInfo: { name: 'mock', version: '1.1.0' } } }) + '\n')
-        return
-      }
-      if (msg.method === 'notifications/initialized') return
-      handler(msg, (frame) => stdout.write(JSON.stringify(frame) + '\n'), (raw) => stdout.write(raw))
-    })
-    t.after(() => { rl.close(); stdin.end(); stdout.end() })
-    return { mux: new GeminiMux(proc, repoDir, dataDir), repoDir }
-  }
-
   // R2-01: JSON-RPC -32603 ECONNRESET and generic tool error after submission fence MUST be uncertain: true
   {
-    const { mux, repoDir } = makeMockMux((msg, send) => {
+    const { mux, repoDir } = makeMockMux(t, (msg, send) => {
       if (msg.params?.name === 'gemini_run' && msg.params.arguments.prompt === 'rpc-err') {
         send({ jsonrpc: '2.0', id: msg.id, error: { code: -32603, message: 'ECONNRESET' } })
       } else if (msg.params?.name === 'gemini_run' && msg.params.arguments.prompt === 'tool-err') {
@@ -1379,7 +1448,7 @@ test('Wave 5 regressions: R2-01 ambiguous submission uncertain, R2-06 pre-launch
 
   // R2-07 & R2-08: Early polling error preserves g_ sessionId; mismatched wait/cancel items NEVER match items[0]
   {
-    const { mux, repoDir } = makeMockMux((msg, send) => {
+    const { mux, repoDir } = makeMockMux(t, (msg, send) => {
       if (msg.params?.name === 'gemini_run') {
         const prompt = msg.params.arguments.prompt
         const sid = prompt === 'early-503' ? 'g_0000000000000001' : prompt === 'wrong-wait' ? 'g_0000000000000002' : 'g_0000000000000003'
@@ -1417,40 +1486,9 @@ test('Wave 5 regressions: R2-01 ambiguous submission uncertain, R2-06 pre-launch
     assert.equal(rWrongCancel.session, 'g_0000000000000003')
   }
 
-  // R2-14: Oversized >12 MiB frame with correlatable id rejects ONLY affected lane; sibling lane completes!
+  // Wave 6 regressions: R3-01, R3-04, R3-05, R3-06, R3-07
   {
-    let healthyWaitId
-    const { mux, repoDir } = makeMockMux((msg, send, sendRaw) => {
-      if (msg.params?.name === 'gemini_run') {
-        const isBig = msg.params.arguments.prompt === 'big-frame'
-        send({ jsonrpc: '2.0', id: msg.id, result: { content: [{ type: 'text', text: JSON.stringify({ ok: true, sessionId: isBig ? 'g_aaaaaaaaaaaaaaaa' : 'g_bbbbbbbbbbbbbbbb', runId: isBig ? 'run_aaaaaaaaaaaaaaaa' : 'run_bbbbbbbbbbbbbbbb' }) }] } })
-      } else if (msg.params?.name === 'gemini_wait') {
-        const tgt = msg.params.arguments.targets[0]
-        if (tgt.sessionId === 'g_aaaaaaaaaaaaaaaa') {
-          // Emit >12 MiB JSON-RPC frame correlated to msg.id, then resolve healthy sibling right after!
-          sendRaw(`{"jsonrpc":"2.0","id":${msg.id},"result":{"content":[{"type":"text","text":"${'X'.repeat(12 * 1024 * 1024 + 1024)}"}]}}\n`)
-          if (healthyWaitId !== undefined) {
-            send({ jsonrpc: '2.0', id: healthyWaitId, result: { content: [{ type: 'text', text: JSON.stringify({ ok: true, items: [{ sessionId: 'g_bbbbbbbbbbbbbbbb', runId: 'run_bbbbbbbbbbbbbbbb', status: 'completed', output: 'healthy sibling ok', conversationId: 'c_healthy_sib' }] }) }] } })
-          }
-        } else {
-          healthyWaitId = msg.id
-        }
-      }
-    })
-    const pHealthy = mux.run(makeGeminiJob(repoDir, { attempt: 'r214-ok', goal: 'healthy' }), () => {})
-    await new Promise((r) => setTimeout(r, 20))
-    const pBig = mux.run(makeGeminiJob(repoDir, { attempt: 'r214-big', goal: 'big-frame' }), () => {})
-    const [resBig, resHealthy] = await Promise.all([pBig, pHealthy])
-    assert.equal(resBig.fault, 'transport')
-    assert.equal(resBig.uncertain, true)
-    assert.equal(resHealthy.fault, undefined, 'oversized frame on lane A must NEVER kill healthy sibling lane B')
-    assert.equal(resHealthy.answer, 'healthy sibling ok')
-  }
-
-  // Wave 6 regressions: R3-01, R3-04, R3-05, R3-06, R3-07, R3-08
-  {
-    let healthyId
-    const { mux, repoDir } = makeMockMux((msg, send, sendRaw) => {
+    const { mux, repoDir } = makeMockMux(t, (msg, send) => {
       if (msg.params?.name === 'gemini_run') {
         const p = msg.params.arguments.prompt
         if (p === 'spoof-rpc-code') {
@@ -1463,23 +1501,10 @@ test('Wave 5 regressions: R2-01 ambiguous submission uncertain, R2-06 pre-launch
           send({ jsonrpc: '2.0', id: msg.id, result: { isError: true, content: [{ type: 'text', text: JSON.stringify({ ok: false, error: { status: 'RESOURCE_EXHAUSTED', message: 'No capacity' } }) }] } })
         } else if (p === 'cancel-missing-runid') {
           send({ jsonrpc: '2.0', id: msg.id, result: { content: [{ type: 'text', text: JSON.stringify({ ok: true, sessionId: 'g_4444444444444444', runId: 'run_4444444444444444' }) }] } })
-        } else if (p === 'r308-big') {
-          send({ jsonrpc: '2.0', id: msg.id, result: { content: [{ type: 'text', text: JSON.stringify({ ok: true, sessionId: 'g_5555555555555555', runId: 'run_5555555555555555' }) }] } })
-        } else if (p === 'r308-healthy') {
-          send({ jsonrpc: '2.0', id: msg.id, result: { content: [{ type: 'text', text: JSON.stringify({ ok: true, sessionId: 'g_6666666666666666', runId: 'run_6666666666666666' }) }] } })
         }
       } else if (msg.params?.name === 'gemini_cancel') {
         // R3-05: Omit runId on cancel response -> MUST stay uncertain: true
         send({ jsonrpc: '2.0', id: msg.id, result: { content: [{ type: 'text', text: JSON.stringify({ ok: true, items: [{ sessionId: 'g_4444444444444444', status: 'cancelled', cloudStopped: true }] }) }] } })
-      } else if (msg.params?.name === 'gemini_wait') {
-        const tgt = msg.params.arguments.targets[0]
-        if (tgt.sessionId === 'g_5555555555555555') {
-          // R3-08: Nested fake "id": healthyId BEFORE huge payload, real top-level "id" AFTER payload!
-          sendRaw(`{"jsonrpc":"2.0","result":{"nested":{"id":${healthyId}},"content":[{"type":"text","text":"${'Y'.repeat(12 * 1024 * 1024 + 512)}"}]},"id":${msg.id}}\n`)
-          send({ jsonrpc: '2.0', id: healthyId, result: { content: [{ type: 'text', text: JSON.stringify({ ok: true, items: [{ sessionId: 'g_6666666666666666', runId: 'run_6666666666666666', status: 'completed', output: 'r308 sibling ok', conversationId: 'c_r308_ok' }] }) }] } })
-        } else if (tgt.sessionId === 'g_6666666666666666') {
-          healthyId = msg.id
-        }
       }
     })
 
@@ -1513,16 +1538,6 @@ test('Wave 5 regressions: R2-01 ambiguous submission uncertain, R2-06 pre-launch
       ac5.signal,
     )
     assert.equal(rMissingRid.uncertain, true, 'cancel item without runId must stay uncertain: true')
-
-    // R3-08: Oversized frame with top-level id AFTER payload and nested fake id BEFORE payload
-    const pOk = mux.run(makeGeminiJob(repoDir, { attempt: 'r308-ok', goal: 'r308-healthy' }), () => {})
-    await new Promise((r) => setTimeout(r, 20))
-    const pBig2 = mux.run(makeGeminiJob(repoDir, { attempt: 'r308-big', goal: 'r308-big' }), () => {})
-    const [oBig2, oOk] = await Promise.all([pBig2, pOk])
-    assert.equal(oBig2.fault, 'transport')
-    assert.equal(oBig2.uncertain, true)
-    assert.equal(oOk.fault, undefined, 'top-level id after payload must isolate lane without hitting nested id sibling')
-    assert.equal(oOk.answer, 'r308 sibling ok')
 
     // R3-06: Pre-existing bundle dir must NOT be deleted when prepareGeminiContext throws EEXIST
     const preData = makeTempDir(t, 'r306-data-')

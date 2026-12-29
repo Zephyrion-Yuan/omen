@@ -104,7 +104,7 @@ export class OpenCodeMux {
       const { value, done } = await reader.read()
       if (done) throw Error('SSE closed')
       pending += decoder.decode(value, { stream: true })
-      check(pending.length < 4e6, 'Oversized OpenCode event')
+      check(pending.length < 16e6, 'Oversized OpenCode event')
       const chunks = pending.split('\n')
       pending = chunks.pop()!
       for (const line of chunks) {

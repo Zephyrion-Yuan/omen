@@ -45,7 +45,7 @@ export interface PreparedGeminiContext {
   evidence: GeminiContextEvidence
 }
 
-export const MAX_GEMINI_OUTPUT_BYTES = 4 * 1024 * 1024
+export const MAX_GEMINI_OUTPUT_BYTES = 16 * 1024 * 1024
 export const MAX_DIFF_BYTES = 16 * 1024 * 1024
 
 const MAX_CONTEXT_FILES = 64

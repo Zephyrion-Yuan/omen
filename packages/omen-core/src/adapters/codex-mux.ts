@@ -235,7 +235,7 @@ export class CodexMux {
   private async read() {
     try {
       for await (const line of createInterface({ input: this.p.stdout, crlfDelay: Infinity })) {
-        check(Buffer.byteLength(line) <= 4 * 1024 * 1024, 'Oversized Codex frame')
+        check(Buffer.byteLength(line) <= 16 * 1024 * 1024, 'Oversized Codex frame')
         if (line.trim()) this.frame(JSON.parse(line))
       }
     } catch {}

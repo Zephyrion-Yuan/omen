@@ -161,7 +161,7 @@ export function usageDelta(before: Event, next: Event) {
 async function* frames(p: ChildProcessWithoutNullStreams) {
   const lines = createInterface({ input: p.stdout, crlfDelay: Infinity })
   for await (const line of lines) {
-    if (Buffer.byteLength(line) > 4 * 1024 * 1024) throw Error('Oversized protocol record')
+    if (Buffer.byteLength(line) > 16 * 1024 * 1024) throw Error('Oversized protocol record')
     if (line.trim()) yield JSON.parse(line) as Event
   }
 }

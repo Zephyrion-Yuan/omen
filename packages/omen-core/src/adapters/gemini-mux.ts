@@ -16,7 +16,7 @@ import { classify } from './engines.js'
 type Frame = Record<string, any>
 type Emit = (f: Frame) => void
 
-const MAX_FRAME_BYTES = 12 * 1024 * 1024
+export const MAX_FRAME_BYTES = 32 * 1024 * 1024
 const CANCEL_TIMEOUT_MS = 4000
 const MAX_RUN_TIMEOUT_MS = 86_400_000
 const TERMINAL_STATUSES = new Set([

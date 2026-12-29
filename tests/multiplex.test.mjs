@@ -129,6 +129,7 @@ test('one Codex reader routes out-of-order RPCs, usage, quotas, approval and int
     stdout = new PassThrough()
   const input = [],
     seen = [[], [], []]
+  const answers = ['x'.repeat(5 * 1024 * 1024), 'answer1', 'answer2']
   stdin.on('data', (b) => input.push(JSON.parse(b)))
   const mux = new CodexMux({ stdin, stdout })
   const send = (x) => stdout.write(JSON.stringify(x) + '\n')
@@ -180,7 +181,7 @@ test('one Codex reader routes out-of-order RPCs, usage, quotas, approval and int
       send({ method, params: { threadId: 's' + i, turnId: 't' + i, ...p } })
     push('thread/tokenUsage/updated', { tokenUsage: { last: { inputTokens: 100 + i } } })
     push('account/rateLimits/updated', { rateLimits: { primary: { usedPercent: i } } })
-    push('item/completed', { item: { type: 'agentMessage', text: 'answer' + i } })
+    push('item/completed', { item: { type: 'agentMessage', text: answers[i] } })
     push('item/completed', { turnId: 'stale', item: { type: 'agentMessage', text: 'wrong' } })
     push('turn/completed', { turn: { id: 't' + i, status: i === 1 ? 'interrupted' : 'completed' } })
   }
@@ -190,7 +191,7 @@ test('one Codex reader routes out-of-order RPCs, usage, quotas, approval and int
     [undefined, 'task', 'policy'],
   )
   results.forEach((j, i) => {
-    assert.equal(j.answer, 'answer' + i)
+    assert.equal(j.answer, answers[i])
     assert.equal(j.quota.remaining, 100 - i)
     assert.equal(j.usage.inputTokens, 100 + i)
     assert.ok(seen[i].every((x) => x.params.threadId === 's' + i))
@@ -263,10 +264,14 @@ test('one SSE subscription, interleaved permission failure and cancellation are 
     stream.close()
   })
   const ctrl = new AbortController()
+  const delta = 'x'.repeat(5 * 1024 * 1024)
+  const deltas = []
   const jobs = [0, 1, 2, 3].map((i) =>
     openCode(
       { ...job, attempt: 'a' + i, endpoint: { ...ep, engine: 'opencode' } },
-      () => {},
+      (event) => {
+        if (event.type === 'message.part.updated') deltas.push([i, event.data.delta])
+      },
       base,
       'secret',
       '/work',
@@ -278,6 +283,7 @@ test('one SSE subscription, interleaved permission failure and cancellation are 
   assert.equal(prompts, 4)
   assert.equal(subscriptions, 1)
   assert.ok(sessions.get('s0').permissions.length >= rules(false).length)
+  emit('s0', 'message.part.updated', { delta })
   ctrl.abort()
   emit('s3', 'permission.asked')
   emit('s2', 'session.tool.failed', { error: { type: 'permission.rejected' } })
@@ -289,6 +295,7 @@ test('one SSE subscription, interleaved permission failure and cancellation are 
     [undefined, 'task', 'policy', 'policy'],
   )
   assert.equal(result[0].answer, 's0')
+  assert.deepEqual(deltas, [[0, delta]])
   assert.deepEqual(interrupted, ['s1', 's3'])
 })
 test('schema 2 to 3 preserves run IDs and old durable attempts without inventing a host', () => {

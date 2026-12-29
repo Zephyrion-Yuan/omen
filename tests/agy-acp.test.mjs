@@ -2,8 +2,8 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { PassThrough } from 'node:stream'
 import { setImmediate as tick } from 'node:timers/promises'
-import { AgyMux } from '../dist/adapters/agy-mux.js'
-import { serializeEngineFrame } from '../dist/engine-frame.js'
+import { AgyMux, MAX_RECORD } from '../dist/adapters/agy-mux.js'
+import { MAX_ENGINE_FRAME_CHARS, serializeEngineFrame } from '../dist/engine-frame.js'
 import { Router, initial } from '../dist/registry.js'
 import { Store } from '../dist/storage/store.js'
 import { config, endpoint, requests } from '../dist/types.js'
@@ -251,9 +251,13 @@ test('a denied tool stays a policy failure even with a final answer', async (t) 
   assert.equal((await result).fault, 'policy')
 })
 
-function overflow(f, sid) {
-  const chunk1M = 'A'.repeat(1024 * 1024)
-  for (let i = 0; i < 5; i++) f.text(sid, chunk1M)
+async function overflow(f, sid) {
+  // Each ACP record fits on its own. Only the last character exceeds the answer budget.
+  const chunk = 'A'.repeat(1024 * 1024)
+  for (let sent = 0; sent < MAX_RECORD; sent += chunk.length) f.text(sid, chunk)
+  await tick()
+  assert.equal(f.frames('session/cancel').length, 0)
+  f.text(sid, '!')
 }
 
 test('R2-09 / R5-01: an oversized ACP answer times out without a cancel reply or impact on healthy siblings', { timeout: 10_000 }, async (t) => {
@@ -263,7 +267,7 @@ test('R2-09 / R5-01: an oversized ACP answer times out without a cancel reply or
   await tick()
   const prompts = f.frames('session/prompt')
   assert.equal(prompts.length, 2)
-  overflow(f, 'session1')
+  await overflow(f, 'session1')
   f.text('session2', 'healthy sibling answer')
   f.reply(prompts.find((p) => p.params.sessionId === 'session2'), { stopReason: 'end_turn' })
   const resB = await laneB
@@ -294,7 +298,7 @@ test('R5-01: a failed overflow cancel write leaves in-flight replies and sibling
     }
     return write(data)
   }
-  overflow(f, a.params.sessionId)
+  await overflow(f, a.params.sessionId)
   f.reply(a, { stopReason: 'end_turn', usage: { inputTokens: 5000, outputTokens: 1000 } })
   f.text(b.params.sessionId, 'still healthy')
   f.reply(b, { stopReason: 'end_turn' })
@@ -351,7 +355,7 @@ async function checkPricedAgyFailure(t, sendAnswer, stopReason, expectedReason) 
   const f = fixture(t)
   const runPromise = f.mux.run(admitted, () => {})
   await tick()
-  sendAnswer(f, 'session1')
+  await sendAnswer(f, 'session1')
   f.reply(f.frames('session/prompt')[0], {
     stopReason,
     usage: { inputTokens: 5000, outputTokens: 1000 },
@@ -398,16 +402,18 @@ test('R4-01: priced Agy ACP preserves usage on max_tokens and avoids cost_review
   )
 })
 
-test('R5-01: oversized priced Agy answer settles the cancelled prompt at metered cost', async (t) => {
+test('R5-01: a priced Agy answer one byte over 16 MiB settles the cancelled prompt at metered cost', async (t) => {
+  assert.equal(MAX_RECORD, 16 * 1024 * 1024)
   const { f, outcome } = await checkPricedAgyFailure(t, overflow, 'cancelled', /Oversized Agy answer/)
   assert.equal(outcome.answer, '')
   assert.deepEqual(f.frames('session/cancel').map((x) => x.params.sessionId), ['session1'])
 })
 
-test('R5-02: a 3,800,000-character final answer after narration survives ACP and engine framing', async (t) => {
+test('R5-02: a 15 MiB final answer after narration survives ACP and engine framing', async (t) => {
+  assert.equal(MAX_ENGINE_FRAME_CHARS, 30_000_000)
   const f = fixture(t)
   const narration = 'Checking.'
-  const answer = 'x'.repeat(3_800_000)
+  const answer = 'x'.repeat(15 * 1024 * 1024)
   const deltas = []
   const result = f.mux.run(job, (event) => {
     if (event.type === 'agy.text.delta') deltas.push(event.data.delta)
@@ -423,21 +429,30 @@ test('R5-02: a 3,800,000-character final answer after narration survives ACP and
   const outcome = await result
   assert.deepEqual(deltas, [narration, answer])
   assert.equal(outcome.transcript, undefined)
-  // Exercise the transport retry independently of ACP's transcript budget.
-  for (const candidate of [outcome, { ...outcome, transcript: narration + answer }]) {
-    const line = serializeEngineFrame({ attempt: job.attempt, outcome: candidate })
-    assert.ok(line.length <= 7_500_000)
-    const frame = JSON.parse(line)
-    assert.equal(frame.attempt, job.attempt)
-    assert.equal(frame.outcome.fault, undefined)
-    assert.equal(frame.outcome.answer, answer)
-    assert.equal(frame.outcome.transcript, undefined)
-    assert.equal(frame.outcome.session, 'session1')
-    assert.deepEqual(frame.outcome.usage, { input_tokens: 5000, output_tokens: 1000 })
-  }
+  const line = serializeEngineFrame({ attempt: job.attempt, outcome })
+  assert.ok(line.length <= MAX_ENGINE_FRAME_CHARS)
+  const frame = JSON.parse(line)
+  assert.equal(frame.attempt, job.attempt)
+  assert.equal(frame.outcome.fault, undefined)
+  assert.equal(frame.outcome.answer, answer)
+  assert.equal(frame.outcome.transcript, undefined)
+  assert.equal(frame.outcome.session, 'session1')
+  assert.deepEqual(frame.outcome.usage, { input_tokens: 5000, output_tokens: 1000 })
+})
+
+test('R5-02: engine framing drops only the transcript one character past the limit', () => {
+  const outcome = { answer: 'done', session: 'session1', usage: { output_tokens: 3 } }
+  const frame = { attempt: job.attempt, outcome: { ...outcome, transcript: 'Checking.\ndone' } }
+  const maxChars = JSON.stringify(frame).length
+  assert.deepEqual(JSON.parse(serializeEngineFrame(frame, maxChars)), frame)
+  assert.deepEqual(JSON.parse(serializeEngineFrame(frame, maxChars - 1)), {
+    attempt: job.attempt,
+    outcome,
+  })
 })
 
 test('R5-02: an answer too large after JSON escaping retains billing and identity on failure', () => {
+  const maxChars = 1024
   const metadata = {
     session: 'session1',
     model: 'm-high',
@@ -449,24 +464,25 @@ test('R5-02: an answer too large after JSON escaping retains billing and identit
     webUrl: 'https://example.org/session1',
     contextEvidence: { files: [], totalBytes: 0, gitDiffBytes: 42, truncated: false },
   }
-  const line = serializeEngineFrame({
-    attempt: job.attempt,
-    outcome: { ...metadata, answer: '\n'.repeat(3_800_000) },
-  })
-  assert.ok(line.length <= 7_500_000)
+  const line = serializeEngineFrame(
+    { attempt: job.attempt, outcome: { ...metadata, answer: '\n'.repeat(maxChars / 2) } },
+    maxChars,
+  )
+  assert.ok(line.length <= maxChars)
   const { answer, fault, reason, ...preserved } = JSON.parse(line).outcome
   assert.equal(answer, '')
   assert.equal(fault, 'task')
   assert.match(reason, /OUTPUT_TOO_LARGE/)
   assert.deepEqual(preserved, metadata)
 
-  const oversizedMetadata = serializeEngineFrame({
-    attempt: job.attempt,
-    outcome: { ...metadata, answer: 'done', webUrl: 'x'.repeat(7_500_000) },
-  })
-  assert.ok(oversizedMetadata.length <= 7_500_000)
+  const oversizedMetadata = serializeEngineFrame(
+    { attempt: job.attempt, outcome: { ...metadata, answer: 'done', webUrl: 'x'.repeat(maxChars) } },
+    maxChars,
+  )
+  assert.ok(oversizedMetadata.length <= maxChars)
   const fallback = JSON.parse(oversizedMetadata).outcome
   assert.equal(fallback.fault, 'task')
+  assert.equal(fallback.webUrl, undefined)
   assert.equal(fallback.session, metadata.session)
   assert.deepEqual(fallback.usage, metadata.usage)
   assert.deepEqual(fallback.contextEvidence, metadata.contextEvidence)
