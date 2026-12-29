@@ -951,9 +951,10 @@ omen control '{"op":"accept","target":"<RUN_ID>","epoch":1,"key":"accept-01"}'
     "maxWriters": "auto",
     "maxVerifiers": 2,
     "maxIdleHosts": 4,
-    "maxMux": { "codex": 8, "opencode": 8, "agy": 1, "gemini": 8 },
+    "maxMux": { "codex": 8, "opencode": 8, "agy": 8, "gemini": 8 },
     "codexSessionMiB": 12,
     "opencodeSessionMiB": 16,
+    "agySessionMiB": 64,
     "geminiSessionMiB": 12,
     "initialWindow": 4,
     "codexMiB": 384,
@@ -968,9 +969,21 @@ omen control '{"op":"accept","target":"<RUN_ID>","epoch":1,"key":"accept-01"}'
 关键机制：
 - **内存准入**结合 Linux 可用内存或 macOS 系统采样与任务承诺量。余量不足时排队，自动预算的配置方法见下节。
 - **硬件级上限**：`systemd` 监管下每个 Host 单元自动绑定 `MemoryMax` 与 `MemorySwapMax=0`（禁止把重型编译挤进 swap 拖垮整机）。跑大型 Rust/C++ 编译时可按项目实测调整 `writerMiB` 与总预算上限。
-- **同域进程复用（`maxMux`）**：Codex、OpenCode 与 Gemini Web（`gemini-run-mcp`）同域只读会话支持单进程多路复用（默认 8 路，可配 `1–64`；Gemini Web 默认进程预留 `geminiMiB: 256`、每路会话增量 `geminiSessionMiB: 12`），空闲默认保活 `warmMs: 30000`；Agy、Writer、显式 `resume` 与依赖上游工作树的审查节点始终独占 Host。
+- **同域进程复用（`maxMux`）**：Codex、OpenCode、Antigravity（`agy acp`）与 Gemini Web（`gemini-run-mcp`）同域只读会话支持单进程多路复用（默认 8 路，可配 `1–64`；Gemini Web 默认进程预留 `geminiMiB: 256`、每路会话增量 `geminiSessionMiB: 12`），空闲默认保活 `warmMs: 30000`；Writer、显式 `resume` 与依赖上游工作树的审查节点始终独占 Host。
 - **Gemini Web 4 域名严格出口白名单**：Gemini Web 沙箱在内核 `--unshare-net`（Linux）/ Seatbelt 断网（macOS）基础上，仅通过 Omen `EgressProxy` 放行 4 个固定 Google 域名：`gemini.google.com`、`push.clients6.google.com`、`contribution-qw.usercontent.google.com`、`contribution-rt.usercontent.google.com`，拒绝任何其他外联请求。
 - **AIMD 动态限流窗口**：每个联网源与上游账号维护独立 AIMD 窗口（初始宽度 `4`），稳定完成一窗则 `+1`，遇 HTTP 429 或过载立即减半并尊重 `Retry-After`（默认退避 3 秒），到期先放单路探针恢复。
+
+<a id="agy-acp"></a>
+
+#### Antigravity 多会话复用
+
+本分支通过 [Antigravity 的 ACP 接口](https://antigravity.google/docs/ide/extensions/acp/)启动单进程 `agy acp`。同一仓库、模型源、账号、权限和执行环境下的普通只读任务可以共用 Host。每个任务有独立的会话 ID，分别接收输出、取消和归档。共享 Host 内的会话共享同一沙箱，进程退出会影响该 Host 上的所有活动任务。
+
+- **升级**。先安装本分支构建的 Omen。已发布的 v3.1.0 安装包只接受 `maxMux.agy: 1`。新版本保留已有配置，若原值为 1，请将 `admission.maxMux` 中的 `"agy": 1` 改为 `"agy": 8`，或删除这个字段使用默认值。保留其他引擎的配置。
+- **运行环境**。用 `omen doctor` 检查 `agyAcp.available`。启动时还会检查 ACP v1、会话关闭和恢复能力。旧版不支持时运行 `agy update`，再重启 Omen 服务。只读任务不会回退到旧的单会话命令。Linux 已用 Agy 1.6.4 验证。
+- **隔离与取消**。写任务独占进程并沿用原生 stream-json 写入审计。显式 `resume` 在独占 Host 中恢复已归档的会话。审查上游写手快照、环境无法核验的任务也不参与复用。设置为 1 可禁止同一 Host 同时运行多个任务，若还需禁用空闲复用，可将仓库的 `warmMs` 设为 0。
+- **预算**。首个只读会话默认预留 `agyMiB: 512`，每增加一路默认计入 `agySessionMiB: 64`。8 路合计预留 960 MiB。宽度允许 1–64，实际并发还受内存压力、模型窗口和配额限制。Gemini Web 走独立的 `maxMux.gemini` 配置。
+- **验证**。执行 `omen models validate`，用 `omen usage` 确认 `admission.maxMux.agy`。向同一个 Agy 模型提交多个独立只读任务，在 `omen ps --hosts` 中观察同一 Host 上的会话数。
 
 <a id="adaptive-memory"></a>
 

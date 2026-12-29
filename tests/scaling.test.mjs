@@ -270,7 +270,7 @@ test('route changes keep in-flight access and hot domain, security revocations f
     Object.assign(copy.sources[j.source], change)
     assert.ok(!authorized(copy, j))
   }
-  assert.ok(!eligible({ ...j, endpoint: { ...e, engine: 'agy' } }))
+  assert.ok(eligible({ ...j, endpoint: { ...e, engine: 'agy' } }))
   r.sources = []
   assert.ok(!authorized(next, j))
 })

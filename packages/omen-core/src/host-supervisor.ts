@@ -452,7 +452,7 @@ async function accept(a: string) {
         }
       } else {
         dispatched = true
-        // For non-shared readers (e.g. Agy / resume), emit answer + result immediately when
+        // For non-shared readers (e.g. resume), emit answer + result immediately when
         // outcome arrives so the caller is never blocked by post-turn session archiving.
         result = await execute(
           j,

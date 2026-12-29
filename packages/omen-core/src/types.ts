@@ -88,12 +88,13 @@ const admission = z.strictObject({
     .strictObject({
       codex: z.int().min(1).max(MAX_MUX_WIDTH).default(8),
       opencode: z.int().min(1).max(MAX_MUX_WIDTH).default(8),
-      agy: z.literal(1).default(1),
+      agy: z.int().min(1).max(MAX_MUX_WIDTH).default(8),
       gemini: z.int().min(1).max(MAX_MUX_WIDTH).default(8),
     })
     .prefault({}),
   codexSessionMiB: z.int().min(8).max(1024).default(12),
   opencodeSessionMiB: z.int().min(12).max(1024).default(16),
+  agySessionMiB: z.int().min(16).max(1024).default(64),
   geminiSessionMiB: z.int().min(4).max(1024).default(12),
   maxColdStarts: z.int().min(1).max(32).default(4),
   maxWriters: z.union([z.int().min(1).max(256), z.literal('auto')]).default('auto'),
@@ -208,6 +209,7 @@ export function engineAllowsNetwork(eng: Engine, repo: Pick<Repo, 'network'>): b
 export function engineSessionMiB(limits: Limits, eng: Engine): number {
   if (eng === 'codex') return limits.codexSessionMiB
   if (eng === 'opencode') return limits.opencodeSessionMiB
+  if (eng === 'agy') return limits.agySessionMiB
   if (eng === 'gemini') return limits.geminiSessionMiB
   return 0
 }
