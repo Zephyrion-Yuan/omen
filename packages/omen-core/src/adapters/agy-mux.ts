@@ -21,6 +21,9 @@ type Pending = {
 type Lane = {
   emit: (event: Frame) => void
   answer: string
+  lastAnswer: string
+  transcript: string
+  segmentBreak: boolean
   denied: number
   fault?: Outcome['fault']
   oversized?: boolean
@@ -28,6 +31,36 @@ type Lane = {
   sessionId?: string
   promptId?: number
   cancelTimer?: NodeJS.Timeout
+}
+
+function extractUsage(raw: unknown): Record<string, number> | undefined {
+  if (!raw || typeof raw !== 'object') return undefined
+  const u = raw as Frame
+  if (
+    !Number.isSafeInteger(u.inputTokens) ||
+    u.inputTokens < 0 ||
+    !Number.isSafeInteger(u.outputTokens) ||
+    u.outputTokens < 0
+  )
+    return undefined
+  const usage: Record<string, number> = {
+    input_tokens: u.inputTokens,
+    output_tokens: u.outputTokens,
+  }
+  if (Number.isSafeInteger(u.cachedReadTokens) && u.cachedReadTokens >= 0)
+    usage.cache_read_tokens = u.cachedReadTokens
+  return usage
+}
+
+function finalizeAnswer(lane: Lane): { answer: string; transcript?: string } {
+  const hasCurrent = lane.answer.trim().length > 0
+  const raw = hasCurrent ? lane.answer : lane.lastAnswer || lane.answer
+  const multiSegment = raw !== lane.transcript
+  const answer = multiSegment && raw.trim().length > 0 ? raw.trim() : raw
+  return {
+    answer,
+    ...(answer !== lane.transcript && lane.transcript ? { transcript: lane.transcript } : {}),
+  }
 }
 class RpcError extends Error {
   constructor(readonly detail: Frame) {
@@ -180,10 +213,12 @@ export class AgyMux {
     if (u.sessionUpdate === 'agent_message_chunk' && u.content?.type === 'text') {
       check(typeof u.content.text === 'string', 'Invalid Agy response chunk')
       if (lane.oversized) return
-      if (lane.answer.length + u.content.text.length > MAX_RECORD) {
+      if (lane.transcript.length + u.content.text.length > MAX_RECORD) {
         lane.oversized = true
         lane.oversizeError = 'Oversized Agy answer'
+        lane.transcript = ''
         lane.answer = ''
+        lane.lastAnswer = ''
         if (!lane.cancelTimer) {
           try {
             this.send({ method: 'session/cancel', params: { sessionId: sid } })
@@ -200,9 +235,16 @@ export class AgyMux {
         }
         return
       }
+      lane.transcript += u.content.text
+      if (lane.segmentBreak) {
+        if (lane.answer.trim()) lane.lastAnswer = lane.answer
+        lane.answer = ''
+        lane.segmentBreak = false
+      }
       lane.answer += u.content.text
       lane.emit({ type: 'agy.text.delta', sessionID: sid, data: { delta: u.content.text } })
     } else if (u.sessionUpdate === 'tool_call' || u.sessionUpdate === 'tool_call_update') {
+      lane.segmentBreak = true
       const name = u._meta?.antigravity?.toolName ?? u.title ?? u.kind
       const error = u.rawOutput?.error ?? u.error
       if (
@@ -224,6 +266,8 @@ export class AgyMux {
         sessionID: sid,
         data: { tool: name, toolCallID: u.toolCallId, kind: u.kind, status: u.status },
       })
+    } else if (u.sessionUpdate === 'plan') {
+      lane.segmentBreak = true
     }
   }
 
@@ -254,7 +298,14 @@ export class AgyMux {
     if (this.draining) return prepareFailure(this.initialized ? 'Agy host draining' : AGY_UPGRADE)
     check(!j.workspace.writer && !this.attempts.has(j.attempt), 'Invalid Agy reader attempt')
     this.attempts.add(j.attempt)
-    const lane: Lane = { emit, answer: '', denied: 0 }
+    const lane: Lane = {
+      emit,
+      answer: '',
+      lastAnswer: '',
+      transcript: '',
+      segmentBreak: false,
+      denied: 0,
+    }
     // A cancelled new/resume request may still allocate a session. Let its
     // bounded setup finish and close that session, without stalling other lanes.
     let cancelled!: (value: Outcome) => void
@@ -344,7 +395,15 @@ export class AgyMux {
       )
       started?.()
       const result = await prompt
-      const out: Outcome = { session: sessionId, answer: lane.answer, model: modelId }
+      const usage = extractUsage(result.usage)
+      const { answer, transcript } = finalizeAnswer(lane)
+      const out: Outcome = {
+        session: sessionId,
+        answer,
+        model: modelId,
+        ...(transcript ? { transcript } : {}),
+        ...(usage ? { usage } : {}),
+      }
       if (lane.denied)
         return { ...out, deniedOps: lane.denied, fault: 'policy', reason: 'Agy permission denied' }
       if (lane.oversized)
@@ -353,18 +412,11 @@ export class AgyMux {
           fault: 'task',
           reason: lane.oversizeError ?? 'Oversized Agy answer',
           ...(lane.sessionId ? { session: lane.sessionId } : {}),
+          ...(usage ? { usage } : {}),
         }
       if (lane.fault) return { ...out, fault: lane.fault, reason: 'Unsupported ACP client request' }
       if (signal?.aborted || result.stopReason !== 'end_turn') {
         return { ...out, fault: 'task', reason: 'Agy stopped: ' + String(result.stopReason) }
-      }
-      if (result.usage) {
-        const u = result.usage
-        if (Number.isSafeInteger(u.inputTokens) && Number.isSafeInteger(u.outputTokens)) {
-          out.usage = { input_tokens: u.inputTokens, output_tokens: u.outputTokens }
-          if (Number.isSafeInteger(u.cachedReadTokens))
-            out.usage.cache_read_tokens = u.cachedReadTokens
-        }
       }
       return out
     } catch (e) {

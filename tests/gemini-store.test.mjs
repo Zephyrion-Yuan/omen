@@ -632,3 +632,124 @@ test('probeProfile rejects gemini and opencode fail-closed', async (t) => {
   await assert.rejects(() => probeProfile(repo, [geminiNative]), /Native quota probe is not supported for gemini/)
   await assert.rejects(() => probeProfile(repo, [opencodeNative]), /Native quota probe is not supported for opencode/)
 })
+
+test('R4-04: active localBackpressure finish persists current Gemini session across requeue, cancelling, exhausted, and Codex failover paths', (t) => {
+  const { cfg, router, db, makeSpec } = makeEnv(t, {
+    mutate: (c) => {
+      c.roles.scout.chain = ['astra', 'carbon']
+    },
+  })
+
+  // Repro 1a: Active finish() with localBackpressure on retry/requeue path persists result.session.
+  const requeueSub = db.submit(makeSpec({ role: 'scout', model: 'gemini/carbon', access: 'ro' }), router)
+  const [requeueJob] = db.admit([{ task: requeueSub.task, work: roLease }], router)
+  assert.ok(requeueJob)
+  assert.equal(requeueJob.source, 'gemini/carbon')
+  db.finish(
+    requeueJob,
+    {
+      answer: '',
+      fault: 'transport',
+      localBackpressure: true,
+      delay: 1500,
+      uncertain: false,
+      reason: 'session-busy',
+      session: 'g_00000000000000aa',
+    },
+    cfg,
+  )
+  const afterRequeue = db.task(requeueSub.task)
+  assert.equal(afterRequeue.phase, 'queued')
+  assert.equal(afterRequeue.tries, 0)
+  assert.equal(afterRequeue.preClaimRetries, 1)
+  assert.equal(afterRequeue.session, 'g_00000000000000aa')
+
+  // Repro 1b: Exhausted localBackpressure path (preClaimRetries > 8) persists result.session.
+  const exhaustSub = db.submit(makeSpec({ role: 'scout', model: 'gemini/carbon', access: 'ro' }), router)
+  db.exec(
+    "UPDATE tasks SET data=json_set(data,'$.preClaimRetries',8) WHERE id=?",
+    exhaustSub.task,
+  )
+  const [exhaustJob] = db.admit([{ task: exhaustSub.task, work: roLease }], router)
+  assert.ok(exhaustJob)
+  db.finish(
+    exhaustJob,
+    {
+      answer: '',
+      fault: 'transport',
+      localBackpressure: true,
+      delay: 1500,
+      uncertain: false,
+      reason: 'session-busy',
+      session: 'g_00000000000000aa',
+    },
+    cfg,
+  )
+  const afterExhaust = db.task(exhaustSub.task)
+  assert.equal(afterExhaust.phase, 'failed')
+  assert.match(afterExhaust.reason ?? '', /Local backpressure retries exhausted/)
+  assert.equal(afterExhaust.session, 'g_00000000000000aa')
+
+  // Repro 1c: Cancelling localBackpressure path persists result.session.
+  const cancelSub = db.submit(makeSpec({ role: 'scout', model: 'gemini/carbon', access: 'ro' }), router)
+  const [cancelJob] = db.admit([{ task: cancelSub.task, work: roLease }], router)
+  assert.ok(cancelJob)
+  db.exec("UPDATE tasks SET phase='cancelling', data=json_set(data,'$.phase','cancelling') WHERE id=?", cancelSub.task)
+  db.finish(
+    cancelJob,
+    {
+      answer: '',
+      fault: 'transport',
+      localBackpressure: true,
+      delay: 1500,
+      uncertain: false,
+      reason: 'session-busy',
+      session: 'g_00000000000000aa',
+    },
+    cfg,
+  )
+  const afterCancel = db.task(cancelSub.task)
+  assert.equal(afterCancel.phase, 'cancelled')
+  assert.equal(afterCancel.tries, 0)
+  assert.equal(afterCancel.session, 'g_00000000000000aa')
+
+  // Repro 2: Codex failure leaves a prior Codex session, then failover to Gemini with
+  // localBackpressure overrides the stale Codex session with the current Gemini session.
+  const failoverSub = db.submit(makeSpec({ role: 'scout', access: 'ro', goal: 'analyze architecture' }), router)
+  const [codexJob] = db.admit([{ task: failoverSub.task, work: roLease }], router)
+  assert.ok(codexJob)
+  assert.equal(codexJob.source, 'codex/gpt-5.4-astra')
+  db.finish(
+    codexJob,
+    {
+      answer: '',
+      fault: 'transport',
+      uncertain: false,
+      reason: 'codex transport failure',
+      session: 'codex_prior_session',
+    },
+    cfg,
+  )
+  assert.equal(db.task(failoverSub.task).phase, 'queued')
+  assert.equal(db.task(failoverSub.task).session, 'codex_prior_session')
+
+  const [geminiFailoverJob] = db.admit([{ task: failoverSub.task, work: roLease }], router)
+  assert.ok(geminiFailoverJob)
+  assert.equal(geminiFailoverJob.source, 'gemini/carbon')
+  db.finish(
+    geminiFailoverJob,
+    {
+      answer: '',
+      fault: 'transport',
+      localBackpressure: true,
+      delay: 1500,
+      uncertain: false,
+      reason: 'session-busy',
+      session: 'g_00000000000000bb',
+    },
+    cfg,
+  )
+  const afterFailoverBp = db.task(failoverSub.task)
+  assert.equal(afterFailoverBp.phase, 'queued')
+  assert.equal(afterFailoverBp.session, 'g_00000000000000bb')
+})

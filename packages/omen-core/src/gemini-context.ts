@@ -470,14 +470,25 @@ function gitModeString(mode: number): string {
 }
 
 function formatAddedSymlinkDiff(rel: string, target: string): string {
+  if (target.length === 0 || target.includes('\0')) {
+    throw new Error(
+      `GEMINI_CONTEXT_UNSUPPORTED_ENTRY: cannot represent symlink target for ${rel}`,
+    )
+  }
+  const endsWithNewline = target.endsWith('\n')
+  const trimmed = endsWithNewline ? target.slice(0, -1) : target
+  const lines = trimmed.split('\n')
+  const newRange = lines.length === 1 ? '+1' : `+1,${lines.length}`
+  const body = lines.map((l) => '+' + l).join('\n') + '\n'
+  const nlNote = endsWithNewline ? '' : '\\ No newline at end of file\n'
   return (
     `diff --git a/${rel} b/${rel}\n` +
     `new file mode 120000\n` +
     `--- /dev/null\n` +
     `+++ b/${rel}\n` +
-    `@@ -0,0 +1 @@\n` +
-    `+${target}\n` +
-    `\\ No newline at end of file\n`
+    `@@ -0,0 ${newRange} @@\n` +
+    body +
+    nlNote
   )
 }
 
@@ -863,6 +874,11 @@ function isGitMetaRelPath(relPath: string): boolean {
   return normalized === '.git' || normalized.startsWith('.git/')
 }
 
+function isParentTraversalRelPath(relPath: string): boolean {
+  const normalized = relPath.split(sep).join('/')
+  return normalized === '..' || normalized.startsWith('../')
+}
+
 function assembleGitWriterDiff(
   realWorkspace: string,
   trackedDiff: string,
@@ -915,8 +931,16 @@ function assembleGitWriterDiff(
 
     const canonicalEntryPath = join(realParent, basename(absPath))
     if (!canonicalEntryPath.startsWith(realWorkspacePrefix)) continue
-    const rel = relative(realWorkspace, canonicalEntryPath).split(sep).join('/')
-    if (!rel || rel === '.' || rel.startsWith('..') || isAbsolute(rel) || isGitMetaRelPath(rel)) {
+    const rawRel = relative(realWorkspace, canonicalEntryPath)
+    const rel = rawRel.split(sep).join('/')
+    if (
+      !rel ||
+      rel === '.' ||
+      isParentTraversalRelPath(rel) ||
+      isAbsolute(rawRel) ||
+      isAbsolute(rel) ||
+      isGitMetaRelPath(rel)
+    ) {
       continue
     }
 
@@ -937,11 +961,24 @@ function assembleGitWriterDiff(
 
     let hunk: string
     if (st.isSymbolicLink()) {
-      const target = readlinkSync(canonicalEntryPath, 'utf8')
-      const targetBytes = Buffer.byteLength(target, 'utf8')
+      const targetBuf = readlinkSync(canonicalEntryPath, 'buffer')
+      const targetBytes = targetBuf.length
       if (targetBytes > remaining) {
         throw new Error(
           `GEMINI_CONTEXT_DIFF_TOO_LARGE: symlink target for "${rel}" (${targetBytes} bytes) exceeds ${MAX_DIFF_BYTES} bytes limit`,
+        )
+      }
+      if (targetBuf.length === 0 || targetBuf.includes(0)) {
+        throw new Error(
+          `GEMINI_CONTEXT_UNSUPPORTED_ENTRY: cannot represent symlink target for ${rel}`,
+        )
+      }
+      let target: string
+      try {
+        target = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(targetBuf)
+      } catch {
+        throw new Error(
+          `GEMINI_CONTEXT_UNSUPPORTED_ENTRY: cannot represent non-UTF-8 symlink target for ${rel}`,
         )
       }
       hunk = formatAddedSymlinkDiff(rel, target)
@@ -1170,8 +1207,15 @@ function collectCopyTreeFiles(rootDir: string): { realRoot: string; files: Map<s
       } else if (lst.isFile()) {
         if (lst.nlink !== 1) continue
         if (!fullPath.startsWith(realRootPrefix)) continue
-        const rel = relative(realRoot, fullPath).split(sep).join('/')
-        if (rel && !rel.startsWith('..') && !isAbsolute(rel)) {
+        const rawRel = relative(realRoot, fullPath)
+        const rel = rawRel.split(sep).join('/')
+        if (
+          rel &&
+          rel !== '.' &&
+          !isParentTraversalRelPath(rel) &&
+          !isAbsolute(rawRel) &&
+          !isAbsolute(rel)
+        ) {
           files.set(rel, { path: fullPath, executable: (lst.mode & 0o111) !== 0 })
         }
       }
@@ -1548,11 +1592,17 @@ export function prepareGeminiContext(opts: {
         }
 
         const rel = relative(realCwd, realFile)
-        if (!rel || rel === '.' || rel.startsWith('..') || isAbsolute(rel)) {
+        const normalizedRelPath = rel.split(sep).join('/')
+        if (
+          !normalizedRelPath ||
+          normalizedRelPath === '.' ||
+          isParentTraversalRelPath(normalizedRelPath) ||
+          isAbsolute(rel) ||
+          isAbsolute(normalizedRelPath)
+        ) {
           throw new Error(`GEMINI_CONTEXT_PATH_TRAVERSAL: resolved path escapes cwd: ${raw}`)
         }
 
-        const normalizedRelPath = rel.split(sep).join('/')
         if (seenRelPaths.has(normalizedRelPath)) continue
 
         if (fileEvidence.length >= MAX_CONTEXT_FILES) {

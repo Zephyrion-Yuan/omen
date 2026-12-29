@@ -3,9 +3,11 @@ import assert from 'node:assert/strict'
 import { PassThrough } from 'node:stream'
 import { setImmediate as tick } from 'node:timers/promises'
 import { AgyMux } from '../dist/adapters/agy-mux.js'
-import { initial } from '../dist/registry.js'
-import { config } from '../dist/types.js'
+import { Router, initial } from '../dist/registry.js'
+import { Store } from '../dist/storage/store.js'
+import { config, endpoint, requests } from '../dist/types.js'
 import { layout, eligible } from '../dist/pool.js'
+import { children } from '../dist/workflow.js'
 
 const job = {
   goal: 'inspect',
@@ -265,4 +267,225 @@ test('R2-09: an oversized ACP answer fails only its own lane without terminating
   assert.equal(resB.fault, undefined)
   assert.equal(resB.answer, 'healthy sibling answer')
   assert.equal(f.drains.length, 0, 'oversized lane must not drain shared ACP host')
+})
+
+test('R4-01: priced Agy ACP preserves usage on max_tokens and avoids cost_review', async (t) => {
+  const cfg = initial()
+  cfg.money = { daily: 1_000_000, perRun: 1_000_000, perTask: 1_000_000, maxUpgradeRatio: 2 }
+  cfg.repos.demo = {
+    path: '/repo',
+    sources: ['agy/m'],
+    network: true,
+    write: false,
+    web: false,
+    verify: [],
+    accountScope: 'shared',
+  }
+  cfg.sources = {
+    'agy/m': endpoint.parse({
+      engine: 'agy',
+      provider: 'agy',
+      model: 'm-high',
+      pool: 'neon',
+      caps: ['read'],
+      enabled: true,
+      tier: 3,
+      groups: ['agy'],
+      pricing: {
+        reserve: 100_000,
+        input: 1_000_000,
+        output: 2_000_000,
+        cached: 100_000,
+        version: 'v1',
+      },
+    }),
+  }
+  const db = new Store(':memory:')
+  const router = new Router(cfg)
+  const first = db.submit(requests.run.parse({ key: 'max-tok', repo: 'demo', goal: 'inspect' }), router)
+  const admitted = db.admit(
+    [{ task: first.task, work: { writer: false, path: '/repo', identity: 'tree', kind: 'reader' } }],
+    router,
+  )[0]
+  assert.ok(admitted)
+
+  const f = fixture(t)
+  const runPromise = f.mux.run(admitted, () => {})
+  await tick()
+  f.text('session1', 'partial output before token limit')
+  f.reply(f.frames('session/prompt')[0], {
+    stopReason: 'max_tokens',
+    usage: { inputTokens: 5000, outputTokens: 1000 },
+  })
+  const outcome = await runPromise
+
+  assert.equal(outcome.fault, 'task')
+  assert.match(outcome.reason ?? '', /max_tokens/)
+  assert.deepEqual(outcome.usage, { input_tokens: 5000, output_tokens: 1000 })
+
+  assert.equal(db.finish(admitted, outcome, cfg), true)
+  const usdRow = db.balances().daily.find((x) => x.k.startsWith('usd:'))
+  assert.equal(usdRow.spent, 7000)
+  assert.equal(usdRow.held, 0)
+  assert.equal(usdRow.provisional, 0)
+  assert.equal(db.balances().unsettled.length, 0)
+  assert.equal(
+    db.health().some((h) => h.fault === 'cost_review'),
+    false,
+    'metered max_tokens response must not freeze source in cost_review',
+  )
+
+  const second = db.submit(
+    requests.run.parse({ key: 'after-max-tok', repo: 'demo', goal: 'inspect next' }),
+    router,
+  )
+  const nextAdmitted = db.admit(
+    [{ task: second.task, work: { writer: false, path: '/repo', identity: 'tree', kind: 'reader' } }],
+    router,
+  )[0]
+  assert.ok(nextAdmitted, 'next task must still have an eligible Agy candidate')
+  assert.equal(nextAdmitted.source, 'agy/m')
+})
+
+test('R4-01: Agy ACP preserves usage on denied-tool, cancelled, and unsupported requests and ignores malformed usage', async (t) => {
+  const f = fixture(t)
+  const ctrl = new AbortController()
+  const deniedJob = f.mux.run({ ...job, attempt: 'denied-usage' }, () => {})
+  const cancelledJob = f.mux.run({ ...job, attempt: 'cancel-usage' }, () => {}, undefined, ctrl.signal)
+  const unsupportedJob = f.mux.run({ ...job, attempt: 'unsup-usage' }, () => {})
+  const malformedJob = f.mux.run({ ...job, attempt: 'malformed-usage' }, () => {})
+  await tick()
+
+  const [pDenied, pCancel, pUnsup, pMalformed] = f.frames('session/prompt')
+  f.send({ method: 'session/request_permission', id: 201, params: { sessionId: pDenied.params.sessionId } })
+  ctrl.abort()
+  f.send({ method: 'fs/read_text_file', id: 202, params: { sessionId: pUnsup.params.sessionId } })
+
+  f.reply(pDenied, {
+    stopReason: 'end_turn',
+    usage: { inputTokens: 1200, outputTokens: 250, cachedReadTokens: 400 },
+  })
+  f.reply(pCancel, {
+    stopReason: 'cancelled',
+    usage: { inputTokens: 800, outputTokens: 150 },
+  })
+  f.reply(pUnsup, {
+    stopReason: 'end_turn',
+    usage: { inputTokens: 600, outputTokens: 50 },
+  })
+  f.reply(pMalformed, {
+    stopReason: 'max_tokens',
+    usage: { inputTokens: -10, outputTokens: 'bad', cachedReadTokens: -1 },
+  })
+
+  const [rDenied, rCancel, rUnsup, rMalformed] = await Promise.all([
+    deniedJob,
+    cancelledJob,
+    unsupportedJob,
+    malformedJob,
+  ])
+  assert.equal(rDenied.fault, 'policy')
+  assert.equal(rDenied.deniedOps, 1)
+  assert.deepEqual(rDenied.usage, { input_tokens: 1200, output_tokens: 250, cache_read_tokens: 400 })
+
+  assert.equal(rCancel.fault, 'task')
+  assert.deepEqual(rCancel.usage, { input_tokens: 800, output_tokens: 150 })
+
+  assert.equal(rUnsup.fault, 'unsupported_tool')
+  assert.deepEqual(rUnsup.usage, { input_tokens: 600, output_tokens: 50 })
+
+  assert.equal(rMalformed.fault, 'task')
+  assert.equal(rMalformed.usage, undefined)
+})
+
+test('R4-05: Agy ACP isolates final structured answer after tool calls while preserving narration and fallback', async (t) => {
+  const f = fixture(t)
+  const events = []
+  const finalJson =
+    '{"nodes":[{"id":"inspect","role":"scout","goal":"Inspect files","access":"ro","deps":[]}]}'
+
+  const plannerRun = f.mux.run({ ...job, attempt: 'planner-clean' }, (e) => events.push(e))
+  await tick()
+  f.text('session1', 'Let me inspect the repository structure first.')
+  f.update('session1', {
+    sessionUpdate: 'tool_call',
+    toolCallId: 'read-1',
+    kind: 'read',
+    title: 'read_file',
+    status: 'in_progress',
+  })
+  f.update('session1', {
+    sessionUpdate: 'tool_call_update',
+    toolCallId: 'read-1',
+    kind: 'read',
+    status: 'completed',
+  })
+  f.update('session1', {
+    sessionUpdate: 'agent_thought_chunk',
+    content: { type: 'text', text: 'Ready to emit plan JSON' },
+  })
+  f.text('session1', '\n' + finalJson.slice(0, 20))
+  f.text('session1', finalJson.slice(20))
+  f.reply(f.frames('session/prompt')[0], {
+    stopReason: 'end_turn',
+    usage: { inputTokens: 300, outputTokens: 80 },
+  })
+  const plannerOutcome = await plannerRun
+
+  assert.equal(plannerOutcome.fault, undefined)
+  assert.equal(plannerOutcome.answer, finalJson)
+  assert.deepEqual(JSON.parse(plannerOutcome.answer), JSON.parse(finalJson))
+  const parsedNodes = children(
+    plannerOutcome.answer,
+    requests.run.parse({ key: 'plan-1', repo: 'demo', goal: 'plan work', workflow: 'plan' }),
+  )
+  assert.equal(parsedNodes.length, 1)
+  assert.equal(parsedNodes[0].id, 'inspect')
+  assert.match(plannerOutcome.transcript ?? '', /Let me inspect the repository structure first\./)
+  assert.ok(plannerOutcome.transcript?.includes(finalJson))
+  assert.deepEqual(
+    events.filter((e) => e.type === 'agy.text.delta').map((e) => e.data.delta),
+    ['Let me inspect the repository structure first.', '\n' + finalJson.slice(0, 20), finalJson.slice(20)],
+  )
+
+  // Fallback when no assistant text arrives after a tool call
+  const fallbackRun = f.mux.run({ ...job, attempt: 'fallback-empty' }, () => {})
+  await tick()
+  const pFallback = f.frames('session/prompt')[1]
+  f.text('session2', 'Checked status before running verification read.')
+  f.update('session2', {
+    sessionUpdate: 'tool_call',
+    toolCallId: 'read-2',
+    kind: 'read',
+    title: 'read_file',
+    status: 'in_progress',
+  })
+  f.update('session2', {
+    sessionUpdate: 'tool_call_update',
+    toolCallId: 'read-2',
+    kind: 'read',
+    status: 'completed',
+  })
+  f.reply(pFallback, { stopReason: 'end_turn', usage: { inputTokens: 100, outputTokens: 20 } })
+  const fallbackOutcome = await fallbackRun
+  assert.equal(fallbackOutcome.fault, undefined)
+  assert.equal(fallbackOutcome.answer, 'Checked status before running verification read.')
+
+  // Fallback when only whitespace arrives after a tool call
+  const wsFallbackRun = f.mux.run({ ...job, attempt: 'fallback-whitespace' }, () => {})
+  await tick()
+  const pWsFallback = f.frames('session/prompt')[2]
+  f.text('session3', 'Summary before final tool check.')
+  f.update('session3', {
+    sessionUpdate: 'tool_call',
+    toolCallId: 'read-3',
+    kind: 'read',
+    title: 'read_file',
+    status: 'completed',
+  })
+  f.text('session3', '   \n  ')
+  f.reply(pWsFallback, { stopReason: 'end_turn', usage: { inputTokens: 100, outputTokens: 20 } })
+  const wsFallbackOutcome = await wsFallbackRun
+  assert.equal(wsFallbackOutcome.fault, undefined)
+  assert.equal(wsFallbackOutcome.answer, 'Summary before final tool check.')
 })

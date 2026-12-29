@@ -24,7 +24,7 @@ import {
   prepareGeminiContext,
   readBoundedGeminiOutput,
 } from '../dist/gemini-context.js'
-import { lstatSync, readFileSync } from 'node:fs'
+import { lstatSync, readFileSync, readlinkSync } from 'node:fs'
 
 function sha256(content) {
   return createHash('sha256').update(content).digest('hex')
@@ -707,4 +707,302 @@ test('R2-02, R2-05 & R2-15: production frozenGit view capture, Copy mode/BOM/new
       }),
     /GEMINI_CONTEXT_DIFF_TOO_LARGE/,
   )
+})
+
+test('R4-02: frozen writer diff, copy writer diff, and context.files preserve valid filenames beginning with ".."', async (t) => {
+  // 1. Production frozen Git reader view with a force-added ignored file named "..config.ts"
+  const prodRoot = makeTempDir(t, 'omen-r402-prod-')
+  const prevState = process.env.XDG_STATE_HOME
+  process.env.XDG_STATE_HOME = join(prodRoot, 'state')
+  t.after(() => {
+    if (prevState === undefined) delete process.env.XDG_STATE_HOME
+    else process.env.XDG_STATE_HOME = prevState
+  })
+
+  const repoDir = join(prodRoot, 'repo')
+  mkdirSync(repoDir, { recursive: true })
+  initGitRepo(repoDir)
+  writeFileSync(join(repoDir, '.gitignore'), '..config.ts\n')
+  writeFileSync(join(repoDir, 'base.ts'), 'export const base = 1\n')
+  execFileSync('git', ['add', '.gitignore', 'base.ts'], { cwd: repoDir })
+  execFileSync('git', ['commit', '-q', '-m', 'base'], { cwd: repoDir })
+
+  const { allocate, checkpoint, ensureFrozenReaderViewSync } = await import('../dist/work.js')
+  const { endpoint } = await import('../dist/types.js')
+  const { privateDir, dir } = await import('../dist/paths.js')
+
+  const repoObj = {
+    path: repoDir,
+    network: true,
+    write: true,
+    web: false,
+    warmMs: 30000,
+    cacheVerification: false,
+    sources: '*',
+    accountScope: 'shared',
+    toolDirs: [],
+    deps: [],
+    verify: ['true'],
+    egressHosts: [],
+  }
+  const writerLease = allocate(repoObj, 'r402-w1', true, {
+    writerKind: 'git',
+    deps: [],
+    toolDirs: [],
+    verify: ['true'],
+    verifyKind: 'command',
+  })
+  t.after(() => rmSync(writerLease.path, { recursive: true, force: true }))
+
+  writeFileSync(join(writerLease.path, '..config.ts'), 'export const dotdot = "frozen"\n')
+  execFileSync('git', ['add', '-f', '..config.ts'], { cwd: writerLease.path })
+  privateDir(dir('r402-w1-att'))
+  const writerJob = {
+    attempt: 'r402-w1-att',
+    task: 'r402-w1',
+    run: 'r402-run',
+    epoch: 1,
+    source: 'codex/gpt-5.4-astra',
+    endpoint: endpoint.parse({
+      engine: 'codex',
+      provider: 'codex',
+      model: 'gpt-5.4-astra',
+      pool: 'astra',
+      tier: 4,
+      caps: ['read', 'code'],
+      groups: ['codex'],
+      quota: 'passive',
+      enabled: true,
+    }),
+    repo: repoObj,
+    workspace: writerLease,
+    goal: 'edit',
+    timeout: 60000,
+  }
+  const ckpt = checkpoint(writerJob)
+  const fakeJob = {
+    attempt: 'r402-att',
+    task: 'r402-task',
+    run: 'r402-run',
+    epoch: 1,
+    source: 'gemini/carbon',
+    endpoint: endpoint.parse({
+      engine: 'gemini',
+      provider: 'gemini',
+      model: 'ultra',
+      pool: 'carbon',
+      tier: 4,
+      caps: ['read', 'audit'],
+      groups: ['gemini'],
+      quota: 'passive',
+      enabled: true,
+    }),
+    repo: repoObj,
+    workspace: { kind: 'reader', path: writerLease.path, identity: writerLease.identity, writer: false },
+    goal: 'audit',
+    timeout: 60000,
+    expectedWriter: { workspace: writerLease, digest: ckpt.digest },
+  }
+  const frozen = ensureFrozenReaderViewSync(fakeJob, [])
+  try {
+    const frozenPatch = captureGeminiHostPatch({
+      repoPath: repoDir,
+      workspacePath: frozen.viewPath,
+      hasGit: true,
+      context: { files: [], includeWriterDiff: true },
+      expectedWriter: fakeJob.expectedWriter,
+      frozenGit: frozen.frozenGit,
+    })
+    assert.ok(frozenPatch && frozenPatch.bytes > 0, 'frozen writer diff must include ..config.ts')
+    assert.match(frozenPatch.diff, /diff --git a\/\.\.config\.ts b\/\.\.config\.ts/)
+    assert.match(frozenPatch.diff, /\+\+\+ b\/\.\.config\.ts/)
+    assert.match(frozenPatch.diff, /\+export const dotdot = "frozen"/)
+
+    // Verify prepareGeminiContext also accepts "..config.ts" directly
+    const prepared = prepareGeminiContext({
+      cwd: frozen.viewPath,
+      role: 'strict_auditor',
+      context: { files: ['..config.ts'] },
+    })
+    assert.deepEqual(prepared.files, ['..config.ts'])
+  } finally {
+    cleanupSealedBundleDir(frozen.viewPath)
+  }
+
+  // 2. Copy writer workspace with "..config.ts"
+  const copyParent = makeTempDir(t, 'omen-r402-copy-')
+  const baseDir = join(copyParent, 'base')
+  const workDir = join(copyParent, 'work')
+  mkdirSync(baseDir, { recursive: true })
+  mkdirSync(workDir, { recursive: true })
+  writeFileSync(join(baseDir, 'keep.ts'), 'export const keep = 1\n')
+  writeFileSync(join(workDir, 'keep.ts'), 'export const keep = 1\n')
+  writeFileSync(join(workDir, '..config.ts'), 'export const dotdot = "copy"\n')
+
+  const copyPatch = captureGeminiHostPatch({
+    repoPath: copyParent,
+    workspacePath: workDir,
+    hasGit: false,
+    context: { files: [], includeWriterDiff: true },
+    expectedWriter: {
+      workspace: {
+        kind: 'copy',
+        writer: true,
+        path: workDir,
+        identity: 'id-r402',
+        origin: copyParent,
+        originIdentity: 'oid',
+        baseline: 'b1',
+      },
+      digest: 'sha256:r402-copy',
+    },
+  })
+  assert.ok(copyPatch && copyPatch.bytes > 0, 'copy writer diff must include ..config.ts')
+  assert.match(copyPatch.diff, /diff --git a\/\.\.config\.ts b\/\.\.config\.ts/)
+  assert.match(copyPatch.diff, /\+\+\+ b\/\.\.config\.ts/)
+  assert.match(copyPatch.diff, /\+export const dotdot = "copy"/)
+})
+
+test('R4-03: added symlink patches with multiline targets apply byte-for-byte with real git apply', async (t) => {
+  const prodRoot = makeTempDir(t, 'omen-r403-prod-')
+  const prevState = process.env.XDG_STATE_HOME
+  process.env.XDG_STATE_HOME = join(prodRoot, 'state')
+  t.after(() => {
+    if (prevState === undefined) delete process.env.XDG_STATE_HOME
+    else process.env.XDG_STATE_HOME = prevState
+  })
+
+  const repoDir = join(prodRoot, 'repo')
+  mkdirSync(repoDir, { recursive: true })
+  initGitRepo(repoDir)
+  writeFileSync(join(repoDir, 'base.txt'), 'base\n')
+  execFileSync('git', ['add', 'base.txt'], { cwd: repoDir })
+  execFileSync('git', ['commit', '-q', '-m', 'base'], { cwd: repoDir })
+
+  const { allocate, checkpoint, ensureFrozenReaderViewSync } = await import('../dist/work.js')
+  const { endpoint } = await import('../dist/types.js')
+  const { privateDir, dir } = await import('../dist/paths.js')
+
+  const repoObj = {
+    path: repoDir,
+    network: true,
+    write: true,
+    web: false,
+    warmMs: 30000,
+    cacheVerification: false,
+    sources: '*',
+    accountScope: 'shared',
+    toolDirs: [],
+    deps: [],
+    verify: ['true'],
+    egressHosts: [],
+  }
+  const writerLease = allocate(repoObj, 'r403-w1', true, {
+    writerKind: 'git',
+    deps: [],
+    toolDirs: [],
+    verify: ['true'],
+    verifyKind: 'command',
+  })
+  t.after(() => rmSync(writerLease.path, { recursive: true, force: true }))
+
+  const symlinkCases = [
+    ['multi-no-nl', 'first\nsecond'],
+    ['multi-with-nl', 'first\nsecond\n'],
+    ['single-with-nl', 'base.txt\n'],
+    ['crlf-no-nl', 'first\r\nsecond'],
+    ['crlf-with-nl', 'first\r\nsecond\r\n'],
+    ['only-nl', '\n'],
+  ]
+  for (const [name, target] of symlinkCases) {
+    symlinkSync(target, join(writerLease.path, name))
+  }
+
+  privateDir(dir('r403-w1-att'))
+  const writerJob = {
+    attempt: 'r403-w1-att',
+    task: 'r403-w1',
+    run: 'r403-run',
+    epoch: 1,
+    source: 'codex/gpt-5.4-astra',
+    endpoint: endpoint.parse({
+      engine: 'codex',
+      provider: 'codex',
+      model: 'gpt-5.4-astra',
+      pool: 'astra',
+      tier: 4,
+      caps: ['read', 'code'],
+      groups: ['codex'],
+      quota: 'passive',
+      enabled: true,
+    }),
+    repo: repoObj,
+    workspace: writerLease,
+    goal: 'edit',
+    timeout: 60000,
+  }
+  const ckpt = checkpoint(writerJob)
+  const fakeJob = {
+    attempt: 'r403-att',
+    task: 'r403-task',
+    run: 'r403-run',
+    epoch: 1,
+    source: 'gemini/carbon',
+    endpoint: endpoint.parse({
+      engine: 'gemini',
+      provider: 'gemini',
+      model: 'ultra',
+      pool: 'carbon',
+      tier: 4,
+      caps: ['read', 'audit'],
+      groups: ['gemini'],
+      quota: 'passive',
+      enabled: true,
+    }),
+    repo: repoObj,
+    workspace: { kind: 'reader', path: writerLease.path, identity: writerLease.identity, writer: false },
+    goal: 'audit',
+    timeout: 60000,
+    expectedWriter: { workspace: writerLease, digest: ckpt.digest },
+  }
+  const frozen = ensureFrozenReaderViewSync(fakeJob, [])
+  try {
+    const frozenPatch = captureGeminiHostPatch({
+      repoPath: repoDir,
+      workspacePath: frozen.viewPath,
+      hasGit: true,
+      context: { files: [], includeWriterDiff: true },
+      expectedWriter: fakeJob.expectedWriter,
+      frozenGit: frozen.frozenGit,
+    })
+    assert.ok(frozenPatch && frozenPatch.bytes > 0)
+    assert.match(
+      frozenPatch.diff,
+      /diff --git a\/multi-no-nl b\/multi-no-nl\nnew file mode 120000\n--- \/dev\/null\n\+\+\+ b\/multi-no-nl\n@@ -0,0 \+1,2 @@\n\+first\n\+second\n\\ No newline at end of file\n/,
+    )
+    assert.match(
+      frozenPatch.diff,
+      /diff --git a\/multi-with-nl b\/multi-with-nl\nnew file mode 120000\n--- \/dev\/null\n\+\+\+ b\/multi-with-nl\n@@ -0,0 \+1,2 @@\n\+first\n\+second\n(?!\\ No newline at end of file)/,
+    )
+
+    // Apply the exact generated diff into a fresh git repo using real git apply
+    const freshRepo = makeTempDir(t, 'omen-r403-apply-')
+    initGitRepo(freshRepo)
+    execFileSync('git', ['apply', '--whitespace=nowarn'], {
+      cwd: freshRepo,
+      input: frozenPatch.diff,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    })
+    for (const [name, expectedTarget] of symlinkCases) {
+      assert.equal(lstatSync(join(freshRepo, name)).isSymbolicLink(), true, `${name} must be a symlink`)
+      const actualTarget = readlinkSync(join(freshRepo, name), 'utf8')
+      assert.equal(
+        actualTarget,
+        expectedTarget,
+        `symlink target for ${name} must match byte-for-byte after git apply`,
+      )
+    }
+  } finally {
+    cleanupSealedBundleDir(frozen.viewPath)
+  }
 })

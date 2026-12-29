@@ -7251,6 +7251,10 @@ export class Store {
             )
             this.exec('DELETE FROM leases WHERE holder=?', job.attempt)
             if (hadWinLease) this.releaseWindowBurstOnAttemptClose(job.attempt, winJob, cfg)
+            // R4-04: Persist current attempt session (e.g., Gemini `g_...` on `session-busy`)
+            // before cancelling, requeue, or exhaustion returns so it is never lost or left on a
+            // stale prior engine session after failover.
+            if (result.session) t.session = result.session
             if (this.isDependentAttemptStaleInTx(t, job)) {
               this.clearObsoleteReviewFields(t)
             }
