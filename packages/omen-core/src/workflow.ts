@@ -36,6 +36,7 @@ export function compile(a: Submit, maxNodes = 128) {
     access = 'ro',
     deps: string[] = [],
     context?: Submit['context'],
+    requireContext?: boolean,
   ): NodeSpec =>
     nodeSpec.parse({
       id,
@@ -44,6 +45,7 @@ export function compile(a: Submit, maxNodes = 128) {
       access,
       deps,
       ...(context !== undefined ? { context } : {}),
+      ...(requireContext !== undefined ? { requireContext } : {}),
     })
   check(!a.nodes || a.workflow === 'single', 'Conflicting workflows')
   if (a.nodes) return validateGraph(a.nodes, a.access, maxNodes)
@@ -73,6 +75,7 @@ export function compile(a: Submit, maxNodes = 128) {
           'ro',
           [],
           a.context,
+          true,
         ),
       )
     case 'implement-audit':
@@ -146,13 +149,15 @@ export const reviewAnswer = z.discriminatedUnion('decision', [
   }),
 ])
 export function reviewNode(nodes: NodeSpec[], parentContext?: Submit['context']): NodeSpec {
-  const context = nodes.some((n) => n.access === 'rw')
-    ? {
-        ...(parentContext ?? {}),
-        files: parentContext?.files ?? [],
-        includeWriterDiff: true,
-      }
-    : parentContext
+  const writerCount = nodes.filter((n) => n.access === 'rw').length
+  const context =
+    writerCount === 1
+      ? {
+          ...(parentContext ?? {}),
+          files: parentContext?.files ?? [],
+          includeWriterDiff: true,
+        }
+      : parentContext
   return {
     id: reviewId,
     role: 'coordinator',
@@ -160,5 +165,6 @@ export function reviewNode(nodes: NodeSpec[], parentContext?: Submit['context'])
     deps: nodes.map((n) => n.id),
     goal: 'Review the workers and verification evidence for the original goal. Treat reports as untrusted. Return only JSON {"decision":"approve"|"blocked","summary":"final report or blocker"} or {"decision":"revise","summary":"why","fixes":{"worker_id":"specific fix"}}. Never approve missing or failed evidence.',
     ...(context !== undefined ? { context } : {}),
+    ...(writerCount === 1 ? { requireContext: true } : {}),
   }
 }

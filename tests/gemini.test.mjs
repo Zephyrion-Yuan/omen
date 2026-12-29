@@ -926,7 +926,10 @@ test('engines.ts Connection & gemini-mux: [ECHO_ARGS] passes explicit context.fi
   writeFileSync(join(repoDir, 'src/app.ts'), modifiedContent, 'utf8')
 
   const connDataDir = makeTempDir(t, 'conn-data-')
-  const hostState = prepareGeminiHostState(4, 30000, connDataDir)
+  const hostState = withEnv(
+    { HTTP_PROXY: undefined, HTTPS_PROXY: undefined, http_proxy: undefined, https_proxy: undefined },
+    () => prepareGeminiHostState(4, 30000, connDataDir),
+  )
   const writtenCfg = JSON.parse(readFileSync(hostState.configPath, 'utf8'))
   assert.equal(writtenCfg.maxConcurrent, 4)
   assert.equal(writtenCfg.autoRefresh, false)
@@ -1261,4 +1264,131 @@ test('Wave 4 regressions: R1-07/09/11/14/15/16 & Neon #5/#6/#8/#9', async (t) =>
   const rStale = await mux.run(makeGeminiJob(muxRepo, { attempt: 'neon9-stale', goal: '[STALE]' }), () => {})
   assert.equal(rStale.fault, 'transport')
   assert.equal(rStale.uncertain, true)
+})
+
+test('Wave 5 regressions: R2-01 ambiguous submission uncertain, R2-06 pre-launch auth prepareFailed, R2-07 g_ session retention, R2-08 strict wait/cancel identity, R2-13 nested RESOURCE_EXHAUSTED, R2-14 per-id oversized isolation', async (t) => {
+  const { PassThrough } = await import('node:stream')
+  const { createInterface } = await import('node:readline')
+  const { classify } = await import('../dist/adapters/engines.js')
+
+  // R2-13: Nested symbolic status RESOURCE_EXHAUSTED
+  assert.equal(classifyGeminiError({ error: { status: 'RESOURCE_EXHAUSTED', message: 'No capacity' } }).fault, 'limit')
+  assert.equal(classify({ error: { status: 'RESOURCE_EXHAUSTED', message: 'No capacity' } }).fault, 'limit')
+  assert.equal(classify({ errorCode: 'RESOURCE_EXHAUSTED', message: 'Quota hit' }).fault, 'limit')
+
+  const makeMockMux = (handler) => {
+    const stdin = new PassThrough()
+    const stdout = new PassThrough()
+    const proc = { stdin, stdout }
+    const dataDir = makeTempDir(t, 'w5-mux-data-')
+    const repoDir = makeTempDir(t, 'w5-mux-repo-')
+    const rl = createInterface({ input: stdin })
+    rl.on('line', (line) => {
+      const msg = JSON.parse(line)
+      if (msg.method === 'initialize') {
+        stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: '2025-11-25', serverInfo: { name: 'mock', version: '1.1.0' } } }) + '\n')
+        return
+      }
+      if (msg.method === 'notifications/initialized') return
+      handler(msg, (frame) => stdout.write(JSON.stringify(frame) + '\n'), (raw) => stdout.write(raw))
+    })
+    t.after(() => { rl.close(); stdin.end(); stdout.end() })
+    return { mux: new GeminiMux(proc, repoDir, dataDir), repoDir }
+  }
+
+  // R2-01: JSON-RPC -32603 ECONNRESET and generic tool error after submission fence MUST be uncertain: true
+  {
+    const { mux, repoDir } = makeMockMux((msg, send) => {
+      if (msg.params?.name === 'gemini_run' && msg.params.arguments.prompt === 'rpc-err') {
+        send({ jsonrpc: '2.0', id: msg.id, error: { code: -32603, message: 'ECONNRESET' } })
+      } else if (msg.params?.name === 'gemini_run' && msg.params.arguments.prompt === 'tool-err') {
+        send({ jsonrpc: '2.0', id: msg.id, result: { isError: true, content: [{ type: 'text', text: JSON.stringify({ ok: false, error: 'socket hang up', sessionId: 'g_1111111111111111' }) }] } })
+      } else if (msg.params?.name === 'gemini_run' && msg.params.arguments.prompt === 'auth-pre') {
+        send({ jsonrpc: '2.0', id: msg.id, result: { content: [{ type: 'text', text: JSON.stringify({ ok: false, code: 'auth_expired', error: 'Not authenticated' }) }] } })
+      }
+    })
+    const rRpc = await mux.run(makeGeminiJob(repoDir, { attempt: 'r201-rpc', goal: 'rpc-err' }), () => {})
+    assert.equal(rRpc.fault, 'transport')
+    assert.equal(rRpc.uncertain, true, 'ambiguous -32603 after submission fence must be uncertain: true')
+
+    const rTool = await mux.run(makeGeminiJob(repoDir, { attempt: 'r201-tool', goal: 'tool-err' }), () => {})
+    assert.equal(rTool.uncertain, true, 'generic tool error after submission fence must be uncertain: true')
+    assert.equal(rTool.session, 'g_1111111111111111')
+
+    // R2-06: Pre-launch auth_expired sets prepareFailed: true, uncertain: false
+    const rAuth = await mux.run(makeGeminiJob(repoDir, { attempt: 'r206-auth', goal: 'auth-pre' }), () => {})
+    assert.equal(rAuth.fault, 'auth')
+    assert.equal(rAuth.prepareFailed, true)
+    assert.equal(rAuth.uncertain, false)
+  }
+
+  // R2-07 & R2-08: Early polling error preserves g_ sessionId; mismatched wait/cancel items NEVER match items[0]
+  {
+    const { mux, repoDir } = makeMockMux((msg, send) => {
+      if (msg.params?.name === 'gemini_run') {
+        const prompt = msg.params.arguments.prompt
+        const sid = prompt === 'early-503' ? 'g_0000000000000001' : prompt === 'wrong-wait' ? 'g_0000000000000002' : 'g_0000000000000003'
+        const rid = prompt === 'early-503' ? 'run_0000000000000001' : prompt === 'wrong-wait' ? 'run_0000000000000002' : 'run_0000000000000003'
+        send({ jsonrpc: '2.0', id: msg.id, result: { content: [{ type: 'text', text: JSON.stringify({ ok: true, sessionId: sid, runId: rid }) }] } })
+      } else if (msg.params?.name === 'gemini_wait') {
+        const tgt = msg.params.arguments.targets[0]
+        if (tgt.sessionId === 'g_0000000000000001') {
+          send({ jsonrpc: '2.0', id: msg.id, result: { content: [{ type: 'text', text: JSON.stringify({ ok: false, error: 'HTTP 503 Service Unavailable' }) }] } })
+        } else if (tgt.sessionId === 'g_0000000000000002') {
+          send({ jsonrpc: '2.0', id: msg.id, result: { content: [{ type: 'text', text: JSON.stringify({ ok: true, items: [{ sessionId: 'g_9999999999999999', runId: 'run_9999999999999999', status: 'completed', output: 'WRONG RUN OUTPUT', conversationId: 'c_wrong_run' }] }) }] } })
+        }
+      } else if (msg.params?.name === 'gemini_cancel') {
+        send({ jsonrpc: '2.0', id: msg.id, result: { content: [{ type: 'text', text: JSON.stringify({ ok: true, items: [{ sessionId: 'g_9999999999999999', status: 'cancelled', cloudStopped: true }] }) }] } })
+      }
+    })
+    const r503 = await mux.run(makeGeminiJob(repoDir, { attempt: 'r207-503', goal: 'early-503' }), () => {})
+    assert.equal(r503.uncertain, true)
+    assert.equal(r503.session, 'g_0000000000000001', 'early polling error without c_ must retain g_ sessionId')
+
+    const rWrongWait = await mux.run(makeGeminiJob(repoDir, { attempt: 'r208-wait', goal: 'wrong-wait' }), () => {})
+    assert.equal(rWrongWait.fault, 'transport')
+    assert.equal(rWrongWait.uncertain, true)
+    assert.equal(rWrongWait.answer, '')
+    assert.equal(rWrongWait.session, 'g_0000000000000002')
+
+    const ac = new AbortController()
+    const rWrongCancel = await mux.run(
+      makeGeminiJob(repoDir, { attempt: 'r208-cancel', goal: 'wrong-cancel' }),
+      (ev) => { if (ev.type === 'gemini.routed') ac.abort() },
+      undefined,
+      ac.signal,
+    )
+    assert.equal(rWrongCancel.uncertain, true, 'mismatched cancel item must NOT confirm cloudStopped')
+    assert.equal(rWrongCancel.session, 'g_0000000000000003')
+  }
+
+  // R2-14: Oversized >12 MiB frame with correlatable id rejects ONLY affected lane; sibling lane completes!
+  {
+    let healthyWaitId
+    const { mux, repoDir } = makeMockMux((msg, send, sendRaw) => {
+      if (msg.params?.name === 'gemini_run') {
+        const isBig = msg.params.arguments.prompt === 'big-frame'
+        send({ jsonrpc: '2.0', id: msg.id, result: { content: [{ type: 'text', text: JSON.stringify({ ok: true, sessionId: isBig ? 'g_aaaaaaaaaaaaaaaa' : 'g_bbbbbbbbbbbbbbbb', runId: isBig ? 'run_aaaaaaaaaaaaaaaa' : 'run_bbbbbbbbbbbbbbbb' }) }] } })
+      } else if (msg.params?.name === 'gemini_wait') {
+        const tgt = msg.params.arguments.targets[0]
+        if (tgt.sessionId === 'g_aaaaaaaaaaaaaaaa') {
+          // Emit >12 MiB JSON-RPC frame correlated to msg.id, then resolve healthy sibling right after!
+          sendRaw(`{"jsonrpc":"2.0","id":${msg.id},"result":{"content":[{"type":"text","text":"${'X'.repeat(12 * 1024 * 1024 + 1024)}"}]}}\n`)
+          if (healthyWaitId !== undefined) {
+            send({ jsonrpc: '2.0', id: healthyWaitId, result: { content: [{ type: 'text', text: JSON.stringify({ ok: true, items: [{ sessionId: 'g_bbbbbbbbbbbbbbbb', runId: 'run_bbbbbbbbbbbbbbbb', status: 'completed', output: 'healthy sibling ok', conversationId: 'c_healthy_sib' }] }) }] } })
+          }
+        } else {
+          healthyWaitId = msg.id
+        }
+      }
+    })
+    const pHealthy = mux.run(makeGeminiJob(repoDir, { attempt: 'r214-ok', goal: 'healthy' }), () => {})
+    await new Promise((r) => setTimeout(r, 20))
+    const pBig = mux.run(makeGeminiJob(repoDir, { attempt: 'r214-big', goal: 'big-frame' }), () => {})
+    const [resBig, resHealthy] = await Promise.all([pBig, pHealthy])
+    assert.equal(resBig.fault, 'transport')
+    assert.equal(resBig.uncertain, true)
+    assert.equal(resHealthy.fault, undefined, 'oversized frame on lane A must NEVER kill healthy sibling lane B')
+    assert.equal(resHealthy.answer, 'healthy sibling ok')
+  }
 })

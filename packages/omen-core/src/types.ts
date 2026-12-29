@@ -258,6 +258,7 @@ export const nodeSpec = z.strictObject({
   deps: z.array(name).max(256).default([]),
   verify: z.string().max(500).optional(),
   context: contextSpec.optional(),
+  requireContext: z.boolean().optional(),
 })
 export type NodeSpec = z.infer<typeof nodeSpec>
 const key = z.string().min(1).max(180)
@@ -692,6 +693,7 @@ export type Job = {
   goal: string
   role?: string
   context?: ContextSpec
+  requireContext?: boolean
   preparedDiffPath?: string
   preparedDiffSha256?: string
   preparedDiffSource?: string

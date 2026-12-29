@@ -40,13 +40,11 @@ import { SharedBox } from './shared-box.js'
 import type { Job, Outcome } from './types.js'
 
 function enforceGeminiContextEvidence(j: Job, out: Outcome): Outcome {
-  if (
-    j.workspace.writer ||
-    j.endpoint.engine !== 'gemini' ||
-    out.fault ||
-    (Boolean(j.session) && !j.expectedWriter) ||
-    !(isCodeReviewRole(j.role) || Boolean(j.expectedWriter))
-  ) {
+  const needsContext =
+    (isCodeReviewRole(j.role) && !j.session) ||
+    Boolean(j.requireContext) ||
+    Boolean(j.expectedWriter)
+  if (j.workspace.writer || j.endpoint.engine !== 'gemini' || out.fault || !needsContext) {
     return out
   }
   const ev = out.contextEvidence
@@ -442,6 +440,7 @@ async function accept(a: string) {
             hasGit: j.workspace.kind === 'git' || existsSync(join(j.repo.path, '.git')),
             context: j.context,
             expectedWriter: j.expectedWriter,
+            frozenGit: j.readerView?.frozenGit,
           })
           if (captured) {
             const hostInputsDir = privateDir(join(dir(j.hostId || j.attempt), 'gemini-inputs'))

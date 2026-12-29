@@ -8,6 +8,8 @@ import { createServer } from 'node:net'
 import { once } from 'node:events'
 const tmp = mkdtempSync(join(tmpdir(), 'omen-native-'))
 after(() => rmSync(tmp, { recursive: true, force: true }))
+process.env.HOME = join(tmp, 'home')
+mkdirSync(process.env.HOME, { recursive: true })
 process.env.XDG_STATE_HOME = join(tmp, 'state')
 process.env.XDG_CONFIG_HOME = join(tmp, 'config')
 delete process.env.OMEN_SOCKET

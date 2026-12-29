@@ -197,12 +197,27 @@ test('P0-01: submit, candidates, writer failover, and coordinator plan enforce g
 
 test('Store constructs Job with role and explicit context (files, gitDiff, includeWriterDiff) and preserves plan child context', (t) => {
   const { cfg, router, db, makeSpec } = makeEnv(t)
-  const explicitContext = { files: ['README.md', 'src/index.ts'], gitDiff: { mode: 'ref', ref: 'HEAD~1' }, includeWriterDiff: true }
+  const explicitContext = { files: ['README.md', 'src/index.ts'], gitDiff: { mode: 'ref', ref: 'HEAD~1' }, includeWriterDiff: false }
   const sub = db.submit(makeSpec({ role: 'strict_auditor', model: 'gemini/carbon', access: 'ro', context: explicitContext }), router)
   const [job] = db.admit([{ task: sub.task, work: roLease }], router)
   assert.ok(job)
   assert.equal(job.role, 'strict_auditor')
   assert.deepEqual(job.context, explicitContext)
+
+  // R2-04: Standalone includeWriterDiff: true without a bindable rw writer dependency fails closed.
+  assert.throws(
+    () =>
+      db.submit(
+        makeSpec({
+          role: 'strict_auditor',
+          model: 'gemini/carbon',
+          access: 'ro',
+          context: { files: [], includeWriterDiff: true },
+        }),
+        router,
+      ),
+    /GEMINI_CONTEXT_WRITER_REQUIRED/,
+  )
 
   const planSub = db.submit(makeSpec({ workflow: 'plan', access: 'ro', model: 'gemini/carbon', goal: 'plan read-only review' }), router)
   const [plannerJob] = db.admit([{ task: planSub.task, work: roLease }], router)
@@ -363,6 +378,79 @@ test('R1-02 & R1-13: workflow context propagation, reviewNode writer diff, conte
   const vSub = envCustom.db.submit(envCustom.makeSpec({ role: 'vision_role', access: 'ro', goal: 'inspect image' }), envCustom.router)
   const vCands = envCustom.db.candidates(envCustom.db.task(vSub.task), envCustom.router)
   assert.deepEqual(vCands.keys, ['codex/gpt-5.4-astra'])
+})
+
+test('R2-03, R2-04, R2-06, R2-07, R2-10 & R2-11: review4/multi-writer context gating, pre-launch auth refund+cool, inactive session, backpressure tries & direct admit delay', (t) => {
+  const { cfg, router, db, makeSpec } = makeEnv(t, {
+    mutate: (c) => {
+      c.money = { daily: 100000, perRun: 50000, perTask: 10000, maxUpgradeRatio: 2 }
+      c.sources['gemini/carbon'].pricing = { reserve: 250, input: 100, output: 100, version: 'v1' }
+      c.roles.scout.chain = ['carbon', 'astra']
+    },
+  })
+
+  // R2-03: review4 without context excludes Gemini on ALL 4 nodes (including correctness scout!)
+  const rev4NoCtx = db.submit(makeSpec({ workflow: 'review4', access: 'ro', goal: 'review repo' }), router)
+  for (const tk of db.all(rev4NoCtx.run)) {
+    assert.equal(tk.node.requireContext, true)
+    assert.equal(db.candidates(tk, router).keys.some((k) => k.startsWith('gemini/')), false, `node ${tk.node.id} must exclude gemini without context`)
+  }
+
+  // R2-03: Contextless scout depending on a writer cannot route to Gemini
+  const writerDepDag = db.submit(
+    makeSpec({
+      access: 'rw',
+      nodes: [
+        { id: 'w1', role: 'core_coder', access: 'rw', model: 'codex/gpt-5.4-astra', goal: 'edit' },
+        { id: 's1', role: 'scout', access: 'ro', deps: ['w1'], goal: 'inspect writer' },
+      ],
+    }),
+    router,
+  )
+  const s1Task = db.all(writerDepDag.run).find((tk) => tk.node.id === 's1')
+  assert.equal(db.candidates(s1Task, router).keys.some((k) => k.startsWith('gemini/')), false)
+
+  // R2-04: Multi-writer plan reviewNode does NOT inject unbindable includeWriterDiff: true
+  const multiRwReview = reviewNode([
+    { id: 'w1', role: 'core_coder', access: 'rw', goal: 'edit 1', deps: [] },
+    { id: 'w2', role: 'core_coder', access: 'rw', goal: 'edit 2', deps: [] },
+  ])
+  assert.equal(multiRwReview.context?.includeWriterDiff, undefined)
+
+  // R2-06: Pre-launch Gemini auth_expired (prepareFailed: true, fault: 'auth') refunds priced reserve, cools account, and re-queues for failover
+  const authSub = db.submit(makeSpec({ role: 'scout', access: 'ro', goal: 'reason about algorithm' }), router)
+  const [authJob] = db.admit([{ task: authSub.task, work: roLease }], router)
+  assert.equal(authJob.source, 'gemini/carbon')
+  db.finish(authJob, { answer: '', fault: 'auth', prepareFailed: true, uncertain: false, reason: 'Gemini auth expired' }, cfg)
+  assert.equal(db.task(authSub.task).phase, 'queued')
+  assert.equal(db.row("SELECT coalesce(sum(spent),0) AS s FROM funds WHERE k LIKE 'usd:%'").s, 0)
+  assert.equal(db.row("SELECT coalesce(sum(provisional),0) AS p FROM funds WHERE k LIKE 'usd:%'").p, 0)
+  assert.equal(db.health().some((h) => h.fault === 'cost_review'), false)
+  assert.equal(db.health().some((h) => h.fault === 'auth'), true)
+  const [failoverJob] = db.admit([{ task: authSub.task, work: roLease }], router)
+  assert.equal(failoverJob.source, 'codex/gpt-5.4-astra')
+  db.finish(failoverJob, { answer: 'done', verified: true }, cfg)
+
+  // R2-10 & R2-11: localBackpressure restores tries on cancelling/inactive AND direct Store.admit enforces preClaimNotBefore
+  const envBp = makeEnv(t)
+  const bpSub = envBp.db.submit(envBp.makeSpec({ role: 'scout', model: 'gemini/carbon', access: 'ro' }), envBp.router)
+  const [bpJob] = envBp.db.admit([{ task: bpSub.task, work: roLease }], envBp.router)
+  envBp.db.finish(bpJob, { answer: '', fault: 'transport', localBackpressure: true, delay: 5000, uncertain: false, reason: 'capacity-full' }, envBp.cfg)
+  assert.equal(envBp.db.admit([{ task: bpSub.task, work: roLease }], envBp.router).length, 0, 'direct Store.admit must respect preClaimNotBefore')
+
+  const cancelBp = envBp.db.submit(envBp.makeSpec({ role: 'scout', model: 'gemini/carbon', access: 'ro' }), envBp.router)
+  const [cancelBpJob] = envBp.db.admit([{ task: cancelBp.task, work: roLease }], envBp.router)
+  envBp.db.exec("UPDATE tasks SET phase='cancelling', data=json_set(data,'$.phase','cancelling') WHERE id=?", cancelBp.task)
+  envBp.db.finish(cancelBpJob, { answer: '', fault: 'transport', localBackpressure: true, uncertain: false, reason: 'capacity-full' }, envBp.cfg)
+  assert.equal(envBp.db.task(cancelBp.task).tries, 0, 'cancelling localBackpressure must restore tries')
+
+  // R2-07 & R2-10: settleInactiveAttempt preserves session and restores tries on localBackpressure
+  const inactSub = envBp.db.submit(envBp.makeSpec({ role: 'scout', model: 'gemini/carbon', access: 'ro' }), envBp.router)
+  const [inactJob] = envBp.db.admit([{ task: inactSub.task, work: roLease }], envBp.router)
+  envBp.db.exec("UPDATE tasks SET phase='cancelled', data=json_set(data,'$.phase','cancelled') WHERE id=?", inactSub.task)
+  envBp.db.settleInactiveAttempt(inactJob, { answer: '', fault: 'transport', localBackpressure: true, uncertain: false, session: 'g_0000000000000001' }, envBp.cfg)
+  assert.equal(envBp.db.task(inactSub.task).tries, 0)
+  assert.equal(envBp.db.task(inactSub.task).session, 'g_0000000000000001')
 })
 
 test('P1-03: 100-way gemini reader scheduling packs across 13 hosts and releases 100% of reservations, and assessReaderPlacement uses geminiSessionMiB', (t) => {

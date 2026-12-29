@@ -259,12 +259,72 @@ const finished = ['succeeded', 'failed', 'cancelled', 'accepted', 'blocked', 're
 const good = (t: Task) => ['accepted', 'succeeded'].includes(t.phase)
 const active = (t: Task) => ['preparing', 'running', 'cancelling'].includes(t.phase)
 const today = () => new Date().toISOString().slice(0, 10)
-function nodeHasGeminiContext(node: NodeSpec, _nodes: NodeSpec[], isResume: boolean): boolean {
-  if (isResume) return true
-  const ctx = node.context
-  return Boolean(
-    ctx && ((ctx.files?.length ?? 0) > 0 || Boolean(ctx.gitDiff) || Boolean(ctx.includeWriterDiff)),
+function nodeWriterDeps(node: NodeSpec, allNodes: NodeSpec[]): NodeSpec[] {
+  if (!node.deps.length) return []
+  const depSet = new Set(node.deps)
+  return allNodes.filter((n) => depSet.has(n.id) && n.access === 'rw')
+}
+function nodeHasBindableWriter(node: NodeSpec, allNodes: NodeSpec[]): boolean {
+  return nodeWriterDeps(node, allNodes).length === 1
+}
+function nodeRequiresGeminiContext(
+  node: NodeSpec,
+  allNodes: NodeSpec[],
+  isResume: boolean,
+): boolean {
+  return (
+    (isCodeReviewRole(node.role) && !isResume) ||
+    Boolean(node.requireContext) ||
+    (node.access === 'ro' && nodeHasBindableWriter(node, allNodes) && !isResume)
   )
+}
+function nodeHasGeminiContext(node: NodeSpec, allNodes: NodeSpec[], isResume: boolean): boolean {
+  const ctx = node.context
+  const hasFilesOrGit = Boolean(ctx && ((ctx.files?.length ?? 0) > 0 || Boolean(ctx.gitDiff)))
+  const hasValidWriterDiff = Boolean(
+    ctx?.includeWriterDiff && nodeHasBindableWriter(node, allNodes) && !isResume,
+  )
+  return hasFilesOrGit || hasValidWriterDiff
+}
+function validateNodeGeminiCandidates(
+  node: NodeSpec,
+  allNodes: NodeSpec[],
+  isResume: boolean,
+  rawCandidates: string[],
+  sources: Config['sources'],
+  model?: string,
+): string[] {
+  const unbindableWriterDiff = Boolean(
+    node.context?.includeWriterDiff && (!nodeHasBindableWriter(node, allNodes) || isResume),
+  )
+  if (unbindableWriterDiff) {
+    const nonGemini = rawCandidates.filter((k) => sources[k]?.engine !== 'gemini')
+    const pinnedGemini = Boolean(
+      model && Object.hasOwn(sources, model) && sources[model]?.engine === 'gemini',
+    )
+    if (
+      (rawCandidates.length > 0 && nonGemini.length === 0) ||
+      (pinnedGemini && rawCandidates.length > 0)
+    ) {
+      throw new Error(
+        'GEMINI_CONTEXT_WRITER_REQUIRED: context.includeWriterDiff requires exactly one rw writer dependency',
+      )
+    }
+    return nonGemini
+  }
+  const needsGeminiContext =
+    nodeRequiresGeminiContext(node, allNodes, isResume) &&
+    !nodeHasGeminiContext(node, allNodes, isResume)
+  if (needsGeminiContext) {
+    const nonGemini = rawCandidates.filter((k) => sources[k]?.engine !== 'gemini')
+    if (rawCandidates.length > 0 && nonGemini.length === 0) {
+      throw new Error(
+        `GEMINI_CONTEXT_REQUIRED: role "${node.role}" on node "${node.id}" cannot route to Gemini without context.files, context.gitDiff, or context.includeWriterDiff`,
+      )
+    }
+    return nonGemini
+  }
+  return rawCandidates
 }
 export class CasStatMutatedError extends Error {
   constructor(message: string) {
@@ -4480,16 +4540,14 @@ export class Store {
             undefined,
             n.access,
           )
-          const needsGeminiContext =
-            isCodeReviewRole(n.role) && !nodeHasGeminiContext(n, nodes, Boolean(spec.resume))
-          const validCandidates = needsGeminiContext
-            ? rawCandidates.filter((k) => router.cfg.sources[k]?.engine !== 'gemini')
-            : rawCandidates
-          if (needsGeminiContext && rawCandidates.length > 0 && validCandidates.length === 0) {
-            throw new Error(
-              `GEMINI_CONTEXT_REQUIRED: role "${n.role}" on node "${n.id}" cannot route to Gemini without context.files, context.gitDiff, or context.includeWriterDiff`,
-            )
-          }
+          const validCandidates = validateNodeGeminiCandidates(
+            n,
+            nodes,
+            Boolean(spec.resume),
+            rawCandidates,
+            router.cfg.sources,
+            model,
+          )
           check(
             validCandidates.length,
             explainIncompatibility(router.cfg, spec, n.role, model, n.access) ||
@@ -5084,11 +5142,17 @@ export class Store {
       t.pinned,
       t.node.access,
     )
-    if (
-      isCodeReviewRole(t.node.role) &&
-      !nodeHasGeminiContext(t.node, [], Boolean(t.spec.resume))
-    ) {
-      keys = keys.filter((k) => router.cfg.sources[k]?.engine !== 'gemini')
+    if (keys.some((k) => router.cfg.sources[k]?.engine === 'gemini')) {
+      const isResume = Boolean(t.spec.resume)
+      const runNodes = t.node.deps.length ? this.all(t.run).map((tk) => tk.node) : [t.node]
+      if (
+        (t.node.context?.includeWriterDiff &&
+          (!nodeHasBindableWriter(t.node, runNodes) || isResume)) ||
+        (nodeRequiresGeminiContext(t.node, runNodes, isResume) &&
+          !nodeHasGeminiContext(t.node, runNodes, isResume))
+      ) {
+        keys = keys.filter((k) => router.cfg.sources[k]?.engine !== 'gemini')
+      }
     }
     if (t.pinIdentity)
       keys = keys.filter(
@@ -5855,12 +5919,14 @@ export class Store {
         }
         entry.seeds.add(t.node.id)
       }
+      const admitNow = Date.now()
       const result: Job[] = []
       for (const item of batch) {
         if (result.length >= limit) break
         const t = this.taskWithSpec(item.task, txSpecCache)
         if (
           !['queued', 'waiting'].includes(t.phase) ||
+          (t.preClaimNotBefore ?? 0) > admitNow ||
           this.row('SELECT paused FROM runs WHERE id=?', t.run).paused
         )
           continue
@@ -6384,6 +6450,7 @@ export class Store {
               goal,
               role: t.node.role,
               ...(t.node.context ? { context: t.node.context } : {}),
+              ...(t.node.requireContext ? { requireContext: true } : {}),
               timeout: cfg.timeoutMs,
               expected: t.expected,
               ...(unlaunchedBaseline ? { unlaunchedBaseline: true } : {}),
@@ -7076,10 +7143,10 @@ export class Store {
               const jobCheck = this.inspectOutstandingResumeJob(t, job, { checkArchive: false })
               if (!jobCheck.ok) this.restoreRoutingStateFromHistoryInTx(t, [])
             }
-            // ACP may reject a session before prompt submission. Keep the refund
+            // ACP/Gemini may reject auth before prompt submission. Keep the refund
             // above, but cool the account and allow normal routing to another source.
             if (
-              job.endpoint.engine === 'agy' &&
+              (job.endpoint.engine === 'agy' || job.endpoint.engine === 'gemini') &&
               !job.workspace.writer &&
               job.repo.network &&
               result.fault === 'auth' &&
@@ -7087,7 +7154,13 @@ export class Store {
             ) {
               this.cool(job, result)
               if (!t.spec.resume && t.tries < cfg.maxAttempts) {
-                this.persist(t, 'queued', 'Agy authentication required before prompt')
+                this.persist(
+                  t,
+                  'queued',
+                  job.endpoint.engine === 'gemini'
+                    ? 'Gemini authentication required before launch'
+                    : 'Agy authentication required before prompt',
+                )
                 return true
               }
             }
@@ -7181,12 +7254,12 @@ export class Store {
             if (this.isDependentAttemptStaleInTx(t, job)) {
               this.clearObsoleteReviewFields(t)
             }
+            t.tries = Math.max(0, t.tries - 1)
             if (t.phase === 'cancelling') {
               this.release(t)
               this.persist(t, 'cancelled')
               return true
             }
-            t.tries = Math.max(0, t.tries - 1)
             t.preClaimRetries = (t.preClaimRetries ?? 0) + 1
             t.preClaimNotBefore =
               Date.now() +
@@ -7393,17 +7466,14 @@ export class Store {
                   undefined,
                   n.access,
                 )
-                const needsGeminiContext =
-                  isCodeReviewRole(n.role) &&
-                  !nodeHasGeminiContext(n, nodes, Boolean(t.spec.resume))
-                const validCandidates = needsGeminiContext
-                  ? rawCandidates.filter((k) => cfg.sources[k]?.engine !== 'gemini')
-                  : rawCandidates
-                if (needsGeminiContext && rawCandidates.length > 0 && validCandidates.length === 0) {
-                  throw new Error(
-                    `GEMINI_CONTEXT_REQUIRED: role "${n.role}" on node "${n.id}" cannot route to Gemini without context.files, context.gitDiff, or context.includeWriterDiff`,
-                  )
-                }
+                const validCandidates = validateNodeGeminiCandidates(
+                  n,
+                  nodes,
+                  Boolean(t.spec.resume),
+                  rawCandidates,
+                  cfg.sources,
+                  model,
+                )
                 check(
                   validCandidates.length,
                   explainIncompatibility(cfg, t.spec, n.role, model, n.access) ||
@@ -7432,7 +7502,8 @@ export class Store {
               this.persist(
                 t,
                 'blocked',
-                msg.includes('GEMINI_CONTEXT_REQUIRED')
+                msg.includes('GEMINI_CONTEXT_REQUIRED') ||
+                  msg.includes('GEMINI_CONTEXT_WRITER_REQUIRED')
                   ? msg
                   : 'Invalid or unauthorized delegation',
               )
@@ -7641,6 +7712,9 @@ export class Store {
         )
         this.exec('DELETE FROM leases WHERE holder=?', job.attempt)
         if (hadWinLease) this.releaseWindowBurstOnAttemptClose(job.attempt, winJob, cfg)
+        if (isLocalBackpressure) {
+          t.tries = Math.max(0, t.tries - 1)
+        }
       } else {
         this.settle(job, result)
         this.exec('DELETE FROM leases WHERE holder=?', job.attempt)
@@ -7666,6 +7740,7 @@ export class Store {
           }
         }
       }
+      if (!t.session && result.session) t.session = result.session
       // R52 P1-04: Share baseline-drift reconciliation classification between active `finish()`
       // and inactive `settleInactiveAttempt()` so blocked/cancelled writers preserve `t.work` and
       // workspace/origin leases in `reconcile` on `COPY_BASELINE_*` / `WRITER_GIT_STATE_CHANGED`!

@@ -17,12 +17,14 @@ import { join, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
 import {
   captureGeminiHostPatch,
+  cleanupSealedBundleDir,
   isCodeReviewRole,
+  MAX_DIFF_BYTES,
   MAX_GEMINI_OUTPUT_BYTES,
   prepareGeminiContext,
   readBoundedGeminiOutput,
 } from '../dist/gemini-context.js'
-import { readFileSync } from 'node:fs'
+import { lstatSync, readFileSync } from 'node:fs'
 
 function sha256(content) {
   return createHash('sha256').update(content).digest('hex')
@@ -542,9 +544,11 @@ test('R1-03, R1-04, R1-05 & Neon #10: staged/working Git patch, Git untracked + 
   assert.match(copyPatch.diff, /-old/)
   assert.match(copyPatch.diff, /\+new/)
 
-  // R1-05: Immutable per-attempt bundle resists post-preparation source mutation (zero TOCTOU)
+  // R1-05 & R2-12: Immutable per-attempt bundle is exclusively created, sealed read-only (0o500/0o400),
+  // resists post-preparation source mutation (zero TOCTOU), and cleans up via cleanupSealedBundleDir
   const srcDir = makeTempDir(t, 'omen-r105-src-')
-  const bundleDir = join(makeTempDir(t, 'omen-r105-bundle-'), 'attempt-1')
+  const bundleParent = makeTempDir(t, 'omen-r105-bundle-')
+  const bundleDir = join(bundleParent, 'attempt-1')
   writeFileSync(join(srcDir, 'secret.ts'), 'const version = 1\n')
   const prepared = prepareGeminiContext({
     cwd: srcDir,
@@ -552,13 +556,148 @@ test('R1-03, R1-04, R1-05 & Neon #10: staged/working Git patch, Git untracked + 
     bundleDir,
     context: { files: ['secret.ts'], includeWriterDiff: false },
   })
+  t.after(() => cleanupSealedBundleDir(bundleDir))
+  assert.equal(lstatSync(prepared.bundleDir).mode & 0o777, 0o500, 'bundleDir must be sealed 0o500')
+  assert.equal(lstatSync(join(prepared.bundleDir, 'secret.ts')).mode & 0o777, 0o400, 'bundled file must be sealed 0o400')
+  assert.throws(
+    () =>
+      prepareGeminiContext({
+        cwd: srcDir,
+        role: 'strict_auditor',
+        bundleDir,
+        context: { files: ['secret.ts'], includeWriterDiff: false },
+      }),
+    /EEXIST|already exists|GEMINI_CONTEXT/i,
+  )
   writeFileSync(join(srcDir, 'secret.ts'), 'const version = 999 // MUTATED AFTER PREP\n')
   const bundledContent = readFileSync(join(prepared.bundleDir, 'secret.ts'), 'utf8')
   assert.equal(bundledContent, 'const version = 1\n')
   assert.equal(sha256(bundledContent), prepared.evidence.files[0].sha256)
+  cleanupSealedBundleDir(prepared.bundleDir)
 
   // Neon #10: Resuming strict_auditor without expectedWriter does not require re-uploading context
   const resumed = prepareGeminiContext({ cwd: srcDir, role: 'strict_auditor', resuming: true })
   assert.equal(resumed.evidence.files.length, 0)
   assert.equal(MAX_GEMINI_OUTPUT_BYTES, 4 * 1024 * 1024)
+  assert.equal(MAX_DIFF_BYTES, 16 * 1024 * 1024)
+})
+
+test('R2-02, R2-05 & R2-15: production frozenGit view capture, Copy mode/BOM/newline diffs, and 16 MiB diff cap', async (t) => {
+  // R2-02: Real production frozen Git reader view (0-byte .git placeholder + frozenGit metadata)
+  const prodRoot = makeTempDir(t, 'omen-r202-prod-')
+  const prevState = process.env.XDG_STATE_HOME
+  process.env.XDG_STATE_HOME = join(prodRoot, 'state')
+  t.after(() => {
+    if (prevState === undefined) delete process.env.XDG_STATE_HOME
+    else process.env.XDG_STATE_HOME = prevState
+  })
+  const repoDir = join(prodRoot, 'repo')
+  mkdirSync(repoDir, { recursive: true })
+  initGitRepo(repoDir)
+  writeFileSync(join(repoDir, 'tracked.ts'), 'export const a = 1\n')
+  execFileSync('git', ['add', 'tracked.ts'], { cwd: repoDir })
+  execFileSync('git', ['commit', '-q', '-m', 'base'], { cwd: repoDir })
+  const baseCommit = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repoDir, encoding: 'utf8' }).trim()
+  const { allocate, checkpoint, ensureFrozenReaderViewSync } = await import('../dist/work.js')
+  const { endpoint } = await import('../dist/types.js')
+  const { privateDir, dir } = await import('../dist/paths.js')
+  const repoObj = { path: repoDir, network: true, write: true, web: false, warmMs: 30000, cacheVerification: false, sources: '*', accountScope: 'shared', toolDirs: [], deps: [], verify: ['true'], egressHosts: [] }
+  const writerLease = allocate(repoObj, 'r202-w1', true, { writerKind: 'git', deps: [], toolDirs: [], verify: ['true'], verifyKind: 'command' })
+  t.after(() => rmSync(writerLease.path, { recursive: true, force: true }))
+  writeFileSync(join(writerLease.path, 'tracked.ts'), 'export const a = 2\n')
+  writeFileSync(join(writerLease.path, 'untracked-new.ts'), 'export const b = 99\n')
+  privateDir(dir('r202-w1-att'))
+  const writerJob = {
+    attempt: 'r202-w1-att',
+    task: 'r202-w1',
+    run: 'r202-run',
+    epoch: 1,
+    source: 'codex/gpt-5.4-astra',
+    endpoint: endpoint.parse({ engine: 'codex', provider: 'codex', model: 'gpt-5.4-astra', pool: 'astra', tier: 4, caps: ['read', 'code'], groups: ['codex'], quota: 'passive', enabled: true }),
+    repo: repoObj,
+    workspace: writerLease,
+    goal: 'edit',
+    timeout: 60000,
+  }
+  const ckpt = checkpoint(writerJob)
+  const fakeJob = {
+    attempt: 'r202-att',
+    task: 'r202-task',
+    run: 'r202-run',
+    epoch: 1,
+    source: 'gemini/carbon',
+    endpoint: endpoint.parse({ engine: 'gemini', provider: 'gemini', model: 'ultra', pool: 'carbon', tier: 4, caps: ['read', 'audit'], groups: ['gemini'], quota: 'passive', enabled: true }),
+    repo: repoObj,
+    workspace: { kind: 'reader', path: writerLease.path, identity: writerLease.identity, writer: false },
+    goal: 'audit',
+    timeout: 60000,
+    expectedWriter: { workspace: writerLease, digest: ckpt.digest },
+  }
+  const frozen = ensureFrozenReaderViewSync(fakeJob, [])
+  try {
+    assert.equal(lstatSync(join(frozen.viewPath, '.git')).size, 0, 'production frozen Git view has 0-byte .git placeholder')
+    const frozenPatch = captureGeminiHostPatch({
+      repoPath: repoDir,
+      workspacePath: frozen.viewPath,
+      hasGit: true,
+      context: { files: [], includeWriterDiff: true },
+      expectedWriter: fakeJob.expectedWriter,
+      frozenGit: frozen.frozenGit,
+    })
+    assert.ok(frozenPatch && frozenPatch.bytes > 0)
+    assert.match(frozenPatch.diff, /-export const a = 1/)
+    assert.match(frozenPatch.diff, /\+export const a = 2/)
+    assert.match(frozenPatch.diff, /\+\+\+ b\/untracked-new\.ts/)
+    assert.match(frozenPatch.diff, /\+export const b = 99/)
+  } finally {
+    cleanupSealedBundleDir(frozen.viewPath)
+  }
+
+  // R2-05: Copy writer diff detects exec mode change, UTF-8 BOM addition, and final-newline addition
+  const copyParent = makeTempDir(t, 'omen-r205-copy-')
+  const baseDir = join(copyParent, 'base')
+  const workDir = join(copyParent, 'work')
+  mkdirSync(baseDir, { recursive: true })
+  mkdirSync(workDir, { recursive: true })
+  writeFileSync(join(baseDir, 'run.sh'), '#!/bin/sh\necho hi\n', { mode: 0o644 })
+  writeFileSync(join(workDir, 'run.sh'), '#!/bin/sh\necho hi\n', { mode: 0o755 })
+  writeFileSync(join(baseDir, 'bom.txt'), 'hello\n')
+  writeFileSync(join(workDir, 'bom.txt'), Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from('hello\n')]))
+  writeFileSync(join(baseDir, 'nl.txt'), 'a\nold\nx')
+  writeFileSync(join(workDir, 'nl.txt'), 'a\nnew\nx\n')
+
+  const copyPatch = captureGeminiHostPatch({
+    repoPath: copyParent,
+    workspacePath: workDir,
+    hasGit: false,
+    context: { files: [], includeWriterDiff: true },
+    expectedWriter: {
+      workspace: { kind: 'copy', writer: true, path: workDir, identity: 'id-r205', origin: copyParent, originIdentity: 'oid', baseline: 'b1' },
+      digest: 'sha256:r205',
+    },
+  })
+  assert.ok(copyPatch && copyPatch.bytes > 0)
+  assert.match(copyPatch.diff, /old mode 100644[\s\S]*new mode 100755/)
+  assert.match(copyPatch.diff, /bom\.txt/)
+  assert.match(copyPatch.diff, /No newline at end of file/)
+  assert.match(copyPatch.diff, /\+x\n/)
+
+  // R2-15: 16 MiB Git diff cap enforced
+  const bigRepo = makeTempDir(t, 'omen-r215-big-')
+  initGitRepo(bigRepo)
+  writeFileSync(join(bigRepo, 'big.txt'), 'init\n')
+  execFileSync('git', ['add', 'big.txt'], { cwd: bigRepo })
+  execFileSync('git', ['commit', '-q', '-m', 'init'], { cwd: bigRepo })
+  writeFileSync(join(bigRepo, 'big.txt'), 'A'.repeat(17 * 1024 * 1024) + '\n')
+  execFileSync('git', ['add', 'big.txt'], { cwd: bigRepo })
+  assert.throws(
+    () =>
+      captureGeminiHostPatch({
+        repoPath: bigRepo,
+        workspacePath: bigRepo,
+        hasGit: true,
+        context: { files: [], gitDiff: 'staged', includeWriterDiff: false },
+      }),
+    /GEMINI_CONTEXT_DIFF_TOO_LARGE/,
+  )
 })

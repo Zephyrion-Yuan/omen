@@ -23,6 +23,8 @@ type Lane = {
   answer: string
   denied: number
   fault?: Outcome['fault']
+  oversized?: boolean
+  oversizeError?: string
   sessionId?: string
   promptId?: number
   cancelTimer?: NodeJS.Timeout
@@ -158,10 +160,10 @@ export class AgyMux {
     const lane = this.sessions.get(sid)
     if (x.id !== undefined) {
       if (x.method === 'session/request_permission') {
-        if (lane) lane.denied++
+        if (lane && !lane.oversized) lane.denied++
         this.send({ id: x.id, result: { outcome: { outcome: 'cancelled' } } })
       } else {
-        if (lane) lane.fault = 'unsupported_tool'
+        if (lane && !lane.oversized) lane.fault = 'unsupported_tool'
         this.send({ id: x.id, error: { code: -32601, message: 'Client capability unavailable' } })
       }
       return
@@ -177,8 +179,28 @@ export class AgyMux {
     if (!u) return
     if (u.sessionUpdate === 'agent_message_chunk' && u.content?.type === 'text') {
       check(typeof u.content.text === 'string', 'Invalid Agy response chunk')
+      if (lane.oversized) return
+      if (lane.answer.length + u.content.text.length > MAX_RECORD) {
+        lane.oversized = true
+        lane.oversizeError = 'Oversized Agy answer'
+        lane.answer = ''
+        if (!lane.cancelTimer) {
+          try {
+            this.send({ method: 'session/cancel', params: { sessionId: sid } })
+          } catch {}
+        }
+        const id = lane.promptId
+        const p = id ? this.pending.get(id) : undefined
+        if (id && p) {
+          this.pending.delete(id)
+          clearTimeout(p.timer)
+          clearTimeout(lane.cancelTimer)
+          lane.cancelTimer = undefined
+          p.reject(Error(lane.oversizeError))
+        }
+        return
+      }
       lane.answer += u.content.text
-      if (lane.answer.length > MAX_RECORD) throw Error('Oversized Agy answer')
       lane.emit({ type: 'agy.text.delta', sessionID: sid, data: { delta: u.content.text } })
     } else if (u.sessionUpdate === 'tool_call' || u.sessionUpdate === 'tool_call_update') {
       const name = u._meta?.antigravity?.toolName ?? u.title ?? u.kind
@@ -325,6 +347,13 @@ export class AgyMux {
       const out: Outcome = { session: sessionId, answer: lane.answer, model: modelId }
       if (lane.denied)
         return { ...out, deniedOps: lane.denied, fault: 'policy', reason: 'Agy permission denied' }
+      if (lane.oversized)
+        return {
+          answer: '',
+          fault: 'task',
+          reason: lane.oversizeError ?? 'Oversized Agy answer',
+          ...(lane.sessionId ? { session: lane.sessionId } : {}),
+        }
       if (lane.fault) return { ...out, fault: lane.fault, reason: 'Unsupported ACP client request' }
       if (signal?.aborted || result.stopReason !== 'end_turn') {
         return { ...out, fault: 'task', reason: 'Agy stopped: ' + String(result.stopReason) }
@@ -358,6 +387,13 @@ export class AgyMux {
           fault: 'policy',
           deniedOps: lane.denied,
           reason: 'Agy permission denied',
+        }
+      if (lane.oversized)
+        return {
+          answer: '',
+          fault: 'task',
+          reason: lane.oversizeError ?? 'Oversized Agy answer',
+          ...(lane.sessionId ? { session: lane.sessionId } : {}),
         }
       if (e instanceof RpcError) return { answer: '', ...classify(e.detail) }
       return { answer: '', fault: 'host_lost', reason: err(e), uncertain: !!j.repo.network }

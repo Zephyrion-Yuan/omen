@@ -1,19 +1,23 @@
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import {
+  chmodSync,
   closeSync,
   constants,
   fchmodSync,
   fstatSync,
   lstatSync,
   mkdirSync,
+  mkdtempSync,
   openSync,
   readdirSync,
   readSync,
   realpathSync,
+  rmSync,
   statSync,
   writeSync,
 } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { dirname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path'
 import type { ContextSpec, WorkspaceLease } from './types.js'
 
@@ -56,6 +60,7 @@ export interface PreparedGeminiContext {
 }
 
 export const MAX_GEMINI_OUTPUT_BYTES = 4 * 1024 * 1024
+export const MAX_DIFF_BYTES = 16 * 1024 * 1024
 
 const MAX_CONTEXT_FILES = 64
 const MAX_CONTEXT_TOTAL_BYTES = 32 * 1024 * 1024
@@ -244,7 +249,7 @@ function tryReadRegularFileForDiff(
         return { buffer: Buffer.alloc(0), mode: st.mode, binary: true }
       }
       throw new Error(
-        `GEMINI_CONTEXT_DIFF_TOO_LARGE: file "${label}" (${st.size} bytes) exceeds ${MAX_CONTEXT_TOTAL_BYTES} bytes diff limit`,
+        `GEMINI_CONTEXT_DIFF_TOO_LARGE: file "${label}" (${st.size} bytes) exceeds ${MAX_DIFF_BYTES} bytes diff limit`,
       )
     }
 
@@ -263,7 +268,7 @@ function tryReadRegularFileForDiff(
           return { buffer: Buffer.alloc(0), mode: st.mode, binary: true }
         }
         throw new Error(
-          `GEMINI_CONTEXT_DIFF_TOO_LARGE: file "${label}" exceeded ${MAX_CONTEXT_TOTAL_BYTES} bytes diff limit`,
+          `GEMINI_CONTEXT_DIFF_TOO_LARGE: file "${label}" exceeded ${MAX_DIFF_BYTES} bytes diff limit`,
         )
       }
       chunks.push(Buffer.from(scratch.subarray(0, n)))
@@ -275,22 +280,88 @@ function tryReadRegularFileForDiff(
   }
 }
 
-function writeFileNoFollow(destPath: string, data: Buffer, mode = 0o600): void {
+function writeFileExclusiveReadOnly(destPath: string, data: Buffer): void {
   const flags =
     constants.O_WRONLY |
     constants.O_CREAT |
-    constants.O_TRUNC |
+    constants.O_EXCL |
     (typeof constants.O_NOFOLLOW === 'number' ? constants.O_NOFOLLOW : 0)
-  const fd = openSync(destPath, flags, mode)
+  const fd = openSync(destPath, flags, 0o600)
   try {
     let off = 0
     while (off < data.length) {
       off += writeSync(fd, data, off, data.length - off)
     }
-    fchmodSync(fd, mode)
+    fchmodSync(fd, 0o400)
   } finally {
     closeSync(fd)
   }
+}
+
+function sealBundleDirReadOnly(rootDir: string): void {
+  const dirs: string[] = []
+  const collect = (dirPath: string) => {
+    dirs.push(dirPath)
+    const entries = readdirSync(dirPath, { withFileTypes: true })
+    for (const entry of entries) {
+      if (entry.isSymbolicLink()) continue
+      const full = join(dirPath, entry.name)
+      let lst
+      try {
+        lst = lstatSync(full)
+      } catch {
+        continue
+      }
+      if (!lst.isSymbolicLink() && lst.isDirectory()) {
+        collect(full)
+      }
+    }
+  }
+  collect(rootDir)
+  for (let i = dirs.length - 1; i >= 0; i--) {
+    chmodSync(dirs[i], 0o500)
+  }
+}
+
+export function cleanupSealedBundleDir(dirPath: string): void {
+  if (!dirPath) return
+  let rootLst
+  try {
+    rootLst = lstatSync(dirPath)
+  } catch (err: any) {
+    if (err?.code === 'ENOENT') return
+    throw err
+  }
+  if (rootLst.isSymbolicLink()) {
+    rmSync(dirPath, { force: true })
+    return
+  }
+  if (rootLst.isDirectory()) {
+    const unseal = (cur: string) => {
+      chmodSync(cur, 0o700)
+      let entries
+      try {
+        entries = readdirSync(cur, { withFileTypes: true })
+      } catch {
+        return
+      }
+      for (const entry of entries) {
+        if (entry.isSymbolicLink()) continue
+        const full = join(cur, entry.name)
+        let lst
+        try {
+          lst = lstatSync(full)
+        } catch {
+          continue
+        }
+        if (!lst.isSymbolicLink() && lst.isDirectory()) {
+          unseal(full)
+        }
+      }
+    }
+    unseal(dirPath)
+  }
+  rmSync(dirPath, { recursive: true, force: true })
 }
 
 function isBinaryBuffer(buf: Buffer): boolean {
@@ -303,10 +374,24 @@ function isBinaryBuffer(buf: Buffer): boolean {
 
 function splitLines(buf: Buffer): { lines: string[]; endsWithNewline: boolean } {
   if (buf.length === 0) return { lines: [], endsWithNewline: true }
-  const text = new TextDecoder('utf-8', { fatal: false }).decode(buf)
+  const text = new TextDecoder('utf-8', { fatal: false, ignoreBOM: true }).decode(buf)
   const endsWithNewline = text.endsWith('\n')
   const trimmed = endsWithNewline ? text.slice(0, -1) : text
   return { lines: trimmed.split('\n'), endsWithNewline }
+}
+
+function splitLinesWithNewline(buf: Buffer): string[] {
+  if (buf.length === 0) return []
+  const text = new TextDecoder('utf-8', { fatal: false, ignoreBOM: true }).decode(buf)
+  const raw = text.split('\n')
+  const out: string[] = []
+  for (let i = 0; i < raw.length - 1; i++) {
+    out.push(raw[i] + '\n')
+  }
+  if (raw[raw.length - 1].length > 0) {
+    out.push(raw[raw.length - 1])
+  }
+  return out
 }
 
 function gitModeString(mode: number): string {
@@ -453,75 +538,112 @@ function myersDiffLines(a: string[], b: string[]): Array<{ op: '=' | '-' | '+'; 
   return ops
 }
 
+function normalizeDiffRunOrder(
+  rawOps: Array<{ op: '=' | '-' | '+'; line: string }>,
+): Array<{ op: '=' | '-' | '+'; line: string }> {
+  const out: Array<{ op: '=' | '-' | '+'; line: string }> = []
+  let dels: Array<{ op: '-'; line: string }> = []
+  let adds: Array<{ op: '+'; line: string }> = []
+  const flush = () => {
+    for (const d of dels) out.push(d)
+    for (const a of adds) out.push(a)
+    dels = []
+    adds = []
+  }
+  for (const item of rawOps) {
+    if (item.op === '=') {
+      flush()
+      out.push(item)
+    } else if (item.op === '-') {
+      dels.push({ op: '-', line: item.line })
+    } else {
+      adds.push({ op: '+', line: item.line })
+    }
+  }
+  flush()
+  return out
+}
+
+function formatModeOnlyDiff(rel: string, oldMode: number, newMode: number): string {
+  const oldModeStr = gitModeString(oldMode)
+  const newModeStr = gitModeString(newMode)
+  if (oldModeStr === newModeStr) return ''
+  return `diff --git a/${rel} b/${rel}\nold mode ${oldModeStr}\nnew mode ${newModeStr}\n`
+}
+
 function formatModifiedFileDiff(
   rel: string,
   oldBuf: Buffer,
   newBuf: Buffer,
   oldBinary: boolean,
   newBinary: boolean,
+  oldMode?: number,
+  newMode?: number,
 ): string {
-  if (!oldBinary && !newBinary && oldBuf.equals(newBuf)) return ''
+  const oldModeStr = oldMode !== undefined ? gitModeString(oldMode) : undefined
+  const newModeStr = newMode !== undefined ? gitModeString(newMode) : undefined
+  const modeChanged =
+    oldModeStr !== undefined && newModeStr !== undefined && oldModeStr !== newModeStr
+  const modeHeader = modeChanged
+    ? [`old mode ${oldModeStr}`, `new mode ${newModeStr}`]
+    : []
+
+  if (!oldBinary && !newBinary && oldBuf.equals(newBuf)) {
+    if (!modeChanged) return ''
+    return [`diff --git a/${rel} b/${rel}`, ...modeHeader].join('\n') + '\n'
+  }
   if (oldBinary || newBinary) {
-    if (oldBuf.length > 0 && newBuf.length > 0 && oldBuf.equals(newBuf)) return ''
-    return `diff --git a/${rel} b/${rel}\nBinary files a/${rel} and b/${rel} differ\n`
+    if (oldBuf.length > 0 && newBuf.length > 0 && oldBuf.equals(newBuf)) {
+      if (!modeChanged) return ''
+      return [`diff --git a/${rel} b/${rel}`, ...modeHeader].join('\n') + '\n'
+    }
+    return (
+      [
+        `diff --git a/${rel} b/${rel}`,
+        ...modeHeader,
+        `Binary files a/${rel} and b/${rel} differ`,
+      ].join('\n') + '\n'
+    )
   }
 
-  const oldSplit = splitLines(oldBuf)
-  const newSplit = splitLines(newBuf)
-  const oldLines = oldSplit.lines
-  const newLines = newSplit.lines
-  const oldEndsNl = oldSplit.endsWithNewline
-  const newEndsNl = newSplit.endsWithNewline
+  const oldTokens = splitLinesWithNewline(oldBuf)
+  const newTokens = splitLinesWithNewline(newBuf)
 
   let prefix = 0
-  const maxPrefixLimit =
-    oldEndsNl === newEndsNl
-      ? Math.min(oldLines.length, newLines.length)
-      : Math.max(0, Math.min(oldLines.length, newLines.length) - 1)
-  while (prefix < maxPrefixLimit && oldLines[prefix] === newLines[prefix]) {
+  while (
+    prefix < oldTokens.length &&
+    prefix < newTokens.length &&
+    oldTokens[prefix] === newTokens[prefix]
+  ) {
     prefix++
   }
 
   let suffix = 0
-  if (oldEndsNl === newEndsNl) {
-    while (
-      suffix < oldLines.length - prefix &&
-      suffix < newLines.length - prefix &&
-      oldLines[oldLines.length - 1 - suffix] === newLines[newLines.length - 1 - suffix]
-    ) {
-      suffix++
-    }
-  }
-
-  const midOld = oldLines.slice(prefix, oldLines.length - suffix)
-  const midNew = newLines.slice(prefix, newLines.length - suffix)
-
-  let midRawOps: Array<{ op: '=' | '-' | '+'; line: string }>
-  if (
-    oldEndsNl !== newEndsNl &&
-    midOld.length === 1 &&
-    midNew.length === 1 &&
-    midOld[0] === midNew[0]
+  while (
+    suffix < oldTokens.length - prefix &&
+    suffix < newTokens.length - prefix &&
+    oldTokens[oldTokens.length - 1 - suffix] === newTokens[newTokens.length - 1 - suffix]
   ) {
-    midRawOps = [
-      { op: '-', line: midOld[0] },
-      { op: '+', line: midNew[0] },
-    ]
-  } else {
-    const computed =
-      midOld.length + midNew.length <= 4000 ? myersDiffLines(midOld, midNew) : null
-    midRawOps =
-      computed ?? [
-        ...midOld.map((line) => ({ op: '-' as const, line })),
-        ...midNew.map((line) => ({ op: '+' as const, line })),
-      ]
+    suffix++
   }
+
+  const midOld = oldTokens.slice(prefix, oldTokens.length - suffix)
+  const midNew = newTokens.slice(prefix, newTokens.length - suffix)
+
+  const computed =
+    midOld.length + midNew.length <= 4000 ? myersDiffLines(midOld, midNew) : null
+  const midRawOps = normalizeDiffRunOrder(
+    computed ?? [
+      ...midOld.map((line) => ({ op: '-' as const, line })),
+      ...midNew.map((line) => ({ op: '+' as const, line })),
+    ],
+  )
 
   const ops: DiffOp[] = []
   let oldLn = 1
   let newLn = 1
   for (let i = 0; i < prefix; i++) {
-    ops.push({ op: '=', line: oldLines[i], oldLine: oldLn++, newLine: newLn++ })
+    ops.push({ op: '=', line: oldTokens[i], oldLine: oldLn++, newLine: newLn++ })
   }
   for (const item of midRawOps) {
     if (item.op === '=') {
@@ -532,8 +654,8 @@ function formatModifiedFileDiff(
       ops.push({ op: '+', line: item.line, newLine: newLn++ })
     }
   }
-  for (let i = oldLines.length - suffix; i < oldLines.length; i++) {
-    ops.push({ op: '=', line: oldLines[i], oldLine: oldLn++, newLine: newLn++ })
+  for (let i = oldTokens.length - suffix; i < oldTokens.length; i++) {
+    ops.push({ op: '=', line: oldTokens[i], oldLine: oldLn++, newLine: newLn++ })
   }
 
   // Group non-equal ops into unified diff hunks with 3 lines of context.
@@ -542,7 +664,10 @@ function formatModifiedFileDiff(
   for (let i = 0; i < ops.length; i++) {
     if (ops[i].op !== '=') changeIndices.push(i)
   }
-  if (changeIndices.length === 0) return ''
+  if (changeIndices.length === 0) {
+    if (!modeChanged) return ''
+    return [`diff --git a/${rel} b/${rel}`, ...modeHeader].join('\n') + '\n'
+  }
 
   const hunks: Array<{ start: number; end: number }> = []
   let hStart = Math.max(0, changeIndices[0] - CONTEXT)
@@ -562,6 +687,7 @@ function formatModifiedFileDiff(
 
   const out: string[] = [
     `diff --git a/${rel} b/${rel}`,
+    ...modeHeader,
     `--- a/${rel}`,
     `+++ b/${rel}`,
   ]
@@ -605,19 +731,10 @@ function formatModifiedFileDiff(
     out.push(`@@ -${firstOld},${oldCount} +${firstNew},${newCount} @@`)
     for (let i = hunk.start; i < hunk.end; i++) {
       const o = ops[i]
-      out.push((o.op === '=' ? ' ' : o.op) + o.line)
-      if (
-        (o.op === '-' || o.op === '=') &&
-        !oldEndsNl &&
-        o.oldLine === oldLines.length
-      ) {
-        out.push('\\ No newline at end of file')
-      }
-      if (
-        o.op === '+' &&
-        !newEndsNl &&
-        o.newLine === newLines.length
-      ) {
+      const hasNl = o.line.endsWith('\n')
+      const content = hasNl ? o.line.slice(0, -1) : o.line
+      out.push((o.op === '=' ? ' ' : o.op) + content)
+      if (!hasNl) {
         out.push('\\ No newline at end of file')
       }
     }
@@ -637,15 +754,15 @@ function runBoundedGitDiffString(realCwd: string, args: string[], maxBytes: numb
     const bytes = Buffer.byteLength(out, 'utf8')
     if (bytes > maxBytes) {
       throw new Error(
-        `GEMINI_CONTEXT_DIFF_TOO_LARGE: git diff (${bytes} bytes) exceeds ${MAX_CONTEXT_TOTAL_BYTES} bytes limit`,
+        `GEMINI_CONTEXT_DIFF_TOO_LARGE: git diff (${bytes} bytes) exceeds ${MAX_DIFF_BYTES} bytes limit`,
       )
     }
     return out
   } catch (err: any) {
     if (err?.message?.startsWith('GEMINI_CONTEXT_')) throw err
-    if (err?.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') {
+    if (err?.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER' || err?.code === 'ENOBUFS') {
       throw new Error(
-        `GEMINI_CONTEXT_DIFF_TOO_LARGE: git diff exceeds ${MAX_CONTEXT_TOTAL_BYTES} bytes limit`,
+        `GEMINI_CONTEXT_DIFF_TOO_LARGE: git diff exceeds ${MAX_DIFF_BYTES} bytes limit`,
       )
     }
     const detail =
@@ -658,32 +775,27 @@ function runBoundedGitDiffString(realCwd: string, args: string[], maxBytes: numb
   }
 }
 
-function captureGitWriterDiff(realWorkspace: string, base: string, maxBytes: number): string {
-  validateGitRef(base)
-  const trackedDiff = runBoundedGitDiffString(realWorkspace, [base], maxBytes)
+function isGitMetaRelPath(relPath: string): boolean {
+  const normalized = relPath.replaceAll('\\', '/').replace(/^(?:\.\/)+/, '')
+  return normalized === '.git' || normalized.startsWith('.git/')
+}
+
+function assembleGitWriterDiff(
+  realWorkspace: string,
+  trackedDiff: string,
+  untrackedRaw: string,
+  maxBytes: number,
+): string {
   const parts: string[] = []
   let usedBytes = 0
   if (trackedDiff.length > 0) {
     parts.push(trackedDiff.endsWith('\n') ? trackedDiff : trackedDiff + '\n')
     usedBytes += Buffer.byteLength(parts[0], 'utf8')
-  }
-
-  let untrackedRaw: string
-  try {
-    untrackedRaw = execFileSync('git', ['ls-files', '--others', '--exclude-standard', '-z'], {
-      cwd: realWorkspace,
-      encoding: 'utf8',
-      maxBuffer: MAX_CONTEXT_TOTAL_BYTES,
-      stdio: ['ignore', 'pipe', 'pipe'],
-    })
-  } catch (err: any) {
-    const detail =
-      typeof err?.stderr === 'string' && err.stderr.trim()
-        ? err.stderr.trim()
-        : err instanceof Error
-          ? err.message
-          : String(err)
-    throw new Error(`GEMINI_CONTEXT_GIT_ERROR: failed to enumerate untracked files: ${detail}`)
+    if (usedBytes > maxBytes) {
+      throw new Error(
+        `GEMINI_CONTEXT_DIFF_TOO_LARGE: git writer diff exceeds ${MAX_DIFF_BYTES} bytes limit`,
+      )
+    }
   }
 
   const realWorkspacePrefix = realWorkspace.endsWith(sep) ? realWorkspace : realWorkspace + sep
@@ -693,7 +805,13 @@ function captureGitWriterDiff(realWorkspace: string, base: string, maxBytes: num
     .sort()
 
   for (const relRaw of untrackedPaths) {
-    if (relRaw.includes('\0') || isAbsolute(relRaw) || relRaw.startsWith('/') || relRaw.startsWith('\\')) {
+    if (
+      relRaw.includes('\0') ||
+      isAbsolute(relRaw) ||
+      relRaw.startsWith('/') ||
+      relRaw.startsWith('\\') ||
+      isGitMetaRelPath(relRaw)
+    ) {
       continue
     }
     const segs = relRaw.split(/[\\/]+/)
@@ -712,10 +830,11 @@ function captureGitWriterDiff(realWorkspace: string, base: string, maxBytes: num
     if (!realPath.startsWith(realWorkspacePrefix)) continue
 
     const rel = relative(realWorkspace, realPath).split(sep).join('/')
+    if (isGitMetaRelPath(rel)) continue
     const remaining = maxBytes - usedBytes
     if (remaining <= 0) {
       throw new Error(
-        `GEMINI_CONTEXT_DIFF_TOO_LARGE: git writer diff exceeds ${MAX_CONTEXT_TOTAL_BYTES} bytes limit`,
+        `GEMINI_CONTEXT_DIFF_TOO_LARGE: git writer diff exceeds ${MAX_DIFF_BYTES} bytes limit`,
       )
     }
 
@@ -725,7 +844,7 @@ function captureGitWriterDiff(realWorkspace: string, base: string, maxBytes: num
     const hunkBytes = Buffer.byteLength(hunk, 'utf8')
     if (usedBytes + hunkBytes > maxBytes) {
       throw new Error(
-        `GEMINI_CONTEXT_DIFF_TOO_LARGE: git writer diff exceeds ${MAX_CONTEXT_TOTAL_BYTES} bytes limit`,
+        `GEMINI_CONTEXT_DIFF_TOO_LARGE: git writer diff exceeds ${MAX_DIFF_BYTES} bytes limit`,
       )
     }
     parts.push(hunk)
@@ -735,13 +854,173 @@ function captureGitWriterDiff(realWorkspace: string, base: string, maxBytes: num
   return parts.join('')
 }
 
-function collectCopyTreeFiles(rootDir: string): { realRoot: string; files: Map<string, string> } {
+function captureGitWriterDiff(realWorkspace: string, base: string, maxBytes: number): string {
+  validateGitRef(base)
+  const trackedDiff = runBoundedGitDiffString(realWorkspace, [base], maxBytes)
+
+  let untrackedRaw: string
+  try {
+    untrackedRaw = execFileSync('git', ['ls-files', '--others', '--exclude-standard', '-z'], {
+      cwd: realWorkspace,
+      encoding: 'utf8',
+      maxBuffer: MAX_DIFF_BYTES,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    })
+  } catch (err: any) {
+    const detail =
+      typeof err?.stderr === 'string' && err.stderr.trim()
+        ? err.stderr.trim()
+        : err instanceof Error
+          ? err.message
+          : String(err)
+    throw new Error(`GEMINI_CONTEXT_GIT_ERROR: failed to enumerate untracked files: ${detail}`)
+  }
+
+  return assembleGitWriterDiff(realWorkspace, trackedDiff, untrackedRaw, maxBytes)
+}
+
+function captureFrozenGitWriterDiff(
+  realWorkspace: string,
+  commonDir: string,
+  base: string,
+  maxBytes: number,
+): string {
+  validateGitRef(base)
+  let realCommonDir: string
+  try {
+    realCommonDir = realpathSync(commonDir)
+  } catch (err) {
+    throw new Error(
+      `GEMINI_CONTEXT_GIT_ERROR: cannot resolve frozenGit.commonDir "${commonDir}": ${err instanceof Error ? err.message : String(err)}`,
+    )
+  }
+  if (!statSync(realCommonDir).isDirectory()) {
+    throw new Error(
+      `GEMINI_CONTEXT_GIT_ERROR: frozenGit.commonDir is not a directory: ${realCommonDir}`,
+    )
+  }
+
+  const tmpIdxDir = mkdtempSync(join(tmpdir(), 'omen-gem-idx-'))
+  try {
+    chmodSync(tmpIdxDir, 0o700)
+    const tmpIndexFile = join(tmpIdxDir, 'index')
+    const gitEnv = {
+      ...process.env,
+      GIT_DIR: realCommonDir,
+      GIT_WORK_TREE: realWorkspace,
+      GIT_INDEX_FILE: tmpIndexFile,
+    }
+
+    try {
+      execFileSync('git', [`--git-dir=${realCommonDir}`, 'read-tree', base], {
+        env: gitEnv,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      })
+    } catch (err: any) {
+      const detail =
+        typeof err?.stderr === 'string' && err.stderr.trim()
+          ? err.stderr.trim()
+          : err instanceof Error
+            ? err.message
+            : String(err)
+      throw new Error(
+        `GEMINI_CONTEXT_GIT_ERROR: failed to read base tree "${base}" in frozen git view: ${detail}`,
+      )
+    }
+
+    let trackedDiff: string
+    try {
+      trackedDiff = execFileSync(
+        'git',
+        [
+          `--git-dir=${realCommonDir}`,
+          `--work-tree=${realWorkspace}`,
+          'diff',
+          '--no-ext-diff',
+          '--no-textconv',
+          base,
+          '--',
+        ],
+        {
+          cwd: realWorkspace,
+          env: gitEnv,
+          encoding: 'utf8',
+          maxBuffer: Math.max(1, maxBytes + 1),
+          stdio: ['ignore', 'pipe', 'pipe'],
+        },
+      )
+      const bytes = Buffer.byteLength(trackedDiff, 'utf8')
+      if (bytes > maxBytes) {
+        throw new Error(
+          `GEMINI_CONTEXT_DIFF_TOO_LARGE: git diff (${bytes} bytes) exceeds ${MAX_DIFF_BYTES} bytes limit`,
+        )
+      }
+    } catch (err: any) {
+      if (err?.message?.startsWith('GEMINI_CONTEXT_')) throw err
+      if (err?.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER' || err?.code === 'ENOBUFS') {
+        throw new Error(
+          `GEMINI_CONTEXT_DIFF_TOO_LARGE: git diff exceeds ${MAX_DIFF_BYTES} bytes limit`,
+        )
+      }
+      const detail =
+        typeof err?.stderr === 'string' && err.stderr.trim()
+          ? err.stderr.trim()
+          : err instanceof Error
+            ? err.message
+            : String(err)
+      throw new Error(`GEMINI_CONTEXT_GIT_ERROR: failed to compute frozen git diff: ${detail}`)
+    }
+
+    let untrackedRaw: string
+    try {
+      untrackedRaw = execFileSync(
+        'git',
+        [
+          `--git-dir=${realCommonDir}`,
+          `--work-tree=${realWorkspace}`,
+          'ls-files',
+          '--others',
+          '--exclude-standard',
+          '-z',
+        ],
+        {
+          cwd: realWorkspace,
+          env: gitEnv,
+          encoding: 'utf8',
+          maxBuffer: MAX_DIFF_BYTES,
+          stdio: ['ignore', 'pipe', 'pipe'],
+        },
+      )
+    } catch (err: any) {
+      const detail =
+        typeof err?.stderr === 'string' && err.stderr.trim()
+          ? err.stderr.trim()
+          : err instanceof Error
+            ? err.message
+            : String(err)
+      throw new Error(
+        `GEMINI_CONTEXT_GIT_ERROR: failed to enumerate untracked files in frozen git view: ${detail}`,
+      )
+    }
+
+    return assembleGitWriterDiff(realWorkspace, trackedDiff, untrackedRaw, maxBytes)
+  } finally {
+    rmSync(tmpIdxDir, { recursive: true, force: true })
+  }
+}
+
+interface CopyTreeEntry {
+  path: string
+  executable: boolean
+}
+
+function collectCopyTreeFiles(rootDir: string): { realRoot: string; files: Map<string, CopyTreeEntry> } {
   const realRoot = realpathSync(rootDir)
   if (!statSync(realRoot).isDirectory()) {
     throw new Error(`GEMINI_CONTEXT_INVALID_CWD: path is not a directory: ${realRoot}`)
   }
   const realRootPrefix = realRoot.endsWith(sep) ? realRoot : realRoot + sep
-  const files = new Map<string, string>()
+  const files = new Map<string, CopyTreeEntry>()
 
   const walk = (dirPath: string) => {
     const entries = readdirSync(dirPath, { withFileTypes: true }).sort((a, b) =>
@@ -765,7 +1044,7 @@ function collectCopyTreeFiles(rootDir: string): { realRoot: string; files: Map<s
         if (!fullPath.startsWith(realRootPrefix)) continue
         const rel = relative(realRoot, fullPath).split(sep).join('/')
         if (rel && !rel.startsWith('..') && !isAbsolute(rel)) {
-          files.set(rel, fullPath)
+          files.set(rel, { path: fullPath, executable: (lst.mode & 0o111) !== 0 })
         }
       }
     }
@@ -775,7 +1054,10 @@ function collectCopyTreeFiles(rootDir: string): { realRoot: string; files: Map<s
   return { realRoot, files }
 }
 
-function filesAreIdentical(pathA: string, pathB: string): boolean | null {
+function compareCopyFiles(
+  pathA: string,
+  pathB: string,
+): { status: 'identical' | 'mode_only' | 'different'; modeA: number; modeB: number } | null {
   let fdA: number | undefined
   let fdB: number | undefined
   try {
@@ -784,19 +1066,22 @@ function filesAreIdentical(pathA: string, pathB: string): boolean | null {
     const stA = fstatSync(fdA)
     const stB = fstatSync(fdB)
     if (!stA.isFile() || stA.nlink !== 1 || !stB.isFile() || stB.nlink !== 1) return null
-    if (stA.size !== stB.size) return false
+    const execSame = ((stA.mode & 0o111) !== 0) === ((stB.mode & 0o111) !== 0)
+    if (stA.size !== stB.size) return { status: 'different', modeA: stA.mode, modeB: stB.mode }
     const bufA = Buffer.allocUnsafe(64 * 1024)
     const bufB = Buffer.allocUnsafe(64 * 1024)
     let pos = 0
     while (pos < stA.size) {
       const nA = readSync(fdA, bufA, 0, bufA.length, pos)
       const nB = readSync(fdB, bufB, 0, bufB.length, pos)
-      if (nA !== nB) return false
+      if (nA !== nB) return { status: 'different', modeA: stA.mode, modeB: stB.mode }
       if (nA === 0) break
-      if (!bufA.subarray(0, nA).equals(bufB.subarray(0, nB))) return false
+      if (!bufA.subarray(0, nA).equals(bufB.subarray(0, nB))) {
+        return { status: 'different', modeA: stA.mode, modeB: stB.mode }
+      }
       pos += nA
     }
-    return true
+    return { status: execSame ? 'identical' : 'mode_only', modeA: stA.mode, modeB: stB.mode }
   } catch {
     return null
   } finally {
@@ -814,40 +1099,54 @@ function computeCopyUnifiedDiff(baseDir: string, workDir: string, maxBytes: numb
   let usedBytes = 0
 
   for (const rel of allRelPaths) {
-    const oldPath = baseTree.files.get(rel)
-    const newPath = workTree.files.get(rel)
+    const oldEntry = baseTree.files.get(rel)
+    const newEntry = workTree.files.get(rel)
 
-    if (oldPath && newPath) {
-      const same = filesAreIdentical(oldPath, newPath)
-      if (same === true) continue
+    let modeOnlyHunk = ''
+    if (oldEntry && newEntry) {
+      const cmp = compareCopyFiles(oldEntry.path, newEntry.path)
+      if (cmp?.status === 'identical') continue
+      if (cmp?.status === 'mode_only') {
+        modeOnlyHunk = formatModeOnlyDiff(rel, cmp.modeA, cmp.modeB)
+      }
     }
 
     const remaining = maxBytes - usedBytes
     if (remaining <= 0) {
       throw new Error(
-        `GEMINI_CONTEXT_DIFF_TOO_LARGE: copy writer diff exceeds ${MAX_CONTEXT_TOTAL_BYTES} bytes limit`,
+        `GEMINI_CONTEXT_DIFF_TOO_LARGE: copy writer diff exceeds ${MAX_DIFF_BYTES} bytes limit`,
       )
     }
 
-    let hunk = ''
-    if (!oldPath && newPath) {
-      const readNew = tryReadRegularFileForDiff(newPath, remaining, rel)
-      if (!readNew) continue
-      hunk = formatAddedFileDiff(rel, readNew.buffer, readNew.mode, readNew.binary)
-    } else if (oldPath && !newPath) {
-      const readOld = tryReadRegularFileForDiff(oldPath, remaining, rel)
-      if (!readOld) continue
-      hunk = formatDeletedFileDiff(rel, readOld.buffer, readOld.mode, readOld.binary)
-    } else if (oldPath && newPath) {
-      const readOld = tryReadRegularFileForDiff(oldPath, remaining, rel)
-      const readNew = tryReadRegularFileForDiff(newPath, remaining, rel)
-      if (!readOld && !readNew) continue
-      if (!readOld && readNew) {
+    let hunk = modeOnlyHunk
+    if (!hunk) {
+      if (!oldEntry && newEntry) {
+        const readNew = tryReadRegularFileForDiff(newEntry.path, remaining, rel)
+        if (!readNew) continue
         hunk = formatAddedFileDiff(rel, readNew.buffer, readNew.mode, readNew.binary)
-      } else if (readOld && !readNew) {
+      } else if (oldEntry && !newEntry) {
+        const readOld = tryReadRegularFileForDiff(oldEntry.path, remaining, rel)
+        if (!readOld) continue
         hunk = formatDeletedFileDiff(rel, readOld.buffer, readOld.mode, readOld.binary)
-      } else if (readOld && readNew) {
-        hunk = formatModifiedFileDiff(rel, readOld.buffer, readNew.buffer, readOld.binary, readNew.binary)
+      } else if (oldEntry && newEntry) {
+        const readOld = tryReadRegularFileForDiff(oldEntry.path, remaining, rel)
+        const readNew = tryReadRegularFileForDiff(newEntry.path, remaining, rel)
+        if (!readOld && !readNew) continue
+        if (!readOld && readNew) {
+          hunk = formatAddedFileDiff(rel, readNew.buffer, readNew.mode, readNew.binary)
+        } else if (readOld && !readNew) {
+          hunk = formatDeletedFileDiff(rel, readOld.buffer, readOld.mode, readOld.binary)
+        } else if (readOld && readNew) {
+          hunk = formatModifiedFileDiff(
+            rel,
+            readOld.buffer,
+            readNew.buffer,
+            readOld.binary,
+            readNew.binary,
+            readOld.mode,
+            readNew.mode,
+          )
+        }
       }
     }
 
@@ -855,7 +1154,7 @@ function computeCopyUnifiedDiff(baseDir: string, workDir: string, maxBytes: numb
     const hunkBytes = Buffer.byteLength(hunk, 'utf8')
     if (usedBytes + hunkBytes > maxBytes) {
       throw new Error(
-        `GEMINI_CONTEXT_DIFF_TOO_LARGE: copy writer diff exceeds ${MAX_CONTEXT_TOTAL_BYTES} bytes limit`,
+        `GEMINI_CONTEXT_DIFF_TOO_LARGE: copy writer diff exceeds ${MAX_DIFF_BYTES} bytes limit`,
       )
     }
     parts.push(hunk)
@@ -877,6 +1176,12 @@ export function captureGeminiHostPatch(opts: {
   hasGit: boolean
   context?: ContextSpec | GeminiContextInput
   expectedWriter?: { workspace: WorkspaceLease; digest: string }
+  frozenGit?: {
+    commonDir: string
+    expectedCommonIdentity: string
+    commitOid: string
+    treeOid: string
+  }
 }): { diff: string; bytes: number; sha256: string; source: string } | null {
   const ctx = opts.context
   const wantWriterDiff = Boolean(ctx?.includeWriterDiff)
@@ -896,16 +1201,25 @@ export function captureGeminiHostPatch(opts: {
     const writerWs = opts.expectedWriter.workspace
     if (writerWs.kind === 'git') {
       const realWorkspace = realpathSync(opts.workspacePath)
-      if (!isGitWorkTree(realWorkspace) || !isValidGitRev(realWorkspace, writerWs.base)) {
-        throw new Error(
-          `GEMINI_CONTEXT_GIT_ERROR: cannot compute git writer diff from base "${writerWs.base}" in ${realWorkspace}`,
-        )
-      }
-      const writerDiff = captureGitWriterDiff(
-        realWorkspace,
-        writerWs.base,
-        MAX_CONTEXT_TOTAL_BYTES - usedBytes,
-      )
+      const writerDiff = opts.frozenGit
+        ? captureFrozenGitWriterDiff(
+            realWorkspace,
+            opts.frozenGit.commonDir,
+            writerWs.base,
+            MAX_DIFF_BYTES - usedBytes,
+          )
+        : (() => {
+            if (!isGitWorkTree(realWorkspace) || !isValidGitRev(realWorkspace, writerWs.base)) {
+              throw new Error(
+                `GEMINI_CONTEXT_GIT_ERROR: cannot compute git writer diff from base "${writerWs.base}" in ${realWorkspace}`,
+              )
+            }
+            return captureGitWriterDiff(
+              realWorkspace,
+              writerWs.base,
+              MAX_DIFF_BYTES - usedBytes,
+            )
+          })()
       sources.push(`writer:${writerWs.base}`)
       if (writerDiff.length > 0) {
         sections.push(writerDiff)
@@ -916,7 +1230,7 @@ export function captureGeminiHostPatch(opts: {
       const copyDiff = computeCopyUnifiedDiff(
         baseDir,
         opts.workspacePath,
-        MAX_CONTEXT_TOTAL_BYTES - usedBytes,
+        MAX_DIFF_BYTES - usedBytes,
       )
       sources.push('writer:copy')
       if (copyDiff.length > 0) {
@@ -939,7 +1253,7 @@ export function captureGeminiHostPatch(opts: {
     const repoDiff = runBoundedGitDiffString(
       realRepo,
       args,
-      MAX_CONTEXT_TOTAL_BYTES - usedBytes,
+      MAX_DIFF_BYTES - usedBytes,
     )
     sources.push(source)
     if (repoDiff.length > 0) {
@@ -950,9 +1264,9 @@ export function captureGeminiHostPatch(opts: {
 
   const diff = combineDiffSections(sections)
   const bytes = Buffer.byteLength(diff, 'utf8')
-  if (bytes > MAX_CONTEXT_TOTAL_BYTES) {
+  if (bytes > MAX_DIFF_BYTES) {
     throw new Error(
-      `GEMINI_CONTEXT_DIFF_TOO_LARGE: combined diff (${bytes} bytes) exceeds ${MAX_CONTEXT_TOTAL_BYTES} bytes limit`,
+      `GEMINI_CONTEXT_DIFF_TOO_LARGE: combined diff (${bytes} bytes) exceeds ${MAX_DIFF_BYTES} bytes limit`,
     )
   }
   const sha256 = sha256Hex(Buffer.from(diff, 'utf8'))
@@ -968,6 +1282,7 @@ export function prepareGeminiContext(opts: {
   cwd: string
   context?: GeminiContextInput
   role?: string
+  requireContext?: boolean
   expectedWriter?: { digest: string; base?: string; copyBaseDir?: string }
   hasGit?: boolean
   bundleDir?: string
@@ -1001,6 +1316,7 @@ export function prepareGeminiContext(opts: {
 
   let realBundleDir: string | undefined
   let realBundleDirPrefix: string | undefined
+  let createdBundleDir = false
   const bundleFiles: string[] = []
   if (opts.bundleDir !== undefined) {
     if (
@@ -1010,303 +1326,342 @@ export function prepareGeminiContext(opts: {
     ) {
       throw new Error('GEMINI_CONTEXT_INVALID_BUNDLE_DIR: bundleDir must be a non-empty directory path')
     }
-    mkdirSync(opts.bundleDir, { recursive: true, mode: 0o700 })
-    const bLst = lstatSync(opts.bundleDir)
+    const resolvedBundlePath = resolve(opts.bundleDir)
+    const parentDir = dirname(resolvedBundlePath)
+    if (parentDir && parentDir !== resolvedBundlePath) {
+      mkdirSync(parentDir, { recursive: true, mode: 0o700 })
+    }
+    try {
+      mkdirSync(resolvedBundlePath, { mode: 0o700 })
+    } catch (err: any) {
+      if (err?.code === 'EEXIST') {
+        throw new Error(
+          `GEMINI_CONTEXT_BUNDLE_EXISTS: bundleDir already exists and cannot be overwritten: ${opts.bundleDir}`,
+        )
+      }
+      throw new Error(
+        `GEMINI_CONTEXT_INVALID_BUNDLE_DIR: cannot create bundleDir "${opts.bundleDir}": ${err instanceof Error ? err.message : String(err)}`,
+      )
+    }
+    createdBundleDir = true
+    chmodSync(resolvedBundlePath, 0o700)
+    const bLst = lstatSync(resolvedBundlePath)
     if (bLst.isSymbolicLink() || !bLst.isDirectory()) {
       throw new Error(`GEMINI_CONTEXT_INVALID_BUNDLE_DIR: bundleDir must be a non-symlink directory: ${opts.bundleDir}`)
     }
-    realBundleDir = realpathSync(opts.bundleDir)
+    realBundleDir = realpathSync(resolvedBundlePath)
     realBundleDirPrefix = realBundleDir.endsWith(sep) ? realBundleDir : realBundleDir + sep
   }
 
-  const realCwdPrefix = realCwd.endsWith(sep) ? realCwd : realCwd + sep
-  const ctx = opts.context
+  try {
+    const realCwdPrefix = realCwd.endsWith(sep) ? realCwd : realCwd + sep
+    const ctx = opts.context
 
-  const resolvedFiles: string[] = []
-  const fileEvidence: GeminiContextFileEvidence[] = []
-  const seenRelPaths = new Set<string>()
-  let totalBytes = 0
+    const resolvedFiles: string[] = []
+    const fileEvidence: GeminiContextFileEvidence[] = []
+    const seenRelPaths = new Set<string>()
+    let totalBytes = 0
 
-  if (ctx?.files !== undefined) {
-    if (!Array.isArray(ctx.files)) {
-      throw new Error('GEMINI_CONTEXT_INVALID_FILES: context.files must be an array of relative paths')
-    }
-    for (const raw of ctx.files) {
-      if (typeof raw !== 'string' || raw.trim().length === 0 || raw.includes('\0')) {
-        throw new Error('GEMINI_CONTEXT_INVALID_PATH: file path must be a non-empty relative path')
+    if (ctx?.files !== undefined) {
+      if (!Array.isArray(ctx.files)) {
+        throw new Error('GEMINI_CONTEXT_INVALID_FILES: context.files must be an array of relative paths')
       }
-      if (isAbsolute(raw) || raw.startsWith('/') || raw.startsWith('\\') || /^[A-Za-z]:/.test(raw)) {
-        throw new Error(`GEMINI_CONTEXT_ABSOLUTE_PATH: absolute paths are not allowed: ${raw}`)
-      }
-      const rawSegments = raw.split(/[\\/]+/)
-      if (rawSegments.some((seg) => seg === '..')) {
-        throw new Error(`GEMINI_CONTEXT_PATH_TRAVERSAL: path traversal ("..") is not allowed: ${raw}`)
-      }
-      const preNormalized = posix.normalize(raw.replaceAll('\\', '/'))
-      if (
-        !preNormalized ||
-        preNormalized === '.' ||
-        preNormalized === '..' ||
-        preNormalized.startsWith('../')
-      ) {
-        throw new Error(`GEMINI_CONTEXT_PATH_TRAVERSAL: invalid relative path: ${raw}`)
-      }
-
-      const candidate = resolve(realCwd, raw)
-      if (!candidate.startsWith(realCwdPrefix)) {
-        throw new Error(`GEMINI_CONTEXT_PATH_TRAVERSAL: path escapes cwd: ${raw}`)
-      }
-
-      try {
-        lstatSync(candidate)
-      } catch (err) {
-        throw new Error(
-          `GEMINI_CONTEXT_MISSING_FILE: declared context file does not exist: ${raw} (${err instanceof Error ? err.message : String(err)})`,
-        )
-      }
-
-      let realFile: string
-      try {
-        realFile = realpathSync(candidate)
-      } catch (err) {
-        throw new Error(
-          `GEMINI_CONTEXT_MISSING_FILE: cannot resolve declared context file: ${raw} (${err instanceof Error ? err.message : String(err)})`,
-        )
-      }
-
-      if (!realFile.startsWith(realCwdPrefix)) {
-        throw new Error(`GEMINI_CONTEXT_SYMLINK_ESCAPE: resolved path escapes cwd: ${raw}`)
-      }
-
-      const rel = relative(realCwd, realFile)
-      if (!rel || rel === '.' || rel.startsWith('..') || isAbsolute(rel)) {
-        throw new Error(`GEMINI_CONTEXT_PATH_TRAVERSAL: resolved path escapes cwd: ${raw}`)
-      }
-
-      const normalizedRelPath = rel.split(sep).join('/')
-      if (seenRelPaths.has(normalizedRelPath)) continue
-
-      if (fileEvidence.length >= MAX_CONTEXT_FILES) {
-        throw new Error(
-          `GEMINI_CONTEXT_TOO_MANY_FILES: declared context exceeds maximum of ${MAX_CONTEXT_FILES} files`,
-        )
-      }
-
-      const { buffer: buf } = readRegularFileNoFollow(
-        realFile,
-        MAX_CONTEXT_TOTAL_BYTES - totalBytes,
-        raw,
-        {
-          missing: 'GEMINI_CONTEXT_MISSING_FILE',
-          symlink: 'GEMINI_CONTEXT_SYMLINK_ESCAPE',
-          notFile: 'GEMINI_CONTEXT_NOT_REGULAR_FILE',
-          hardlink: 'GEMINI_CONTEXT_HARDLINK',
-          tooLarge: 'GEMINI_CONTEXT_TOO_LARGE',
-        },
-      )
-
-      const sha256 = sha256Hex(buf)
-
-      if (realBundleDir && realBundleDirPrefix) {
-        const destPath = resolve(realBundleDir, normalizedRelPath)
-        if (!destPath.startsWith(realBundleDirPrefix)) {
-          throw new Error(`GEMINI_CONTEXT_PATH_TRAVERSAL: bundle path escapes bundleDir: ${normalizedRelPath}`)
+      for (const raw of ctx.files) {
+        if (typeof raw !== 'string' || raw.trim().length === 0 || raw.includes('\0')) {
+          throw new Error('GEMINI_CONTEXT_INVALID_PATH: file path must be a non-empty relative path')
         }
-        mkdirSync(dirname(destPath), { recursive: true, mode: 0o700 })
-        writeFileNoFollow(destPath, buf, 0o600)
-        bundleFiles.push(normalizedRelPath)
+        if (isAbsolute(raw) || raw.startsWith('/') || raw.startsWith('\\') || /^[A-Za-z]:/.test(raw)) {
+          throw new Error(`GEMINI_CONTEXT_ABSOLUTE_PATH: absolute paths are not allowed: ${raw}`)
+        }
+        const rawSegments = raw.split(/[\\/]+/)
+        if (rawSegments.some((seg) => seg === '..')) {
+          throw new Error(`GEMINI_CONTEXT_PATH_TRAVERSAL: path traversal ("..") is not allowed: ${raw}`)
+        }
+        const preNormalized = posix.normalize(raw.replaceAll('\\', '/'))
+        if (
+          !preNormalized ||
+          preNormalized === '.' ||
+          preNormalized === '..' ||
+          preNormalized.startsWith('../')
+        ) {
+          throw new Error(`GEMINI_CONTEXT_PATH_TRAVERSAL: invalid relative path: ${raw}`)
+        }
+
+        const candidate = resolve(realCwd, raw)
+        if (!candidate.startsWith(realCwdPrefix)) {
+          throw new Error(`GEMINI_CONTEXT_PATH_TRAVERSAL: path escapes cwd: ${raw}`)
+        }
+
+        try {
+          lstatSync(candidate)
+        } catch (err) {
+          throw new Error(
+            `GEMINI_CONTEXT_MISSING_FILE: declared context file does not exist: ${raw} (${err instanceof Error ? err.message : String(err)})`,
+          )
+        }
+
+        let realFile: string
+        try {
+          realFile = realpathSync(candidate)
+        } catch (err) {
+          throw new Error(
+            `GEMINI_CONTEXT_MISSING_FILE: cannot resolve declared context file: ${raw} (${err instanceof Error ? err.message : String(err)})`,
+          )
+        }
+
+        if (!realFile.startsWith(realCwdPrefix)) {
+          throw new Error(`GEMINI_CONTEXT_SYMLINK_ESCAPE: resolved path escapes cwd: ${raw}`)
+        }
+
+        const rel = relative(realCwd, realFile)
+        if (!rel || rel === '.' || rel.startsWith('..') || isAbsolute(rel)) {
+          throw new Error(`GEMINI_CONTEXT_PATH_TRAVERSAL: resolved path escapes cwd: ${raw}`)
+        }
+
+        const normalizedRelPath = rel.split(sep).join('/')
+        if (seenRelPaths.has(normalizedRelPath)) continue
+
+        if (fileEvidence.length >= MAX_CONTEXT_FILES) {
+          throw new Error(
+            `GEMINI_CONTEXT_TOO_MANY_FILES: declared context exceeds maximum of ${MAX_CONTEXT_FILES} files`,
+          )
+        }
+
+        const { buffer: buf } = readRegularFileNoFollow(
+          realFile,
+          MAX_CONTEXT_TOTAL_BYTES - totalBytes,
+          raw,
+          {
+            missing: 'GEMINI_CONTEXT_MISSING_FILE',
+            symlink: 'GEMINI_CONTEXT_SYMLINK_ESCAPE',
+            notFile: 'GEMINI_CONTEXT_NOT_REGULAR_FILE',
+            hardlink: 'GEMINI_CONTEXT_HARDLINK',
+            tooLarge: 'GEMINI_CONTEXT_TOO_LARGE',
+          },
+        )
+
+        const sha256 = sha256Hex(buf)
+
+        if (realBundleDir && realBundleDirPrefix) {
+          const destPath = resolve(realBundleDir, normalizedRelPath)
+          if (!destPath.startsWith(realBundleDirPrefix)) {
+            throw new Error(`GEMINI_CONTEXT_PATH_TRAVERSAL: bundle path escapes bundleDir: ${normalizedRelPath}`)
+          }
+          mkdirSync(dirname(destPath), { recursive: true, mode: 0o700 })
+          writeFileExclusiveReadOnly(destPath, buf)
+          bundleFiles.push(normalizedRelPath)
+        }
+
+        seenRelPaths.add(normalizedRelPath)
+        resolvedFiles.push(normalizedRelPath)
+        fileEvidence.push({ path: normalizedRelPath, bytes: buf.length, sha256 })
+        totalBytes += buf.length
+      }
+    }
+
+    let legacyGitDiff: GeminiContextGitDiff | undefined
+    let diffBuf: Buffer | undefined
+    let gitDiffBytes = 0
+    let gitDiffSha256: string | undefined
+    let gitDiffSource: string | undefined
+    let frozenWriterDigest: string | undefined = opts.expectedWriter?.digest
+
+    if (opts.preparedDiff !== undefined) {
+      const pd = opts.preparedDiff
+      if (typeof pd.path !== 'string' || pd.path.trim().length === 0 || pd.path.includes('\0')) {
+        throw new Error('GEMINI_CONTEXT_DIFF_INVALID: preparedDiff.path must be a non-empty file path')
+      }
+      if (pd.allowedDir !== undefined) {
+        if (
+          typeof pd.allowedDir !== 'string' ||
+          pd.allowedDir.trim().length === 0 ||
+          pd.allowedDir.includes('\0')
+        ) {
+          throw new Error('GEMINI_CONTEXT_DIFF_INVALID: preparedDiff.allowedDir must be a non-empty directory path')
+        }
+        let realAllowedDir: string
+        try {
+          realAllowedDir = realpathSync(pd.allowedDir)
+        } catch (err) {
+          throw new Error(
+            `GEMINI_CONTEXT_DIFF_INVALID: cannot resolve preparedDiff.allowedDir: ${pd.allowedDir} (${err instanceof Error ? err.message : String(err)})`,
+          )
+        }
+        if (!statSync(realAllowedDir).isDirectory()) {
+          throw new Error(`GEMINI_CONTEXT_DIFF_INVALID: preparedDiff.allowedDir is not a directory: ${realAllowedDir}`)
+        }
+        const allowedPrefix = realAllowedDir.endsWith(sep) ? realAllowedDir : realAllowedDir + sep
+        let pdLst
+        try {
+          pdLst = lstatSync(pd.path)
+        } catch (err) {
+          throw new Error(
+            `GEMINI_CONTEXT_DIFF_MISSING: prepared diff does not exist: ${pd.path} (${err instanceof Error ? err.message : String(err)})`,
+          )
+        }
+        if (pdLst.isSymbolicLink()) {
+          throw new Error(`GEMINI_CONTEXT_DIFF_SYMLINK: refusing to read symlink prepared diff: ${pd.path}`)
+        }
+        const realDiffPath = realpathSync(pd.path)
+        if (!realDiffPath.startsWith(allowedPrefix)) {
+          throw new Error(`GEMINI_CONTEXT_DIFF_ESCAPE: prepared diff escapes allowedDir: ${pd.path}`)
+        }
       }
 
-      seenRelPaths.add(normalizedRelPath)
-      resolvedFiles.push(normalizedRelPath)
-      fileEvidence.push({ path: normalizedRelPath, bytes: buf.length, sha256 })
-      totalBytes += buf.length
-    }
-  }
-
-  let legacyGitDiff: GeminiContextGitDiff | undefined
-  let diffBuf: Buffer | undefined
-  let gitDiffBytes = 0
-  let gitDiffSha256: string | undefined
-  let gitDiffSource: string | undefined
-  let frozenWriterDigest: string | undefined = opts.expectedWriter?.digest
-
-  if (opts.preparedDiff !== undefined) {
-    const pd = opts.preparedDiff
-    if (typeof pd.path !== 'string' || pd.path.trim().length === 0 || pd.path.includes('\0')) {
-      throw new Error('GEMINI_CONTEXT_DIFF_INVALID: preparedDiff.path must be a non-empty file path')
-    }
-    if (pd.allowedDir !== undefined) {
-      if (
-        typeof pd.allowedDir !== 'string' ||
-        pd.allowedDir.trim().length === 0 ||
-        pd.allowedDir.includes('\0')
-      ) {
-        throw new Error('GEMINI_CONTEXT_DIFF_INVALID: preparedDiff.allowedDir must be a non-empty directory path')
-      }
-      let realAllowedDir: string
-      try {
-        realAllowedDir = realpathSync(pd.allowedDir)
-      } catch (err) {
+      const { buffer } = readRegularFileNoFollow(pd.path, MAX_DIFF_BYTES, pd.path, {
+        missing: 'GEMINI_CONTEXT_DIFF_MISSING',
+        symlink: 'GEMINI_CONTEXT_DIFF_SYMLINK',
+        notFile: 'GEMINI_CONTEXT_DIFF_NOT_FILE',
+        hardlink: 'GEMINI_CONTEXT_DIFF_HARDLINK',
+        tooLarge: 'GEMINI_CONTEXT_DIFF_TOO_LARGE',
+      })
+      const actualSha = sha256Hex(buffer)
+      if (pd.expectedSha256 !== undefined && actualSha !== pd.expectedSha256.toLowerCase()) {
         throw new Error(
-          `GEMINI_CONTEXT_DIFF_INVALID: cannot resolve preparedDiff.allowedDir: ${pd.allowedDir} (${err instanceof Error ? err.message : String(err)})`,
+          `GEMINI_CONTEXT_DIFF_INTEGRITY: prepared diff SHA-256 mismatch (expected ${pd.expectedSha256}, got ${actualSha})`,
         )
       }
-      if (!statSync(realAllowedDir).isDirectory()) {
-        throw new Error(`GEMINI_CONTEXT_DIFF_INVALID: preparedDiff.allowedDir is not a directory: ${realAllowedDir}`)
+      diffBuf = buffer
+      gitDiffBytes = buffer.length
+      if (gitDiffBytes > 0) gitDiffSha256 = actualSha
+      gitDiffSource = pd.source ?? 'prepared'
+    } else {
+      const localSections: string[] = []
+      const localSources: string[] = []
+      let localUsedBytes = 0
+
+      if (ctx?.gitDiff !== undefined) {
+        const { args, source } = resolveGitDiffArgs(ctx.gitDiff)
+        if (opts.hasGit === false) {
+          throw new Error('GEMINI_CONTEXT_NO_GIT: context.gitDiff requires a git workspace')
+        }
+        const gitDiffStr = runBoundedGitDiffString(realCwd, args, MAX_DIFF_BYTES - localUsedBytes)
+        localSources.push(source)
+        if (gitDiffStr.length > 0) {
+          localSections.push(gitDiffStr)
+          localUsedBytes += Buffer.byteLength(gitDiffStr, 'utf8')
+        }
+        legacyGitDiff = ctx.gitDiff
       }
-      const allowedPrefix = realAllowedDir.endsWith(sep) ? realAllowedDir : realAllowedDir + sep
-      let pdLst
-      try {
-        pdLst = lstatSync(pd.path)
-      } catch (err) {
-        throw new Error(
-          `GEMINI_CONTEXT_DIFF_MISSING: prepared diff does not exist: ${pd.path} (${err instanceof Error ? err.message : String(err)})`,
-        )
+
+      if (ctx?.includeWriterDiff) {
+        if (
+          !opts.expectedWriter ||
+          typeof opts.expectedWriter.digest !== 'string' ||
+          !opts.expectedWriter.digest.trim()
+        ) {
+          throw new Error(
+            'GEMINI_CONTEXT_WRITER_REQUIRED: context.includeWriterDiff requires an expectedWriter snapshot',
+          )
+        }
+        frozenWriterDigest = opts.expectedWriter.digest
+        const base = opts.expectedWriter.base
+        if (base !== undefined && base.length > 0) {
+          validateGitRef(base)
+        }
+        if (opts.hasGit !== false && base && isGitWorkTree(realCwd) && isValidGitRev(realCwd, base)) {
+          const writerDiff = captureGitWriterDiff(
+            realCwd,
+            base,
+            MAX_DIFF_BYTES - localUsedBytes,
+          )
+          localSources.push(`writer:${base}`)
+          if (writerDiff.length > 0) {
+            localSections.push(writerDiff)
+            localUsedBytes += Buffer.byteLength(writerDiff, 'utf8')
+          }
+          legacyGitDiff = { mode: 'ref', ref: base }
+        } else if (opts.expectedWriter.copyBaseDir) {
+          const copyDiff = computeCopyUnifiedDiff(
+            opts.expectedWriter.copyBaseDir,
+            realCwd,
+            MAX_DIFF_BYTES - localUsedBytes,
+          )
+          localSources.push('writer:copy')
+          if (copyDiff.length > 0) {
+            localSections.push(copyDiff)
+            localUsedBytes += Buffer.byteLength(copyDiff, 'utf8')
+          }
+        } else if (resolvedFiles.length === 0 && localUsedBytes === 0) {
+          throw new Error(
+            'GEMINI_CONTEXT_REQUIRED: Gemini Web review/audit tasks must declare context.files, context.gitDiff, or context.includeWriterDiff (with non-empty evidence) because Gemini Web cannot inspect local files autonomously.',
+          )
+        }
       }
-      if (pdLst.isSymbolicLink()) {
-        throw new Error(`GEMINI_CONTEXT_DIFF_SYMLINK: refusing to read symlink prepared diff: ${pd.path}`)
-      }
-      const realDiffPath = realpathSync(pd.path)
-      if (!realDiffPath.startsWith(allowedPrefix)) {
-        throw new Error(`GEMINI_CONTEXT_DIFF_ESCAPE: prepared diff escapes allowedDir: ${pd.path}`)
+
+      if (localSources.length > 0) {
+        const combined = combineDiffSections(localSections)
+        diffBuf = Buffer.from(combined, 'utf8')
+        if (diffBuf.length > MAX_DIFF_BYTES) {
+          throw new Error(
+            `GEMINI_CONTEXT_DIFF_TOO_LARGE: combined diff (${diffBuf.length} bytes) exceeds ${MAX_DIFF_BYTES} bytes limit`,
+          )
+        }
+        gitDiffBytes = diffBuf.length
+        if (gitDiffBytes > 0) gitDiffSha256 = sha256Hex(diffBuf)
+        gitDiffSource = localSources.join('+')
       }
     }
 
-    const { buffer } = readRegularFileNoFollow(pd.path, MAX_CONTEXT_TOTAL_BYTES, pd.path, {
-      missing: 'GEMINI_CONTEXT_DIFF_MISSING',
-      symlink: 'GEMINI_CONTEXT_DIFF_SYMLINK',
-      notFile: 'GEMINI_CONTEXT_DIFF_NOT_FILE',
-      hardlink: 'GEMINI_CONTEXT_DIFF_HARDLINK',
-      tooLarge: 'GEMINI_CONTEXT_DIFF_TOO_LARGE',
-    })
-    const actualSha = sha256Hex(buffer)
-    if (pd.expectedSha256 !== undefined && actualSha !== pd.expectedSha256.toLowerCase()) {
+    if (totalBytes + gitDiffBytes > MAX_CONTEXT_TOTAL_BYTES) {
       throw new Error(
-        `GEMINI_CONTEXT_DIFF_INTEGRITY: prepared diff SHA-256 mismatch (expected ${pd.expectedSha256}, got ${actualSha})`,
+        `GEMINI_CONTEXT_TOO_LARGE: total context files + diff (${totalBytes + gitDiffBytes} bytes) exceeds ${MAX_CONTEXT_TOTAL_BYTES} bytes limit`,
       )
     }
-    diffBuf = buffer
-    gitDiffBytes = buffer.length
-    if (gitDiffBytes > 0) gitDiffSha256 = actualSha
-    gitDiffSource = pd.source ?? 'prepared'
-  } else {
-    const localSections: string[] = []
-    const localSources: string[] = []
-    let localUsedBytes = 0
 
-    if (ctx?.gitDiff !== undefined) {
-      const { args, source } = resolveGitDiffArgs(ctx.gitDiff)
-      if (opts.hasGit === false) {
-        throw new Error('GEMINI_CONTEXT_NO_GIT: context.gitDiff requires a git workspace')
+    if (realBundleDir && realBundleDirPrefix && diffBuf && diffBuf.length > 0) {
+      let patchFileName = '.omen-context.diff'
+      let suffix = 1
+      while (seenRelPaths.has(patchFileName)) {
+        patchFileName = `.omen-context-${suffix++}.diff`
       }
-      const gitDiffStr = runBoundedGitDiffString(realCwd, args, MAX_CONTEXT_TOTAL_BYTES - localUsedBytes)
-      localSources.push(source)
-      if (gitDiffStr.length > 0) {
-        localSections.push(gitDiffStr)
-        localUsedBytes += Buffer.byteLength(gitDiffStr, 'utf8')
+      const patchDest = resolve(realBundleDir, patchFileName)
+      if (!patchDest.startsWith(realBundleDirPrefix)) {
+        throw new Error(`GEMINI_CONTEXT_PATH_TRAVERSAL: patch file escapes bundleDir: ${patchFileName}`)
       }
-      legacyGitDiff = ctx.gitDiff
+      writeFileExclusiveReadOnly(patchDest, diffBuf)
+      bundleFiles.push(patchFileName)
     }
 
-    if (ctx?.includeWriterDiff) {
-      if (
-        !opts.expectedWriter ||
-        typeof opts.expectedWriter.digest !== 'string' ||
-        !opts.expectedWriter.digest.trim()
-      ) {
-        throw new Error(
-          'GEMINI_CONTEXT_WRITER_REQUIRED: context.includeWriterDiff requires an expectedWriter snapshot',
-        )
-      }
-      frozenWriterDigest = opts.expectedWriter.digest
-      const base = opts.expectedWriter.base
-      if (base !== undefined && base.length > 0) {
-        validateGitRef(base)
-      }
-      if (opts.hasGit !== false && base && isGitWorkTree(realCwd) && isValidGitRev(realCwd, base)) {
-        const writerDiff = captureGitWriterDiff(
-          realCwd,
-          base,
-          MAX_CONTEXT_TOTAL_BYTES - localUsedBytes,
-        )
-        localSources.push(`writer:${base}`)
-        if (writerDiff.length > 0) {
-          localSections.push(writerDiff)
-          localUsedBytes += Buffer.byteLength(writerDiff, 'utf8')
-        }
-        legacyGitDiff = { mode: 'ref', ref: base }
-      } else if (opts.expectedWriter.copyBaseDir) {
-        const copyDiff = computeCopyUnifiedDiff(
-          opts.expectedWriter.copyBaseDir,
-          realCwd,
-          MAX_CONTEXT_TOTAL_BYTES - localUsedBytes,
-        )
-        localSources.push('writer:copy')
-        if (copyDiff.length > 0) {
-          localSections.push(copyDiff)
-          localUsedBytes += Buffer.byteLength(copyDiff, 'utf8')
-        }
-      } else if (resolvedFiles.length === 0 && localUsedBytes === 0) {
-        throw new Error(
-          'GEMINI_CONTEXT_REQUIRED: Gemini Web review/audit tasks must declare context.files, context.gitDiff, or context.includeWriterDiff (with non-empty evidence) because Gemini Web cannot inspect local files autonomously.',
-        )
-      }
+    if (
+      ((isCodeReviewRole(opts.role) && !opts.resuming) ||
+        Boolean(opts.requireContext) ||
+        Boolean(opts.expectedWriter)) &&
+      resolvedFiles.length === 0 &&
+      gitDiffBytes === 0
+    ) {
+      throw new Error(
+        'GEMINI_CONTEXT_REQUIRED: Gemini Web review/audit tasks must declare context.files, context.gitDiff, or context.includeWriterDiff (with non-empty evidence) because Gemini Web cannot inspect local files autonomously.',
+      )
     }
 
-    if (localSources.length > 0) {
-      const combined = combineDiffSections(localSections)
-      diffBuf = Buffer.from(combined, 'utf8')
-      if (diffBuf.length > MAX_CONTEXT_TOTAL_BYTES) {
-        throw new Error(
-          `GEMINI_CONTEXT_DIFF_TOO_LARGE: combined diff (${diffBuf.length} bytes) exceeds ${MAX_CONTEXT_TOTAL_BYTES} bytes limit`,
-        )
-      }
-      gitDiffBytes = diffBuf.length
-      if (gitDiffBytes > 0) gitDiffSha256 = sha256Hex(diffBuf)
-      gitDiffSource = localSources.join('+')
+    if (realBundleDir) {
+      sealBundleDirReadOnly(realBundleDir)
     }
-  }
 
-  if (realBundleDir && realBundleDirPrefix && diffBuf && diffBuf.length > 0) {
-    let patchFileName = '.omen-context.diff'
-    let suffix = 1
-    while (seenRelPaths.has(patchFileName)) {
-      patchFileName = `.omen-context-${suffix++}.diff`
+    const evidence: GeminiContextEvidence = {
+      files: fileEvidence,
+      totalBytes,
+      gitDiffBytes,
+      ...(gitDiffSha256 !== undefined ? { gitDiffSha256 } : {}),
+      ...(gitDiffSource !== undefined ? { gitDiffSource } : {}),
+      ...(frozenWriterDigest !== undefined ? { frozenWriterDigest } : {}),
+      truncated: false,
     }
-    const patchDest = resolve(realBundleDir, patchFileName)
-    if (!patchDest.startsWith(realBundleDirPrefix)) {
-      throw new Error(`GEMINI_CONTEXT_PATH_TRAVERSAL: patch file escapes bundleDir: ${patchFileName}`)
+
+    return {
+      files: resolvedFiles,
+      ...(realBundleDir !== undefined ? { bundleDir: realBundleDir, bundleFiles } : {}),
+      ...(realBundleDir === undefined && legacyGitDiff !== undefined ? { gitDiff: legacyGitDiff } : {}),
+      evidence,
     }
-    writeFileNoFollow(patchDest, diffBuf, 0o600)
-    bundleFiles.push(patchFileName)
-  }
-
-  if (
-    ((isCodeReviewRole(opts.role) && !opts.resuming) || Boolean(opts.expectedWriter)) &&
-    resolvedFiles.length === 0 &&
-    gitDiffBytes === 0
-  ) {
-    throw new Error(
-      'GEMINI_CONTEXT_REQUIRED: Gemini Web review/audit tasks must declare context.files, context.gitDiff, or context.includeWriterDiff (with non-empty evidence) because Gemini Web cannot inspect local files autonomously.',
-    )
-  }
-
-  const evidence: GeminiContextEvidence = {
-    files: fileEvidence,
-    totalBytes,
-    gitDiffBytes,
-    ...(gitDiffSha256 !== undefined ? { gitDiffSha256 } : {}),
-    ...(gitDiffSource !== undefined ? { gitDiffSource } : {}),
-    ...(frozenWriterDigest !== undefined ? { frozenWriterDigest } : {}),
-    truncated: false,
-  }
-
-  return {
-    files: resolvedFiles,
-    ...(realBundleDir !== undefined ? { bundleDir: realBundleDir, bundleFiles } : {}),
-    ...(realBundleDir === undefined && legacyGitDiff !== undefined ? { gitDiff: legacyGitDiff } : {}),
-    evidence,
+  } catch (err) {
+    if (createdBundleDir && realBundleDir) {
+      try {
+        cleanupSealedBundleDir(realBundleDir)
+      } catch {}
+    }
+    throw err
   }
 }
 

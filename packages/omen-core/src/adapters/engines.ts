@@ -20,9 +20,29 @@ type Emit = (e: Event) => void
 export function classify(error: Event): Pick<Outcome, 'fault' | 'reason' | 'delay'> {
   const e = error?.error || error || {}
   const status = Number(
-    e.httpStatus ?? e.statusCode ?? e.data?.statusCode ?? e.status ?? e.data?.status,
+    e.httpStatus ??
+      error?.httpStatus ??
+      e.statusCode ??
+      error?.statusCode ??
+      e.data?.statusCode ??
+      e.status ??
+      e.data?.status ??
+      error?.status,
   )
   const info = e.codexErrorInfo ?? e.data?.codexErrorInfo
+  const symbolic = [
+    error?.status,
+    error?.error?.status,
+    error?.errorCode,
+    error?.error?.errorCode,
+    error?.error?.code,
+    error?.code,
+    e.status,
+    e.errorCode,
+    e.code,
+  ]
+    .filter((v) => v !== undefined && v !== null && String(v) !== '')
+    .join(' ')
   const code = [
     e.type,
     e.reason,
@@ -33,7 +53,9 @@ export function classify(error: Event): Pick<Outcome, 'fault' | 'reason' | 'dela
     .join(' ')
     .toLowerCase()
   const reason = String(
-    typeof e === 'string' ? e : e.message || e.data?.message || code || 'Unknown engine error',
+    typeof e === 'string'
+      ? e
+      : e.message || e.data?.message || code || symbolic || 'Unknown engine error',
   ).slice(0, 400)
   const match = (re: RegExp) => re.test(code + ' ' + reason.toLowerCase())
   let fault: Fault = 'unknown'
@@ -46,8 +68,9 @@ export function classify(error: Event): Pick<Outcome, 'fault' | 'reason' | 'dela
   else if (match(/context.window|contextwindow|context_length/)) fault = 'context'
   else if (
     status === 401 ||
+    /\bunauthenticated\b/i.test(symbolic) ||
     match(
-      /unauthorized|invalid_api_key|provider\.auth|sign-in expired|authentication (?:required|failed or timed out)/,
+      /unauthorized|unauthenticated|invalid_api_key|provider\.auth|sign-in expired|authentication (?:required|failed or timed out)/,
     )
   )
     fault = 'auth'
@@ -56,10 +79,15 @@ export function classify(error: Event): Pick<Outcome, 'fault' | 'reason' | 'dela
     fault = 'quota'
   else if (
     status === 429 ||
+    /\bresource_exhausted\b/i.test(symbolic) ||
     match(/\bhttp\s*429\b|rate.limit|resource_exhausted|too many requests/i)
   )
     fault = 'limit'
-  else if (status === 503 || match(/overloaded|\bservice unavailable\b|\bhttp(?: status)? 503\b/))
+  else if (
+    status === 503 ||
+    /\b(?:unavailable|overloaded)\b/i.test(symbolic) ||
+    match(/overloaded|\bservice unavailable\b|\bhttp(?: status)? 503\b/)
+  )
     fault = 'overload'
   else if (
     status === 500 ||

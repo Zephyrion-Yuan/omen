@@ -1,11 +1,11 @@
 import type { ChildProcessWithoutNullStreams } from 'node:child_process'
-import { rmSync } from 'node:fs'
 import { createInterface } from 'node:readline'
 import { dirname, join } from 'node:path'
 import type { ActualAttribution, ContextEvidence, Job, Outcome } from '../types.js'
 import { check, err, prepareFailure } from '../paths.js'
 import { VERSION } from '../version.js'
 import {
+  cleanupSealedBundleDir,
   prepareGeminiContext,
   readBoundedGeminiOutput,
   type PreparedGeminiContext,
@@ -15,7 +15,7 @@ import { classify } from './engines.js'
 type Frame = Record<string, any>
 type Emit = (f: Frame) => void
 
-const MAX_FRAME_BYTES = 4 * 1024 * 1024
+const MAX_FRAME_BYTES = 12 * 1024 * 1024
 const CANCEL_TIMEOUT_MS = 4000
 const MAX_RUN_TIMEOUT_MS = 86_400_000
 const TERMINAL_STATUSES = new Set([
@@ -29,10 +29,12 @@ const TERMINAL_STATUSES = new Set([
 
 export function parseToolPayload(resp: any): Record<string, any> {
   if (!resp || typeof resp !== 'object') {
-    return { ok: false, error: 'Malformed MCP response' }
+    return { ok: false, error: 'Malformed MCP response', malformed: true }
   }
   if (resp.error !== undefined && resp.error !== null) {
     const e = resp.error
+    const rpcCode = typeof e === 'object' && typeof e.code === 'number' ? e.code : undefined
+    const status = typeof e === 'object' && e.status !== undefined ? e.status : undefined
     const message =
       typeof e === 'string'
         ? e
@@ -41,33 +43,66 @@ export function parseToolPayload(resp: any): Record<string, any> {
           : typeof e === 'object' && e.code !== undefined
             ? `MCP RPC error ${String(e.code)}`
             : 'MCP JSON-RPC error'
-    return { ok: false, error: message }
+    return {
+      ok: false,
+      error: message,
+      rpcError: true,
+      ...(rpcCode !== undefined ? { rpcCode } : {}),
+      ...(status !== undefined ? { status } : {}),
+    }
   }
+  const isToolError = Boolean(resp.result?.isError)
   const content = resp.result?.content
   if (!Array.isArray(content) || content.length === 0 || typeof content[0]?.text !== 'string') {
-    return { ok: false, error: 'Missing MCP tool payload text' }
+    return {
+      ok: false,
+      error: 'Missing MCP tool payload text',
+      isToolError,
+      malformed: true,
+    }
   }
   try {
     const parsed = JSON.parse(content[0].text)
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      if (resp.result?.isError === true) {
-        return { ok: false, error: content[0].text.trim().slice(0, 400) || 'MCP tool error' }
+      if (isToolError) {
+        return {
+          ok: false,
+          error: content[0].text.trim().slice(0, 400) || 'MCP tool error',
+          isToolError: true,
+          malformed: true,
+        }
       }
-      return { ok: false, error: 'Malformed MCP tool payload JSON' }
+      return {
+        ok: false,
+        error: 'Malformed MCP tool payload JSON',
+        isToolError: false,
+        malformed: true,
+      }
     }
-    if (resp.result?.isError === true && parsed.ok !== false) {
+    if (isToolError) {
       return {
         ...parsed,
         ok: false,
+        isToolError: true,
         error: typeof parsed.error === 'string' && parsed.error ? parsed.error : 'MCP tool error',
       }
     }
     return parsed
   } catch {
-    if (resp.result?.isError === true) {
-      return { ok: false, error: content[0].text.trim().slice(0, 400) || 'MCP tool error' }
+    if (isToolError) {
+      return {
+        ok: false,
+        error: content[0].text.trim().slice(0, 400) || 'MCP tool error',
+        isToolError: true,
+        malformed: true,
+      }
     }
-    return { ok: false, error: 'Malformed MCP tool payload JSON' }
+    return {
+      ok: false,
+      error: 'Malformed MCP tool payload JSON',
+      isToolError: false,
+      malformed: true,
+    }
   }
 }
 
@@ -87,14 +122,30 @@ export function classifyGeminiError(obj: any): Pick<Outcome, 'fault' | 'reason' 
   const code = isObj
     ? (obj.errorCode ?? obj.code ?? nested?.errorCode ?? nested?.code)
     : undefined
-  const statusRaw = isObj
-    ? (obj.httpStatus ?? obj.status ?? obj.statusCode ?? nested?.httpStatus ?? nested?.status)
+  const toNumericHttpStatus = (...vals: unknown[]): number => {
+    for (const v of vals) {
+      if (typeof v === 'number' && Number.isFinite(v) && v >= 100 && v <= 599) return v
+      if (typeof v === 'string' && /^\d+$/.test(v.trim())) {
+        const n = Number(v)
+        if (n >= 100 && n <= 599) return n
+      }
+    }
+    return NaN
+  }
+  const status = isObj
+    ? toNumericHttpStatus(
+        obj.httpStatus,
+        obj.statusCode,
+        obj.status,
+        nested?.httpStatus,
+        nested?.statusCode,
+        nested?.status,
+        nested?.code,
+      )
+    : NaN
+  const symbolicStatus = isObj
+    ? [obj.status, nested?.status].find((v) => typeof v === 'string' && v.trim() !== '')
     : undefined
-  const status =
-    typeof statusRaw === 'number' ||
-    (typeof statusRaw === 'string' && /^\d+$/.test(statusRaw.trim()))
-      ? Number(statusRaw)
-      : NaN
   const retryAfter = isObj ? (obj.retryAfter ?? nested?.retryAfter) : undefined
   const retryAfterMs = isObj ? (obj.retryAfterMs ?? nested?.retryAfterMs) : undefined
   const delayNum = Number(
@@ -106,8 +157,19 @@ export function classifyGeminiError(obj: any): Pick<Outcome, 'fault' | 'reason' 
         : NaN),
   )
   const delay = Number.isFinite(delayNum) && delayNum > 0 ? delayNum : undefined
-  const reason = String(message || code || 'Unknown Gemini error').slice(0, 400)
-  const combined = [code, message]
+  const reason = String(message || code || symbolicStatus || 'Unknown Gemini error').slice(0, 400)
+  const combined = [
+    typeof obj === 'string' ? obj : undefined,
+    isObj && typeof obj.error === 'string' ? obj.error : undefined,
+    isObj ? obj.message : undefined,
+    isObj ? obj.errorCode : undefined,
+    isObj ? obj.code : undefined,
+    isObj ? obj.status : undefined,
+    nested?.message,
+    nested?.errorCode,
+    nested?.code,
+    nested?.status,
+  ]
     .filter((v) => v !== undefined && v !== null && String(v) !== '')
     .join(' ')
 
@@ -135,7 +197,8 @@ export function classifyGeminiError(obj: any): Pick<Outcome, 'fault' | 'reason' 
   return classify({
     message,
     code,
-    status: Number.isFinite(status) ? status : undefined,
+    errorCode: isObj ? (obj.errorCode ?? nested?.errorCode) : undefined,
+    status: Number.isFinite(status) ? status : symbolicStatus,
     retryAfter,
     retryAfterMs,
   })
@@ -166,6 +229,8 @@ type Call = {
   cancelPromise?: Promise<void>
   cleanupAbort?: () => void
 }
+
+const bestSession = (c: Call) => c.conversationId || c.sessionId
 
 export class GeminiMux {
   private sequence = 0
@@ -255,7 +320,7 @@ export class GeminiMux {
       const dir = c.bundleDir
       c.bundleDir = undefined
       try {
-        rmSync(dir, { recursive: true, force: true })
+        cleanupSealedBundleDir(dir)
       } catch {}
     }
     c.resolve(outcome)
@@ -281,8 +346,9 @@ export class GeminiMux {
         ])
         const payload = parseToolPayload(resp)
         if (payload.ok !== false && Array.isArray(payload.items)) {
-          const item =
-            payload.items.find((it: any) => it?.sessionId === sid) ?? payload.items[0]
+          const item = payload.items.find(
+            (it: any) => it?.sessionId === sid && (!c.runId || !it?.runId || it.runId === c.runId),
+          )
           if (item?.cloudStopped === true) {
             c.cloudStoppedConfirmed = true
           }
@@ -313,7 +379,7 @@ export class GeminiMux {
         uncertain: forceUncertain ? true : !c.cloudStoppedConfirmed,
         reason,
         ...(c.webUrl ? { webUrl: c.webUrl } : {}),
-        ...(c.conversationId ? { session: c.conversationId } : {}),
+        ...(bestSession(c) ? { session: bestSession(c) } : {}),
         ...(c.contextEvidence ? { contextEvidence: c.contextEvidence } : {}),
       })
     })()
@@ -351,7 +417,7 @@ export class GeminiMux {
           uncertain: true,
           reason: 'Gemini cancellation timed out while submission pending',
           ...(c.webUrl ? { webUrl: c.webUrl } : {}),
-          ...(c.conversationId ? { session: c.conversationId } : {}),
+          ...(bestSession(c) ? { session: bestSession(c) } : {}),
           ...(c.contextEvidence ? { contextEvidence: c.contextEvidence } : {}),
         })
       }, CANCEL_TIMEOUT_MS)
@@ -384,6 +450,7 @@ export class GeminiMux {
         cwd: this.cwd,
         context: j.context,
         role: j.role,
+        requireContext: j.requireContext,
         bundleDir: attemptBundleDir,
         preparedDiff: j.preparedDiffPath
           ? {
@@ -410,7 +477,7 @@ export class GeminiMux {
       })
     } catch (e) {
       try {
-        rmSync(attemptBundleDir, { recursive: true, force: true })
+        cleanupSealedBundleDir(attemptBundleDir)
       } catch {}
       return prepareFailure(e)
     }
@@ -549,17 +616,35 @@ export class GeminiMux {
           }
 
           if (payload.ok === false) {
-            if (payload.code === 'auth_expired') {
+            if (typeof payload.sessionId === 'string' && payload.sessionId && !c.sessionId) {
+              c.sessionId = payload.sessionId
+            }
+            if (
+              typeof payload.conversationId === 'string' &&
+              payload.conversationId &&
+              !c.conversationId
+            ) {
+              c.conversationId = payload.conversationId
+            }
+            if (typeof payload.webUrl === 'string' && payload.webUrl && !c.webUrl) {
+              c.webUrl = payload.webUrl
+            }
+            const structuredToolRejection = payload.rpcError !== true && payload.malformed !== true
+            if (structuredToolRejection && payload.code === 'auth_expired') {
               this.settle(c, {
                 answer: '',
                 fault: 'auth',
+                prepareFailed: true,
                 uncertain: false,
                 reason: payload.error || 'Gemini auth expired',
                 contextEvidence,
               })
               return
             }
-            if (payload.code === 'capacity-full' || payload.code === 'session-busy') {
+            if (
+              structuredToolRejection &&
+              (payload.code === 'capacity-full' || payload.code === 'session-busy')
+            ) {
               this.settle(c, {
                 answer: '',
                 fault: 'transport',
@@ -571,12 +656,41 @@ export class GeminiMux {
               })
               return
             }
-            if (c.cancelled) {
+            if (c.cancelled && payload.rpcCode === -32800) {
               this.settle(c, {
                 answer: '',
                 fault: 'task',
                 uncertain: false,
                 reason: payload.error || 'Gemini turn cancelled',
+                ...(c.webUrl ? { webUrl: c.webUrl } : {}),
+                ...(bestSession(c) ? { session: bestSession(c) } : {}),
+                contextEvidence,
+              })
+              return
+            }
+            if (
+              payload.rpcCode === -32602 ||
+              (structuredToolRejection &&
+                (payload.code === 'invalid_arguments' || payload.code === 'invalid_input'))
+            ) {
+              this.settle(c, {
+                answer: '',
+                ...classifyGeminiError(payload),
+                uncertain: false,
+                ...(c.webUrl ? { webUrl: c.webUrl } : {}),
+                ...(bestSession(c) ? { session: bestSession(c) } : {}),
+                contextEvidence,
+              })
+              return
+            }
+            if (c.cancelled) {
+              this.settle(c, {
+                answer: '',
+                fault: 'task',
+                uncertain: true,
+                reason: payload.error || 'Gemini turn cancelled',
+                ...(c.webUrl ? { webUrl: c.webUrl } : {}),
+                ...(bestSession(c) ? { session: bestSession(c) } : {}),
                 contextEvidence,
               })
               return
@@ -584,7 +698,9 @@ export class GeminiMux {
             this.settle(c, {
               answer: '',
               ...classifyGeminiError(payload),
-              uncertain: false,
+              uncertain: true,
+              ...(c.webUrl ? { webUrl: c.webUrl } : {}),
+              ...(bestSession(c) ? { session: bestSession(c) } : {}),
               contextEvidence,
             })
             return
@@ -597,13 +713,16 @@ export class GeminiMux {
           const webUrl = typeof payload.webUrl === 'string' ? payload.webUrl : undefined
 
           if (!sessionId || !runId) {
+            if (sessionId && !c.sessionId) c.sessionId = sessionId
+            if (conversationId && !c.conversationId) c.conversationId = conversationId
+            if (webUrl && !c.webUrl) c.webUrl = webUrl
             this.settle(c, {
               answer: '',
               fault: 'transport',
               uncertain: true,
               reason: 'Gemini run response missing sessionId or runId',
-              ...(webUrl ? { webUrl } : {}),
-              ...(conversationId ? { session: conversationId } : {}),
+              ...(c.webUrl ? { webUrl: c.webUrl } : {}),
+              ...(bestSession(c) ? { session: bestSession(c) } : {}),
               contextEvidence,
             })
             return
@@ -680,7 +799,7 @@ export class GeminiMux {
                   uncertain: true,
                   reason: waitPayload.error || 'Gemini auth expired',
                   ...(c.webUrl ? { webUrl: c.webUrl } : {}),
-                  ...(c.conversationId ? { session: c.conversationId } : {}),
+                  ...(bestSession(c) ? { session: bestSession(c) } : {}),
                   contextEvidence,
                 })
                 return
@@ -690,19 +809,33 @@ export class GeminiMux {
                 ...classifyGeminiError(waitPayload),
                 uncertain: true,
                 ...(c.webUrl ? { webUrl: c.webUrl } : {}),
-                ...(c.conversationId ? { session: c.conversationId } : {}),
+                ...(bestSession(c) ? { session: bestSession(c) } : {}),
                 contextEvidence,
               })
               return
             }
 
             const items = Array.isArray(waitPayload.items) ? waitPayload.items : []
-            const item =
-              items.find(
-                (it: any) => it?.sessionId === sessionId && (!it.runId || it.runId === runId),
-              ) ?? items[0]
+            const item = items.find((it: any) => it?.sessionId === sessionId && it?.runId === runId)
 
-            if (!item || item.status === 'not-found') {
+            if (!item) {
+              if (c.cancelPromise) {
+                await c.cancelPromise
+                if (c.settled) return
+              }
+              this.settle(c, {
+                answer: '',
+                fault: 'transport',
+                uncertain: true,
+                reason: 'Gemini wait response missing matching sessionId/runId',
+                ...(bestSession(c) ? { session: bestSession(c) } : {}),
+                ...(c.webUrl ? { webUrl: c.webUrl } : {}),
+                contextEvidence,
+              })
+              return
+            }
+
+            if (item.status === 'not-found') {
               if (c.cancelPromise) {
                 await c.cancelPromise
                 if (c.settled) return
@@ -713,7 +846,7 @@ export class GeminiMux {
                 uncertain: true,
                 reason: 'Gemini run not found',
                 ...(c.webUrl ? { webUrl: c.webUrl } : {}),
-                ...(c.conversationId ? { session: c.conversationId } : {}),
+                ...(bestSession(c) ? { session: bestSession(c) } : {}),
                 contextEvidence,
               })
               return
@@ -778,7 +911,7 @@ export class GeminiMux {
                     uncertain: true,
                     reason: 'Gemini full output unreadable: ' + err(e),
                     ...(itemWebUrl ? { webUrl: itemWebUrl } : {}),
-                    ...(c.conversationId ? { session: c.conversationId } : {}),
+                    ...(bestSession(c) ? { session: bestSession(c) } : {}),
                     actual,
                     contextEvidence,
                   })
@@ -819,7 +952,7 @@ export class GeminiMux {
                   (item.blockingCard?.summary || 'Gemini requires user input') +
                   (itemWebUrl ? ' (' + itemWebUrl + ')' : ''),
                 ...(itemWebUrl ? { webUrl: itemWebUrl } : {}),
-                ...(c.conversationId ? { session: c.conversationId } : {}),
+                ...(bestSession(c) ? { session: bestSession(c) } : {}),
                 actual,
                 contextEvidence,
               })
@@ -833,7 +966,7 @@ export class GeminiMux {
                 uncertain: !c.cloudStoppedConfirmed,
                 reason: 'Gemini turn cancelled',
                 ...(itemWebUrl ? { webUrl: itemWebUrl } : {}),
-                ...(c.conversationId ? { session: c.conversationId } : {}),
+                ...(bestSession(c) ? { session: bestSession(c) } : {}),
                 contextEvidence,
               })
               return
@@ -848,7 +981,7 @@ export class GeminiMux {
                   item.error ||
                   (item.status === 'stale' ? 'Gemini turn became stale' : 'Gemini turn timed out'),
                 ...(itemWebUrl ? { webUrl: itemWebUrl } : {}),
-                ...(c.conversationId ? { session: c.conversationId } : {}),
+                ...(bestSession(c) ? { session: bestSession(c) } : {}),
                 contextEvidence,
               })
               return
@@ -861,7 +994,7 @@ export class GeminiMux {
                 uncertain: true,
                 reason: item.error || 'Gemini auth expired',
                 ...(itemWebUrl ? { webUrl: itemWebUrl } : {}),
-                ...(c.conversationId ? { session: c.conversationId } : {}),
+                ...(bestSession(c) ? { session: bestSession(c) } : {}),
                 actual,
                 contextEvidence,
               })
@@ -874,7 +1007,7 @@ export class GeminiMux {
                 uncertain: true,
                 reason: item.error || 'Gemini completed without returning any text',
                 ...(itemWebUrl ? { webUrl: itemWebUrl } : {}),
-                ...(c.conversationId ? { session: c.conversationId } : {}),
+                ...(bestSession(c) ? { session: bestSession(c) } : {}),
                 actual,
                 contextEvidence,
               })
@@ -885,7 +1018,7 @@ export class GeminiMux {
               ...classifyGeminiError(item),
               uncertain: true,
               ...(itemWebUrl ? { webUrl: itemWebUrl } : {}),
-              ...(c.conversationId ? { session: c.conversationId } : {}),
+              ...(bestSession(c) ? { session: bestSession(c) } : {}),
               actual,
               contextEvidence,
             })
@@ -902,7 +1035,7 @@ export class GeminiMux {
               uncertain: true,
               reason: err(e),
               ...(c.webUrl ? { webUrl: c.webUrl } : {}),
-              ...(c.conversationId ? { session: c.conversationId } : {}),
+              ...(bestSession(c) ? { session: bestSession(c) } : {}),
               contextEvidence,
             })
           }
@@ -940,7 +1073,19 @@ export class GeminiMux {
   private async read() {
     try {
       for await (const line of createInterface({ input: this.p.stdout, crlfDelay: Infinity })) {
-        check(Buffer.byteLength(line) <= MAX_FRAME_BYTES, 'Oversized Gemini MCP frame')
+        if (Buffer.byteLength(line) > MAX_FRAME_BYTES) {
+          const match = line.slice(0, 512).match(/^.{0,256}"id"\s*:\s*(\d+)/)
+          const id = match ? Number(match[1]) : NaN
+          if (Number.isSafeInteger(id)) {
+            const pending = this.pendingRpc.get(id)
+            if (pending) {
+              this.pendingRpc.delete(id)
+              pending.reject(Error('Oversized Gemini MCP frame'))
+              continue
+            }
+          }
+          throw Error('Oversized Gemini MCP frame')
+        }
         if (line.trim()) this.frame(JSON.parse(line))
       }
     } catch {}
@@ -962,7 +1107,7 @@ export class GeminiMux {
               uncertain: true,
               reason: 'Gemini MCP protocol closed',
               ...(c.webUrl ? { webUrl: c.webUrl } : {}),
-              ...(c.conversationId ? { session: c.conversationId } : {}),
+              ...(bestSession(c) ? { session: bestSession(c) } : {}),
               ...(c.contextEvidence ? { contextEvidence: c.contextEvidence } : {}),
             },
       )
