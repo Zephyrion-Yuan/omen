@@ -1174,7 +1174,7 @@ test('Wave 4 regressions: R1-07/09/11/14/15/16 & Neon #5/#6/#8/#9', async (t) =>
     JSON.stringify({
       authStatus: 'ok',
       cookie: 'SID=abc',
-      availableModels: [
+      models: [
         { id: '0123456789abcdef', displayName: 'Thinking', modeCategory: 'MODE_CATEGORY_THINKING' },
         { displayName: 'Flash Lite', modeCategory: 'MODE_CATEGORY_FLASH_LITE' },
         { displayName: 'Pro', modeCategory: 'MODE_CATEGORY_PRO' },
