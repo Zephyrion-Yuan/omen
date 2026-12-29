@@ -44,18 +44,20 @@ const { GEMINI_EGRESS_HOSTS, inspectProviderEgress, allowHost } =
 const { authorized, securityFingerprint } = await import('../dist/fingerprints.js')
 const {
   engineBinaryName,
+  findGeminiPackageRoot,
   nodeSupportsGlobalProxy,
   packageRequiresGlobalProxy,
   resolveGeminiNode,
   resolveEngineLaunch,
   inspectGeminiRuntime,
   sandbox,
+  accountArgs,
 } = await import('../dist/sandbox.js')
 const { startDarwinBox } = await import('../dist/sandbox-darwin.js')
 const { allowedProfileFiles, profileHome, generation } = await import('../dist/profiles.js')
 const { sanitizeGeminiAuth, importProfile } = await import('../dist/auth-import.js')
 const { status: authStatus } = await import('../dist/auth.js')
-const { GeminiMux } = await import('../dist/adapters/gemini-mux.js')
+const { GeminiMux, parseToolPayload, classifyGeminiError } = await import('../dist/adapters/gemini-mux.js')
 const { Connection, prepareGeminiHostState } = await import('../dist/adapters/engines.js')
 const { snapshotSession, restoreSession, archivePath } = await import('../dist/sessions.js')
 const { layout, eligible } = await import('../dist/pool.js')
@@ -952,9 +954,10 @@ test('engines.ts Connection & gemini-mux: [ECHO_ARGS] passes explicit context.fi
         const echoed = JSON.parse(res1.answer)
         assert.equal(echoed.model, 'neon')
         assert.equal(echoed.reasoningEffort, 'high')
-        assert.equal(echoed.cwd, repoDir)
-        assert.deepEqual(echoed.files, ['src/app.ts'])
-        assert.equal(echoed.gitDiff, 'working')
+        assert.equal(echoed.cwd, join(connDataDir, 'inputs', 'echo-1'))
+        assert.deepEqual(echoed.files, ['src/app.ts', '.omen-context.diff'])
+        assert.equal(echoed.gitDiff, undefined)
+        assert.equal(existsSync(join(connDataDir, 'inputs', 'echo-1')), false, 'per-attempt bundleDir must be cleaned up after settlement')
         assert.equal(res1.contextEvidence?.files.length, 1)
         assert.deepEqual(res1.contextEvidence?.files[0], {
           path: 'src/app.ts',
@@ -962,6 +965,7 @@ test('engines.ts Connection & gemini-mux: [ECHO_ARGS] passes explicit context.fi
           sha256: sha256(modifiedContent),
         })
         assert.ok((res1.contextEvidence?.gitDiffBytes ?? 0) > 0)
+        assert.match(res1.contextEvidence?.gitDiffSha256 ?? '', /^[0-9a-f]{64}$/)
         assert.equal(res1.contextEvidence?.gitDiffSource, 'working')
         assert.equal(res1.contextEvidence?.truncated, false)
 
@@ -1020,7 +1024,10 @@ test('sessions.ts: snapshotSession and restoreSession archive ONLY sanitized con
   assert.deepEqual(JSON.parse(archiveText), {
     engine: 'gemini',
     sid,
+    sessionId: sid,
     conversationId: cid,
+    requestId: 'r_req_001',
+    responseId: 'rc_resp_002',
     parentRequestId: 'r_req_001',
     parentResponseId: 'rc_resp_002',
   })
@@ -1032,14 +1039,49 @@ test('sessions.ts: snapshotSession and restoreSession archive ONLY sanitized con
   const restoredStubPath = join(dstDataDir, 'sessions', `${sid}.json`)
   assert.equal(existsSync(restoredStubPath), true)
   assert.equal(lstatSync(restoredStubPath).mode & 0o777, 0o600)
-  assert.deepEqual(JSON.parse(readFileSync(restoredStubPath, 'utf8')), {
-    sessionId: sid,
-    conversationId: cid,
-    requestId: 'r_req_001',
-    responseId: 'rc_resp_002',
-    status: 'completed',
-    resumable: true,
+  const restoredObj = JSON.parse(readFileSync(restoredStubPath, 'utf8'))
+  assert.equal(restoredObj.sessionId, sid)
+  assert.equal(restoredObj.conversationId, cid)
+  assert.equal(restoredObj.requestId, 'r_req_001')
+  assert.equal(restoredObj.responseId, 'rc_resp_002')
+  assert.equal(restoredObj.parentRequestId, 'r_req_001')
+  assert.equal(restoredObj.parentResponseId, 'rc_resp_002')
+  assert.equal(restoredObj.status, 'completed')
+  assert.equal(restoredObj.resumable, true)
+  assert.equal(typeof restoredObj.updatedAt, 'number')
+
+  // R1-12 & Neon #3: Cold c_... cloud-ID archive preserves Turn-2 current requestId/responseId (over stale Turn-1 parentIds) and always restores a local g_... stub!
+  const twoTurnSrc = makeTempDir(t, 'sess-twoturn-src-')
+  const twoTurnDst = makeTempDir(t, 'sess-twoturn-dst-')
+  mkdirSync(join(twoTurnSrc, 'sessions'), { recursive: true, mode: 0o700 })
+  writeFileSync(
+    join(twoTurnSrc, 'sessions', `${sid}.json`),
+    JSON.stringify({
+      sessionId: sid,
+      conversationId: cid,
+      parentRequestId: 'r_turn1_old',
+      parentResponseId: 'rc_turn1_old',
+      requestId: 'r_turn2_current',
+      responseId: 'rc_turn2_current',
+      updatedAt: Date.now(),
+    }),
+  )
+  const cidArchive = await withEnv({ OMEN_GEMINI_DATA_DIR: twoTurnSrc }, () => snapshotSession(gemJob, cid))
+  const cidPacket = JSON.parse(cidArchive.toString('utf8'))
+  assert.equal(cidPacket.sid, cid)
+  assert.equal(cidPacket.sessionId, sid)
+  assert.equal(cidPacket.requestId, 'r_turn2_current')
+  assert.equal(cidPacket.responseId, 'rc_turn2_current')
+  writeFileSync(archivePath, cidArchive, { mode: 0o600 })
+  withEnv({ OMEN_GEMINI_DATA_DIR: twoTurnDst }, () => {
+    restoreSession({ ...gemJob, session: cid })
   })
+  const cidStubPath = join(twoTurnDst, 'sessions', `${sid}.json`)
+  assert.equal(existsSync(cidStubPath), true, 'cold c_... resume must materialize sessions/<g_...>.json')
+  const cidRestored = JSON.parse(readFileSync(cidStubPath, 'utf8'))
+  assert.equal(cidRestored.requestId, 'r_turn2_current')
+  assert.equal(cidRestored.responseId, 'rc_turn2_current')
+  assert.equal(cidRestored.conversationId, cid)
   assert.equal(existsSync(join(dstDataDir, 'auth.json')), false)
   assert.equal(existsSync(join(dstDataDir, 'outputs')), false)
 
@@ -1114,4 +1156,109 @@ test('caller.ts: collectCallerMeta recognizes gemini-run-mcp without leaking to 
   })
   assert.equal(codexClient.client, 'codex-cli')
   assert.equal(codexClient.conversationId, undefined)
+})
+
+test('Wave 4 regressions: R1-07/09/11/14/15/16 & Neon #5/#6/#8/#9', async (t) => {
+  // R1-07 & Neon #9: Plain HTTP 429 strings, RESOURCE_EXHAUSTED, and plain-text MCP isError
+  assert.equal(classifyGeminiError({ error: 'XSRF refresh HTTP 429' }).fault, 'limit')
+  assert.equal(classifyGeminiError({ error: 'executeSubscription HTTP 429: ' }).fault, 'limit')
+  assert.equal(classifyGeminiError({ error: 'Generic failure', errorCode: 'RESOURCE_EXHAUSTED' }).fault, 'limit')
+  const plainErr = parseToolPayload({ result: { isError: true, content: [{ type: 'text', text: 'Invalid schema: reasoningEffort must be low|medium|high|auto' }] } })
+  assert.equal(plainErr.ok, false)
+  assert.match(plainErr.error, /Invalid schema/)
+
+  // R1-14 & R1-15: Exact upstream model identity in discover() and schema checks in validate()
+  const authRoot = makeTempDir(t, 'r114-auth-')
+  writeFileSync(
+    join(authRoot, 'auth.json'),
+    JSON.stringify({
+      authStatus: 'ok',
+      cookie: 'SID=abc',
+      availableModels: [
+        { id: '0123456789abcdef', displayName: 'Thinking', modeCategory: 'MODE_CATEGORY_THINKING' },
+        { displayName: 'Flash Lite', modeCategory: 'MODE_CATEGORY_FLASH_LITE' },
+        { displayName: 'Pro', modeCategory: 'MODE_CATEGORY_PRO' },
+      ],
+    }),
+  )
+  // Clear shared projected gemini auth so discover() falls back cleanly to GEMINI_MCP_DATA_DIR
+  const sharedGeminiHome = profileHome(sharedScope, { engine: 'gemini', provider: 'gemini', account: 'default' })
+  rmSync(join(sharedGeminiHome, '.local', 'state', 'gemini-run-mcp', 'auth.json'), { force: true })
+  const disc = await withEnv({ GEMINI_MCP_DATA_DIR: authRoot, HOME: makeTempDir(t, 'empty-home-') }, () => discover())
+  assert.equal(disc.sources['gemini/thinking']?.model, '0123456789abcdef')
+  assert.equal(disc.sources['gemini/flash-lite']?.model, 'flash-lite')
+  assert.equal(disc.sources['gemini/neon']?.model, 'pro')
+
+  const badLenCfg = initial()
+  badLenCfg.sources['gemini/too-long'] = endpoint.parse({
+    engine: 'gemini', provider: 'gemini', model: 'a'.repeat(81), pool: 'neon', tier: 3, caps: ['read'], groups: ['gemini'], quota: 'passive', enabled: true,
+  })
+  assert.throws(() => validate(badLenCfg), /80-character/)
+
+  const badEffortCfg = initial()
+  badEffortCfg.sources['gemini/bad-effort'] = endpoint.parse({
+    engine: 'gemini', provider: 'gemini', model: 'pro', effort: 'xhigh', pool: 'neon', tier: 3, caps: ['read'], groups: ['gemini'], quota: 'passive', enabled: true,
+  })
+  assert.throws(() => validate(badEffortCfg), /unsupported effort/)
+
+  // R1-16 & Neon #6: prepareGeminiHostState forwards active HTTPS_PROXY and sets 24h maxTimeoutMs
+  const cfgDir = makeTempDir(t, 'r116-cfg-')
+  const hostCfg = withEnv({ HTTPS_PROXY: 'http://127.0.0.1:41234' }, () => prepareGeminiHostState(4, 60000, cfgDir))
+  const parsedCfg = JSON.parse(readFileSync(hostCfg.configPath, 'utf8'))
+  assert.equal(parsedCfg.proxy, 'http://127.0.0.1:41234')
+  assert.ok(parsedCfg.maxTimeoutMs >= 86400000)
+
+  // Neon #5 & R1-11: findGeminiPackageRoot honors package.json bin, ignores unrelated parent, accountArgs rejects gemini
+  const pkgRoot = makeTempDir(t, 'r111-pkg-')
+  mkdirSync(join(pkgRoot, 'bin'), { recursive: true })
+  writeFileSync(join(pkgRoot, 'package.json'), JSON.stringify({ name: 'gemini-run-mcp', bin: { 'gemini-run-mcp': './bin/cli.mjs' } }))
+  writeFileSync(join(pkgRoot, 'bin', 'cli.mjs'), '#!/usr/bin/env node\n', { mode: 0o700 })
+  const found = findGeminiPackageRoot(join(pkgRoot, 'bin', 'cli.mjs'))
+  assert.equal(found.packageDir, pkgRoot)
+  assert.equal(found.entryRel, 'bin/cli.mjs')
+  assert.equal(findGeminiPackageRoot(fixturePath).packageDir, dirname(fixturePath))
+  assert.throws(() => accountArgs(sharedScope, { engine: 'gemini', provider: 'gemini', account: 'default' }, ['auth']), /not supported for gemini/)
+
+  // R1-09, R1-07, Neon #8 & #9: Live GeminiMux tests for pending cancel, late cid upgrade, HTTP 429 plain, stale, and timeout cancel
+  const muxRepo = makeTempDir(t, 'r109-repo-')
+  const muxData = makeTempDir(t, 'r109-data-')
+  const child = spawn(fixturePath, [], { env: { ...process.env, GEMINI_MCP_DATA_DIR: muxData }, stdio: ['pipe', 'pipe', 'pipe'] })
+  t.after(() => { try { child.kill('SIGKILL') } catch {} })
+  const mux = new GeminiMux(child, muxRepo, muxData)
+
+  // R1-09: Cancel during delayed gemini_run sends notifications/cancelled and returns promptly
+  const ac = new AbortController()
+  const t0 = Date.now()
+  const pendingCancelPromise = mux.run(
+    makeGeminiJob(muxRepo, { attempt: 'r109-cancel', goal: '[DELAY_RUN_MS:2000] delayed upload' }),
+    () => {},
+    () => setTimeout(() => ac.abort(), 30),
+    ac.signal,
+  )
+  const cancelRes = await pendingCancelPromise
+  assert.ok(Date.now() - t0 < 1500, 'notifications/cancelled must cancel delayed gemini_run before 2s delay')
+  assert.equal(cancelRes.fault, 'task')
+  assert.equal(cancelRes.uncertain, false)
+
+  // Neon #8: Late conversationId + webUrl emitted as upgraded gemini.routed during wait
+  const routedEvents = []
+  const lateRes = await mux.run(
+    makeGeminiJob(muxRepo, { attempt: 'neon8-late', goal: '[LATE_CID] hello' }),
+    (ev) => { if (ev.type === 'gemini.routed') routedEvents.push(ev) },
+  )
+  assert.equal(lateRes.fault, undefined)
+  assert.ok(routedEvents.some((e) => typeof e.conversationId === 'string' && e.conversationId.startsWith('c_')))
+
+  // R1-07 & Neon #9: Post-acceptance HTTP 429 plain + RESOURCE_EXHAUSTED + stale all carry uncertain: true
+  const r429 = await mux.run(makeGeminiJob(muxRepo, { attempt: 'r107-429', goal: '[HTTP_429_PLAIN]' }), () => {})
+  assert.equal(r429.fault, 'limit')
+  assert.equal(r429.uncertain, true)
+
+  const rExh = await mux.run(makeGeminiJob(muxRepo, { attempt: 'r107-exh', goal: '[RESOURCE_EXHAUSTED]' }), () => {})
+  assert.equal(rExh.fault, 'limit')
+  assert.equal(rExh.uncertain, true)
+
+  const rStale = await mux.run(makeGeminiJob(muxRepo, { attempt: 'neon9-stale', goal: '[STALE]' }), () => {})
+  assert.equal(rStale.fault, 'transport')
+  assert.equal(rStale.uncertain, true)
 })

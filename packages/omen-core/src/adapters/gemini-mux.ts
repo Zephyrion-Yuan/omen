@@ -1,6 +1,7 @@
 import type { ChildProcessWithoutNullStreams } from 'node:child_process'
+import { rmSync } from 'node:fs'
 import { createInterface } from 'node:readline'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import type { ActualAttribution, ContextEvidence, Job, Outcome } from '../types.js'
 import { check, err, prepareFailure } from '../paths.js'
 import { VERSION } from '../version.js'
@@ -16,6 +17,7 @@ type Emit = (f: Frame) => void
 
 const MAX_FRAME_BYTES = 4 * 1024 * 1024
 const CANCEL_TIMEOUT_MS = 4000
+const MAX_RUN_TIMEOUT_MS = 86_400_000
 const TERMINAL_STATUSES = new Set([
   'completed',
   'failed',
@@ -48,6 +50,9 @@ export function parseToolPayload(resp: any): Record<string, any> {
   try {
     const parsed = JSON.parse(content[0].text)
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      if (resp.result?.isError === true) {
+        return { ok: false, error: content[0].text.trim().slice(0, 400) || 'MCP tool error' }
+      }
       return { ok: false, error: 'Malformed MCP tool payload JSON' }
     }
     if (resp.result?.isError === true && parsed.ok !== false) {
@@ -59,8 +64,81 @@ export function parseToolPayload(resp: any): Record<string, any> {
     }
     return parsed
   } catch {
+    if (resp.result?.isError === true) {
+      return { ok: false, error: content[0].text.trim().slice(0, 400) || 'MCP tool error' }
+    }
     return { ok: false, error: 'Malformed MCP tool payload JSON' }
   }
+}
+
+export function classifyGeminiError(obj: any): Pick<Outcome, 'fault' | 'reason' | 'delay'> {
+  const isObj = Boolean(obj && typeof obj === 'object')
+  const nested = isObj && obj.error && typeof obj.error === 'object' ? obj.error : undefined
+  const message =
+    typeof obj === 'string'
+      ? obj
+      : typeof obj?.error === 'string' && obj.error
+        ? obj.error
+        : typeof obj?.message === 'string' && obj.message
+          ? obj.message
+          : typeof nested?.message === 'string' && nested.message
+            ? nested.message
+            : ''
+  const code = isObj
+    ? (obj.errorCode ?? obj.code ?? nested?.errorCode ?? nested?.code)
+    : undefined
+  const statusRaw = isObj
+    ? (obj.httpStatus ?? obj.status ?? obj.statusCode ?? nested?.httpStatus ?? nested?.status)
+    : undefined
+  const status =
+    typeof statusRaw === 'number' ||
+    (typeof statusRaw === 'string' && /^\d+$/.test(statusRaw.trim()))
+      ? Number(statusRaw)
+      : NaN
+  const retryAfter = isObj ? (obj.retryAfter ?? nested?.retryAfter) : undefined
+  const retryAfterMs = isObj ? (obj.retryAfterMs ?? nested?.retryAfterMs) : undefined
+  const delayNum = Number(
+    retryAfterMs ??
+      (retryAfter !== undefined
+        ? Number.isFinite(Number(retryAfter))
+          ? Number(retryAfter) * 1000
+          : Date.parse(String(retryAfter)) - Date.now()
+        : NaN),
+  )
+  const delay = Number.isFinite(delayNum) && delayNum > 0 ? delayNum : undefined
+  const reason = String(message || code || 'Unknown Gemini error').slice(0, 400)
+  const combined = [code, message]
+    .filter((v) => v !== undefined && v !== null && String(v) !== '')
+    .join(' ')
+
+  if (
+    status === 429 ||
+    /\bHTTP\s*429\b|\bRESOURCE_EXHAUSTED\b|rate[\s_-]?limit/i.test(combined)
+  ) {
+    return { fault: 'limit', reason, ...(delay ? { delay } : {}) }
+  }
+  if (
+    status === 502 ||
+    status === 503 ||
+    status === 504 ||
+    /\bHTTP\s*(?:502|503|504)\b|\bUNAVAILABLE\b|\bOVERLOADED\b/i.test(combined)
+  ) {
+    return { fault: 'overload', reason, ...(delay ? { delay } : {}) }
+  }
+  if (
+    status === 401 ||
+    status === 403 ||
+    /\bHTTP\s*(?:401|403)\b|auth_expired|\bUNAUTHENTICATED\b/i.test(combined)
+  ) {
+    return { fault: 'auth', reason, ...(delay ? { delay } : {}) }
+  }
+  return classify({
+    message,
+    code,
+    status: Number.isFinite(status) ? status : undefined,
+    retryAfter,
+    retryAfterMs,
+  })
 }
 
 type PendingRpc = {
@@ -74,8 +152,12 @@ type Call = {
   resolve: (out: Outcome) => void
   settled: boolean
   submitted: boolean
+  accepted: boolean
   cancelled: boolean
   cloudStoppedConfirmed: boolean
+  runRpcId?: number
+  pendingCancelTimer?: NodeJS.Timeout
+  bundleDir?: string
   sessionId?: string
   runId?: string
   conversationId?: string
@@ -106,10 +188,12 @@ export class GeminiMux {
     this.p.stdin.write(JSON.stringify(frame) + '\n')
   }
 
-  private rpc(method: string, params: Frame): Promise<Frame> {
-    if (this.dead) return Promise.reject(Error('Gemini MCP protocol closed'))
+  private rpcWithId(method: string, params: Frame): { id: number; promise: Promise<Frame> } {
     const id = ++this.sequence
-    return new Promise<Frame>((resolve, reject) => {
+    if (this.dead) {
+      return { id, promise: Promise.reject(Error('Gemini MCP protocol closed')) }
+    }
+    const promise = new Promise<Frame>((resolve, reject) => {
       this.pendingRpc.set(id, { resolve, reject })
       try {
         this.send({ jsonrpc: '2.0', id, method, params })
@@ -118,6 +202,11 @@ export class GeminiMux {
         reject(e instanceof Error ? e : Error(String(e)))
       }
     })
+    return { id, promise }
+  }
+
+  private rpc(method: string, params: Frame): Promise<Frame> {
+    return this.rpcWithId(method, params).promise
   }
 
   private ensureInitialized(): Promise<void> {
@@ -148,57 +237,83 @@ export class GeminiMux {
     return this.initPromise
   }
 
+  private clearPendingCancelTimer(c: Call) {
+    if (c.pendingCancelTimer) {
+      clearTimeout(c.pendingCancelTimer)
+      c.pendingCancelTimer = undefined
+    }
+  }
+
   private settle(c: Call, outcome: Outcome) {
     if (c.settled) return
     c.settled = true
+    this.clearPendingCancelTimer(c)
     this.calls.delete(c.j.attempt)
     c.cleanupAbort?.()
     c.cleanupAbort = undefined
+    if (c.bundleDir) {
+      const dir = c.bundleDir
+      c.bundleDir = undefined
+      try {
+        rmSync(dir, { recursive: true, force: true })
+      } catch {}
+    }
     c.resolve(outcome)
   }
 
-  private requestCancel(c: Call): Promise<void> {
-    if (c.cancelPromise) return c.cancelPromise
+  private sendCancelRpc(c: Call): Promise<void> {
     const sid = c.sessionId
-    c.cancelPromise = (async () => {
-      if (sid && !this.dead) {
-        let timer: NodeJS.Timeout | undefined
-        try {
-          const rpcPromise = this.rpc('tools/call', {
-            name: 'gemini_cancel',
-            arguments: { sessionIds: [sid] },
-          })
-          rpcPromise.catch(() => {})
-          const resp = await Promise.race([
-            rpcPromise,
-            new Promise<never>((_, reject) => {
-              timer = setTimeout(() => reject(Error('Gemini cancel timed out')), CANCEL_TIMEOUT_MS)
-              timer.unref?.()
-            }),
-          ])
-          const payload = parseToolPayload(resp)
-          if (payload.ok !== false && Array.isArray(payload.items)) {
-            const item =
-              payload.items.find((it: any) => it?.sessionId === sid) ?? payload.items[0]
-            if (item?.cloudStopped === true) {
-              c.cloudStoppedConfirmed = true
-            }
-            if (typeof item?.webUrl === 'string' && item.webUrl && !c.webUrl) {
-              c.webUrl = item.webUrl
-            }
+    if (!sid || this.dead) return Promise.resolve()
+    return (async () => {
+      let timer: NodeJS.Timeout | undefined
+      try {
+        const rpcPromise = this.rpc('tools/call', {
+          name: 'gemini_cancel',
+          arguments: { sessionIds: [sid] },
+        })
+        rpcPromise.catch(() => {})
+        const resp = await Promise.race([
+          rpcPromise,
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(() => reject(Error('Gemini cancel timed out')), CANCEL_TIMEOUT_MS)
+            timer.unref?.()
+          }),
+        ])
+        const payload = parseToolPayload(resp)
+        if (payload.ok !== false && Array.isArray(payload.items)) {
+          const item =
+            payload.items.find((it: any) => it?.sessionId === sid) ?? payload.items[0]
+          if (item?.cloudStopped === true) {
+            c.cloudStoppedConfirmed = true
           }
-        } catch {
-          // Leave c.cloudStoppedConfirmed = false so outcome is marked uncertain: true.
-        } finally {
-          if (timer) clearTimeout(timer)
+          if (typeof item?.webUrl === 'string' && item.webUrl && !c.webUrl) {
+            c.webUrl = item.webUrl
+          }
         }
+      } catch {
+        // Leave c.cloudStoppedConfirmed = false so outcome is marked uncertain: true.
+      } finally {
+        if (timer) clearTimeout(timer)
       }
+    })()
+  }
+
+  private requestCancel(
+    c: Call,
+    reason = 'Gemini turn cancelled',
+    fault: Outcome['fault'] = 'task',
+    forceUncertain = false,
+  ): Promise<void> {
+    if (c.cancelPromise) return c.cancelPromise
+    c.cancelPromise = (async () => {
+      await this.sendCancelRpc(c)
       this.settle(c, {
         answer: '',
-        fault: 'task',
-        uncertain: !c.cloudStoppedConfirmed,
-        reason: 'Gemini turn cancelled',
+        fault,
+        uncertain: forceUncertain ? true : !c.cloudStoppedConfirmed,
+        reason,
         ...(c.webUrl ? { webUrl: c.webUrl } : {}),
+        ...(c.conversationId ? { session: c.conversationId } : {}),
         ...(c.contextEvidence ? { contextEvidence: c.contextEvidence } : {}),
       })
     })()
@@ -215,6 +330,32 @@ export class GeminiMux {
     }
     if (c.sessionId) {
       void this.requestCancel(c)
+      return
+    }
+    if (c.runRpcId !== undefined && !c.pendingCancelTimer) {
+      if (!this.dead) {
+        try {
+          this.send({
+            jsonrpc: '2.0',
+            method: 'notifications/cancelled',
+            params: { requestId: c.runRpcId, reason: 'Cancelled by Omen' },
+          })
+        } catch {}
+      }
+      c.pendingCancelTimer = setTimeout(() => {
+        c.pendingCancelTimer = undefined
+        if (c.settled || c.sessionId) return
+        this.settle(c, {
+          answer: '',
+          fault: 'task',
+          uncertain: true,
+          reason: 'Gemini cancellation timed out while submission pending',
+          ...(c.webUrl ? { webUrl: c.webUrl } : {}),
+          ...(c.conversationId ? { session: c.conversationId } : {}),
+          ...(c.contextEvidence ? { contextEvidence: c.contextEvidence } : {}),
+        })
+      }, CANCEL_TIMEOUT_MS)
+      c.pendingCancelTimer.unref?.()
     }
   }
 
@@ -236,12 +377,23 @@ export class GeminiMux {
       return prepareFailure('Cancelled before submission')
     }
 
+    const attemptBundleDir = join(this.dataDir, 'inputs', j.attempt)
     let prepared: PreparedGeminiContext
     try {
       prepared = prepareGeminiContext({
         cwd: this.cwd,
         context: j.context,
         role: j.role,
+        bundleDir: attemptBundleDir,
+        preparedDiff: j.preparedDiffPath
+          ? {
+              path: j.preparedDiffPath,
+              expectedSha256: j.preparedDiffSha256,
+              source: j.preparedDiffSource,
+              allowedDir: process.env.OMEN_GEMINI_INPUTS_DIR || '/run/omen/gemini-inputs',
+            }
+          : undefined,
+        resuming: Boolean(j.session),
         expectedWriter: j.expectedWriter
           ? {
               digest: j.expectedWriter.digest,
@@ -249,10 +401,17 @@ export class GeminiMux {
                 j.expectedWriter.workspace.kind === 'git'
                   ? j.expectedWriter.workspace.base
                   : undefined,
+              copyBaseDir:
+                j.expectedWriter.workspace.kind === 'copy'
+                  ? join(dirname(j.expectedWriter.workspace.path), 'base')
+                  : undefined,
             }
           : undefined,
       })
     } catch (e) {
+      try {
+        rmSync(attemptBundleDir, { recursive: true, force: true })
+      } catch {}
       return prepareFailure(e)
     }
 
@@ -265,8 +424,10 @@ export class GeminiMux {
         resolve,
         settled: false,
         submitted: false,
+        accepted: false,
         cancelled: false,
         cloudStoppedConfirmed: false,
+        bundleDir: prepared.bundleDir,
         contextEvidence,
       }
       this.calls.set(j.attempt, c)
@@ -326,34 +487,73 @@ export class GeminiMux {
             return
           }
 
+          const bundleFiles = Array.isArray(prepared.bundleFiles) ? prepared.bundleFiles : []
+          const useBundle = Boolean(prepared.bundleDir && bundleFiles.length > 0)
+          const runTimeoutMs = Math.min(
+            MAX_RUN_TIMEOUT_MS,
+            Math.max(1000, Number.isFinite(j.timeout) ? j.timeout : 60000),
+          )
           const runArgs: Record<string, any> = {
             prompt: j.goal,
-            cwd: this.cwd,
+            cwd: useBundle ? prepared.bundleDir : this.cwd,
             model: j.endpoint.model,
             ...(j.endpoint.effort ? { reasoningEffort: j.endpoint.effort } : {}),
-            ...(prepared.files.length ? { files: prepared.files } : {}),
-            ...(prepared.gitDiff ? { gitDiff: prepared.gitDiff } : {}),
+            ...(useBundle
+              ? { files: bundleFiles }
+              : {
+                  ...(prepared.files.length ? { files: prepared.files } : {}),
+                  ...(prepared.gitDiff ? { gitDiff: prepared.gitDiff } : {}),
+                }),
             ...(j.session ? { sessionId: j.session } : {}),
             waitMs: 0,
-            timeoutMs: j.timeout,
+            timeoutMs: runTimeoutMs,
           }
 
-          const runRpc = this.rpc('tools/call', {
+          // R1-01: Establish submission fence IMMEDIATELY BEFORE writing gemini_run over stdin.
+          c.submitted = true
+          started?.()
+          if (c.settled) return
+          if (c.cancelled || signal?.aborted) {
+            this.settle(c, {
+              answer: '',
+              fault: 'task',
+              uncertain: false,
+              reason: 'Gemini turn cancelled',
+              contextEvidence,
+            })
+            return
+          }
+          const { id: runRpcId, promise: runRpc } = this.rpcWithId('tools/call', {
             name: 'gemini_run',
             arguments: runArgs,
           })
-          c.submitted = true
-          started?.()
+          c.runRpcId = runRpcId
 
           const runResp = await runRpc
-          if (c.settled) return
+          this.clearPendingCancelTimer(c)
 
           const payload = parseToolPayload(runResp)
+          if (c.settled) {
+            // R1-09: If gemini_run accepted after pending-cancel timed out, still cancel the remote turn.
+            if (
+              c.cancelled &&
+              payload.ok !== false &&
+              typeof payload.sessionId === 'string' &&
+              payload.sessionId
+            ) {
+              c.sessionId = payload.sessionId
+              if (typeof payload.runId === 'string' && payload.runId) c.runId = payload.runId
+              void this.requestCancel(c)
+            }
+            return
+          }
+
           if (payload.ok === false) {
             if (payload.code === 'auth_expired') {
               this.settle(c, {
                 answer: '',
                 fault: 'auth',
+                uncertain: false,
                 reason: payload.error || 'Gemini auth expired',
                 contextEvidence,
               })
@@ -371,9 +571,20 @@ export class GeminiMux {
               })
               return
             }
+            if (c.cancelled) {
+              this.settle(c, {
+                answer: '',
+                fault: 'task',
+                uncertain: false,
+                reason: payload.error || 'Gemini turn cancelled',
+                contextEvidence,
+              })
+              return
+            }
             this.settle(c, {
               answer: '',
-              ...classify((payload.error || payload) as any),
+              ...classifyGeminiError(payload),
+              uncertain: false,
               contextEvidence,
             })
             return
@@ -392,11 +603,13 @@ export class GeminiMux {
               uncertain: true,
               reason: 'Gemini run response missing sessionId or runId',
               ...(webUrl ? { webUrl } : {}),
+              ...(conversationId ? { session: conversationId } : {}),
               contextEvidence,
             })
             return
           }
 
+          c.accepted = true
           c.sessionId = sessionId
           c.runId = runId
           c.conversationId = conversationId
@@ -408,6 +621,14 @@ export class GeminiMux {
           }
           if (typeof resolvedCtx?.uploadedFiles === 'number') {
             contextEvidence.uploadedFiles = resolvedCtx.uploadedFiles
+          }
+          if (
+            resolvedCtx &&
+            typeof resolvedCtx === 'object' &&
+            (bundleFiles.length > 0 || resolvedCtx.truncated === true) &&
+            resolvedCtx.truncated === true
+          ) {
+            contextEvidence.truncated = true
           }
 
           emit({
@@ -423,7 +644,7 @@ export class GeminiMux {
             return
           }
 
-          const deadline = Date.now() + Math.max(1000, j.timeout)
+          const deadline = Date.now() + runTimeoutMs
           while (!c.settled && !this.dead) {
             if (c.cancelled || signal?.aborted) {
               await this.requestCancel(c)
@@ -431,14 +652,7 @@ export class GeminiMux {
             }
             const remainingMs = deadline - Date.now()
             if (remainingMs <= 0) {
-              this.settle(c, {
-                answer: '',
-                fault: 'transport',
-                uncertain: true,
-                reason: 'Gemini turn timed out',
-                ...(c.webUrl ? { webUrl: c.webUrl } : {}),
-                contextEvidence,
-              })
+              await this.requestCancel(c, 'Gemini turn timed out', 'transport', true)
               return
             }
 
@@ -455,20 +669,28 @@ export class GeminiMux {
 
             const waitPayload = parseToolPayload(waitResp)
             if (waitPayload.ok === false) {
+              if (c.cancelPromise) {
+                await c.cancelPromise
+                if (c.settled) return
+              }
               if (waitPayload.code === 'auth_expired') {
                 this.settle(c, {
                   answer: '',
                   fault: 'auth',
+                  uncertain: true,
                   reason: waitPayload.error || 'Gemini auth expired',
                   ...(c.webUrl ? { webUrl: c.webUrl } : {}),
+                  ...(c.conversationId ? { session: c.conversationId } : {}),
                   contextEvidence,
                 })
                 return
               }
               this.settle(c, {
                 answer: '',
-                ...classify((waitPayload.error || waitPayload) as any),
+                ...classifyGeminiError(waitPayload),
+                uncertain: true,
                 ...(c.webUrl ? { webUrl: c.webUrl } : {}),
+                ...(c.conversationId ? { session: c.conversationId } : {}),
                 contextEvidence,
               })
               return
@@ -481,15 +703,38 @@ export class GeminiMux {
               ) ?? items[0]
 
             if (!item || item.status === 'not-found') {
+              if (c.cancelPromise) {
+                await c.cancelPromise
+                if (c.settled) return
+              }
               this.settle(c, {
                 answer: '',
                 fault: 'transport',
                 uncertain: true,
                 reason: 'Gemini run not found',
                 ...(c.webUrl ? { webUrl: c.webUrl } : {}),
+                ...(c.conversationId ? { session: c.conversationId } : {}),
                 contextEvidence,
               })
               return
+            }
+
+            if (typeof item.webUrl === 'string' && item.webUrl) {
+              c.webUrl = item.webUrl
+            }
+            if (
+              typeof item.conversationId === 'string' &&
+              item.conversationId.startsWith('c_') &&
+              item.conversationId !== c.conversationId
+            ) {
+              c.conversationId = item.conversationId
+              emit({
+                type: 'gemini.routed',
+                sessionId,
+                runId,
+                conversationId: c.conversationId,
+                webUrl: c.webUrl,
+              })
             }
 
             emit({
@@ -510,7 +755,12 @@ export class GeminiMux {
               continue
             }
 
-            const itemWebUrl = item.webUrl || webUrl
+            if (c.cancelPromise) {
+              await c.cancelPromise
+              if (c.settled) return
+            }
+
+            const itemWebUrl = c.webUrl || item.webUrl || webUrl
             const actual = item.actual as ActualAttribution | undefined
 
             if (item.status === 'completed') {
@@ -525,8 +775,10 @@ export class GeminiMux {
                   this.settle(c, {
                     answer: '',
                     fault: 'task',
+                    uncertain: true,
                     reason: 'Gemini full output unreadable: ' + err(e),
-                    webUrl: itemWebUrl,
+                    ...(itemWebUrl ? { webUrl: itemWebUrl } : {}),
+                    ...(c.conversationId ? { session: c.conversationId } : {}),
                     actual,
                     contextEvidence,
                   })
@@ -543,13 +795,15 @@ export class GeminiMux {
               if (typeof itemCtx?.uploadedFiles === 'number') {
                 contextEvidence.uploadedFiles = itemCtx.uploadedFiles
               }
-              contextEvidence.truncated = false
+              contextEvidence.truncated = Boolean(
+                contextEvidence.truncated || resolvedCtx?.truncated || itemCtx?.truncated,
+              )
 
               this.settle(c, {
                 answer: fullText,
-                session: item.conversationId || sessionId,
+                session: c.conversationId || item.conversationId || sessionId,
                 model: j.endpoint.model,
-                resumable: Boolean(item.conversationId),
+                resumable: Boolean(c.conversationId || item.conversationId),
                 actual,
                 webUrl: itemWebUrl,
                 contextEvidence,
@@ -563,8 +817,9 @@ export class GeminiMux {
                 fault: 'input',
                 reason:
                   (item.blockingCard?.summary || 'Gemini requires user input') +
-                  (item.webUrl ? ' (' + item.webUrl + ')' : ''),
-                webUrl: itemWebUrl,
+                  (itemWebUrl ? ' (' + itemWebUrl + ')' : ''),
+                ...(itemWebUrl ? { webUrl: itemWebUrl } : {}),
+                ...(c.conversationId ? { session: c.conversationId } : {}),
                 actual,
                 contextEvidence,
               })
@@ -572,28 +827,28 @@ export class GeminiMux {
             }
 
             if (item.status === 'cancelled') {
-              if (c.cancelPromise) {
-                await c.cancelPromise
-                if (c.settled) return
-              }
               this.settle(c, {
                 answer: '',
                 fault: 'task',
                 uncertain: !c.cloudStoppedConfirmed,
                 reason: 'Gemini turn cancelled',
-                webUrl: itemWebUrl,
+                ...(itemWebUrl ? { webUrl: itemWebUrl } : {}),
+                ...(c.conversationId ? { session: c.conversationId } : {}),
                 contextEvidence,
               })
               return
             }
 
-            if (item.status === 'timeout') {
+            if (item.status === 'timeout' || item.status === 'stale') {
               this.settle(c, {
                 answer: '',
                 fault: 'transport',
                 uncertain: true,
-                reason: item.error || 'Gemini turn timed out',
-                webUrl: itemWebUrl,
+                reason:
+                  item.error ||
+                  (item.status === 'stale' ? 'Gemini turn became stale' : 'Gemini turn timed out'),
+                ...(itemWebUrl ? { webUrl: itemWebUrl } : {}),
+                ...(c.conversationId ? { session: c.conversationId } : {}),
                 contextEvidence,
               })
               return
@@ -603,8 +858,10 @@ export class GeminiMux {
               this.settle(c, {
                 answer: '',
                 fault: 'auth',
+                uncertain: true,
                 reason: item.error || 'Gemini auth expired',
-                webUrl: itemWebUrl,
+                ...(itemWebUrl ? { webUrl: itemWebUrl } : {}),
+                ...(c.conversationId ? { session: c.conversationId } : {}),
                 actual,
                 contextEvidence,
               })
@@ -614,8 +871,10 @@ export class GeminiMux {
               this.settle(c, {
                 answer: '',
                 fault: 'task',
+                uncertain: true,
                 reason: item.error || 'Gemini completed without returning any text',
-                webUrl: itemWebUrl,
+                ...(itemWebUrl ? { webUrl: itemWebUrl } : {}),
+                ...(c.conversationId ? { session: c.conversationId } : {}),
                 actual,
                 contextEvidence,
               })
@@ -623,8 +882,10 @@ export class GeminiMux {
             }
             this.settle(c, {
               answer: '',
-              ...classify((item.error || item.errorCode || item) as any),
-              webUrl: itemWebUrl,
+              ...classifyGeminiError(item),
+              uncertain: true,
+              ...(itemWebUrl ? { webUrl: itemWebUrl } : {}),
+              ...(c.conversationId ? { session: c.conversationId } : {}),
               actual,
               contextEvidence,
             })
@@ -641,6 +902,7 @@ export class GeminiMux {
               uncertain: true,
               reason: err(e),
               ...(c.webUrl ? { webUrl: c.webUrl } : {}),
+              ...(c.conversationId ? { session: c.conversationId } : {}),
               contextEvidence,
             })
           }
@@ -700,6 +962,7 @@ export class GeminiMux {
               uncertain: true,
               reason: 'Gemini MCP protocol closed',
               ...(c.webUrl ? { webUrl: c.webUrl } : {}),
+              ...(c.conversationId ? { session: c.conversationId } : {}),
               ...(c.contextEvidence ? { contextEvidence: c.contextEvidence } : {}),
             },
       )

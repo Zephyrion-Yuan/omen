@@ -14,7 +14,43 @@ process.env.OMEN_GEMINI_DATA_DIR ||=
   process.platform === 'darwin'
     ? join(process.env.TMPDIR || '/tmp', 'omen-gemini-state')
     : '/tmp/omen-gemini-state'
-const out = (frame: unknown) => process.stdout.write(JSON.stringify(frame) + '\n')
+const MAX_ENGINE_FRAME_CHARS = 7_500_000
+const out = (frame: unknown): boolean => {
+  let line = JSON.stringify(frame)
+  if (
+    line.length > MAX_ENGINE_FRAME_CHARS &&
+    frame &&
+    typeof frame === 'object' &&
+    'attempt' in frame &&
+    'outcome' in frame
+  ) {
+    const f = frame as { attempt: unknown; outcome: Record<string, any> | undefined }
+    const o = f.outcome && typeof f.outcome === 'object' ? f.outcome : undefined
+    const safeOutcome: Record<string, any> = {
+      answer: '',
+      fault: 'task',
+      reason: 'OUTPUT_TOO_LARGE: serialized outcome exceeds transport frame limit',
+      ...(o?.webUrl ? { webUrl: o.webUrl } : {}),
+      ...(o?.contextEvidence ? { contextEvidence: o.contextEvidence } : {}),
+    }
+    line = JSON.stringify({ attempt: f.attempt, outcome: safeOutcome })
+    if (line.length > MAX_ENGINE_FRAME_CHARS) {
+      delete safeOutcome.contextEvidence
+      line = JSON.stringify({ attempt: f.attempt, outcome: safeOutcome })
+    }
+    if (line.length > MAX_ENGINE_FRAME_CHARS) {
+      line = JSON.stringify({
+        attempt: f.attempt,
+        outcome: {
+          answer: '',
+          fault: 'task',
+          reason: 'OUTPUT_TOO_LARGE: serialized outcome exceeds transport frame limit',
+        },
+      })
+    }
+  }
+  return process.stdout.write(line + '\n')
+}
 const active = new Map<string, AbortController>()
 const pending = new Set<Promise<void>>()
 const ARCHIVE_CONCURRENCY = 2

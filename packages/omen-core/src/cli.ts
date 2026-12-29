@@ -31,6 +31,17 @@ process.umask(0o077)
 const client = new Client(true)
 const [op, arg, ...args] = process.argv.slice(2)
 const print = (value: unknown) => console.log(JSON.stringify(value, null, 2))
+function resolveInstalledGeminiNode(): string | undefined {
+  const explicit = process.env.OMEN_GEMINI_NODE?.trim()
+  if (explicit) return explicit
+  const runtime = inspectGeminiRuntime()
+  if (!runtime.available || !runtime.node) return undefined
+  let execReal = process.execPath
+  try {
+    execReal = realpathSync(process.execPath)
+  } catch {}
+  return runtime.node !== process.execPath && runtime.node !== execReal ? runtime.node : undefined
+}
 function install(preserveProxy = false) {
   const daemon = fileURLToPath(new URL('./daemon.js', import.meta.url))
   const path = join(dirname(conf), 'systemd/user')
@@ -47,6 +58,7 @@ function install(preserveProxy = false) {
   const privateProxy = join(conf, 'proxy.env')
   const proxyDirective = environmentFileDirective(privateProxy)
   if (!preserveProxy || !existsSync(privateProxy)) atomic(privateProxy, proxyFile())
+  const geminiNode = resolveInstalledGeminiNode()
   const unit = [
     '# Omen managed',
     '[Unit]',
@@ -61,6 +73,7 @@ function install(preserveProxy = false) {
     ...['PATH', 'XDG_CONFIG_HOME', 'XDG_STATE_HOME'].flatMap((k) =>
       process.env[k] ? ['Environment=' + esc(k + '=' + process.env[k])] : [],
     ),
+    ...(geminiNode ? ['Environment=' + esc('OMEN_GEMINI_NODE=' + geminiNode)] : []),
     '[Install]',
     'WantedBy=default.target',
     '',
@@ -95,6 +108,8 @@ async function installDarwin() {
   for (const k of ['PATH', 'XDG_CONFIG_HOME', 'XDG_STATE_HOME']) {
     if (process.env[k]) env[k] = process.env[k]!
   }
+  const geminiNode = resolveInstalledGeminiNode()
+  if (geminiNode) env.OMEN_GEMINI_NODE = geminiNode
   if (!env.PATH) env.PATH = '/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin'
   const envEntries = Object.entries(env)
     .map(([k, v]) => `      <key>${xmlEsc(k)}</key>\n      <string>${xmlEsc(v)}</string>`)

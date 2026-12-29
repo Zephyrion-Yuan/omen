@@ -11,11 +11,15 @@ process.env.XDG_CONFIG_HOME = join(root, 'cfg')
 
 const { Store } = await import('../dist/storage/store.js')
 const { initial, Router } = await import('../dist/registry.js')
+const { compile, reviewNode } = await import('../dist/workflow.js')
+const { GeminiMux } = await import('../dist/adapters/gemini-mux.js')
 const { config, endpoint, requests } = await import('../dist/types.js')
 const { Admission } = await import('../dist/admission.js')
 const { probeProfile, accountKey } = await import('../dist/quota.js')
 const { inspect } = await import('../dist/work.js')
 const { state, privateDir } = await import('../dist/paths.js')
+const { spawn } = await import('node:child_process')
+const { resolve } = await import('node:path')
 
 privateDir(state)
 const repoPath = join(root, 'repo')
@@ -150,12 +154,34 @@ test('P0-01: submit, candidates, writer failover, and coordinator plan enforce g
       access: 'rw',
       nodes: [
         { id: 'impl', role: 'core_coder', access: 'rw', model: 'codex/gpt-5.4-astra', goal: 'edit' },
-        { id: 'audit', role: 'strict_auditor', access: 'ro', model: 'gemini/carbon', deps: ['impl'], goal: 'audit edit' },
+        {
+          id: 'audit',
+          role: 'strict_auditor',
+          access: 'ro',
+          model: 'gemini/carbon',
+          deps: ['impl'],
+          goal: 'audit edit',
+          context: { files: [], includeWriterDiff: true },
+        },
         { id: 'scout', role: 'scout', access: 'ro', model: 'gemini/neon', goal: 'scout repo' },
         { id: 'coord', role: 'coordinator', access: 'ro', model: 'gemini/carbon', goal: 'coordinate' },
       ],
     }),
     router,
+  )
+  // R1-02: Pinned Gemini strict_auditor without context fails closed at submit time.
+  assert.throws(
+    () =>
+      db.submit(
+        makeSpec({
+          role: 'strict_auditor',
+          access: 'ro',
+          model: 'gemini/carbon',
+          goal: 'audit without context',
+        }),
+        router,
+      ),
+    /GEMINI_CONTEXT_REQUIRED/,
   )
   const dagTasks = Object.fromEntries(db.all(dagSub.run).map((tk) => [tk.node.id, tk]))
   assert.deepEqual(db.candidates(dagTasks.impl, router).keys, ['codex/gpt-5.4-astra'])
@@ -220,23 +246,48 @@ test('P1-05: localBackpressure does not shrink provider AIMD window or poison he
   const srcKey = acc + '/gemini/carbon'
 
   const sub = db.submit(makeSpec({ role: 'scout', model: 'gemini/carbon', access: 'ro' }), router)
-  const [job1] = db.admit([{ task: sub.task, work: roLease }], router)
-  assert.ok(job1)
-  assert.equal(db.row('SELECT width FROM provider_windows WHERE k=?', acc).width, 8)
-  assert.equal(db.row('SELECT width FROM provider_windows WHERE k=?', srcKey).width, 8)
+  const scoreBefore = db.score('gemini/carbon', repo, ep).success
+  for (let i = 0; i < 3; i++) {
+    const [j] = db.admit([{ task: sub.task, work: roLease }], router)
+    assert.ok(j, `attempt ${i + 1} should admit`)
+    assert.equal(db.row('SELECT width FROM provider_windows WHERE k=?', acc).width, 8)
+    assert.equal(db.row('SELECT width FROM provider_windows WHERE k=?', srcKey).width, 8)
+    db.finish(j, { answer: '', fault: 'transport', localBackpressure: true, delay: 1500, uncertain: false, reason: 'capacity-full' }, cfg)
+    const afterTk = db.task(sub.task)
+    assert.equal(afterTk.phase, 'queued')
+    assert.equal(afterTk.tries, 0, 'localBackpressure must not consume retry tries')
+    assert.ok((afterTk.preClaimNotBefore ?? 0) > Date.now() + 500, 'localBackpressure must enforce task-local delay')
+    assert.equal(db.row('SELECT coalesce(sum(spent), 0) AS spent FROM funds').spent, 0, 'localBackpressure must refund without spending units')
+    assert.equal(db.row('SELECT coalesce(sum(held), 0) AS held FROM funds').held, 0)
+    assert.equal(db.score('gemini/carbon', repo, ep).success, scoreBefore, 'localBackpressure must not degrade provider score')
+    assert.deepEqual(db.health(), [])
+    // Clear preClaimNotBefore to drive next loop iteration deterministically.
+    db.exec("UPDATE tasks SET data=json_remove(data,'$.preClaimNotBefore') WHERE id=?", sub.task)
+  }
 
-  db.finish(job1, { answer: '', fault: 'transport', localBackpressure: true, reason: 'capacity-full' }, cfg)
-  assert.equal(db.row('SELECT width FROM provider_windows WHERE k=?', acc).width, 8)
-  assert.equal(db.row('SELECT width FROM provider_windows WHERE k=?', srcKey).width, 8)
-  assert.deepEqual(db.health(), [])
-  assert.equal(db.task(sub.task).phase, 'queued')
+  // Priced endpoint: localBackpressure must refund provisional reserve and NEVER trigger cost_review.
+  const pricedEnv = makeEnv(t, {
+    mutate: (c) => {
+      c.money = { daily: 100000, perRun: 50000, perTask: 10000, maxUpgradeRatio: 2 }
+      c.sources['gemini/carbon'].pricing = { reserve: 250, input: 100, output: 100, version: 'v1' }
+    },
+  })
+  const pricedSub = pricedEnv.db.submit(pricedEnv.makeSpec({ role: 'scout', model: 'gemini/carbon', access: 'ro' }), pricedEnv.router)
+  const [pricedJob] = pricedEnv.db.admit([{ task: pricedSub.task, work: roLease }], pricedEnv.router)
+  assert.ok(pricedJob)
+  pricedEnv.db.finish(pricedJob, { answer: '', fault: 'transport', localBackpressure: true, delay: 1500, uncertain: false, reason: 'capacity-full' }, pricedEnv.cfg)
+  assert.equal(pricedEnv.db.task(pricedSub.task).phase, 'queued')
+  assert.deepEqual(pricedEnv.db.health(), [], 'localBackpressure must NEVER poison priced source with cost_review')
+  assert.equal(pricedEnv.db.row("SELECT coalesce(sum(spent),0) AS s FROM funds WHERE k LIKE 'usd:%'").s, 0)
+  assert.equal(pricedEnv.db.row("SELECT coalesce(sum(provisional),0) AS p FROM funds WHERE k LIKE 'usd:%'").p, 0)
 
   const cancelSub = db.submit(makeSpec({ role: 'scout', model: 'gemini/carbon', access: 'ro' }), router)
   const [cancelJob] = db.admit([{ task: cancelSub.task, work: roLease }], router)
   assert.ok(cancelJob)
   db.exec("UPDATE tasks SET phase='cancelled', data=json_set(data,'$.phase','cancelled') WHERE id=?", cancelSub.task)
-  assert.equal(db.settleInactiveAttempt(cancelJob, { answer: '', fault: 'transport', localBackpressure: true, reason: 'session-busy' }, cfg), true)
+  assert.equal(db.settleInactiveAttempt(cancelJob, { answer: '', fault: 'transport', localBackpressure: true, uncertain: false, reason: 'session-busy' }, cfg), true)
   assert.equal(db.row('SELECT width FROM provider_windows WHERE k=?', acc).width, 8)
+  assert.equal(db.score('gemini/carbon', repo, ep).success, scoreBefore)
   assert.deepEqual(db.health(), [])
 
   const [job2] = db.admit([{ task: sub.task, work: roLease }], router)
@@ -244,6 +295,74 @@ test('P1-05: localBackpressure does not shrink provider AIMD window or poison he
   db.finish(job2, { answer: '', fault: 'limit', reason: '429 Too Many Requests' }, cfg)
   assert.equal(db.row('SELECT width FROM provider_windows WHERE k=?', acc).width, 4)
   assert.equal(db.row('SELECT width FROM provider_windows WHERE k=?', srcKey).width, 4)
+})
+
+test('R1-01: post-acceptance Gemini polling failure enters reconcile and blocks second admission/replay', async (t) => {
+  const { cfg, router, db, makeSpec } = makeEnv(t)
+  const sub = db.submit(makeSpec({ role: 'scout', access: 'ro', goal: '[WAIT_AUTH_EXPIRED] inspect' }), router)
+  const [job] = db.admit([{ task: sub.task, work: roLease }], router)
+  assert.ok(job)
+  assert.equal(job.endpoint.engine, 'gemini')
+
+  const dataDir = mkdtempSync(join(root, 'mux-r101-'))
+  const child = spawn(resolve('tests/fixtures/gemini-run-mcp'), [], {
+    env: { ...process.env, GEMINI_MCP_DATA_DIR: dataDir },
+    stdio: ['pipe', 'pipe', 'pipe'],
+  })
+  t.after(() => {
+    try { child.kill('SIGKILL') } catch {}
+  })
+  const mux = new GeminiMux(child, repoPath, dataDir)
+  let startedCount = 0
+  const outcome = await mux.run(job, () => {}, () => { startedCount++ })
+  assert.equal(startedCount, 1)
+  assert.equal(outcome.fault, 'auth')
+  assert.equal(outcome.uncertain, true, 'post-acceptance polling auth_expired MUST set uncertain: true')
+  assert.match(outcome.webUrl ?? '', /^https:\/\/gemini\.google\.com\/app\//)
+
+  db.finish(job, outcome, cfg)
+  const settled = db.task(sub.task)
+  assert.equal(settled.phase, 'reconcile', 'post-acceptance uncertain polling error must transition to reconcile, never queued')
+  const replay = db.admit([{ task: sub.task, work: roLease }], router)
+  assert.equal(replay.length, 0, 'reconcile task must never be re-admitted to Codex or Gemini')
+})
+
+test('R1-02 & R1-13: workflow context propagation, reviewNode writer diff, contextless audit routing, and custom caps', (t) => {
+  const { cfg, router, db, makeSpec } = makeEnv(t)
+  const ctx = { files: ['README.md'], includeWriterDiff: false }
+
+  const planNodes = compile(makeSpec({ workflow: 'plan', access: 'ro', context: ctx }))
+  assert.deepEqual(planNodes[0].context, ctx)
+
+  const rev4Nodes = compile(makeSpec({ workflow: 'review4', access: 'ro', context: ctx }))
+  assert.equal(rev4Nodes.length, 4)
+  for (const n of rev4Nodes) assert.deepEqual(n.context, ctx)
+
+  const iaNodes = compile(makeSpec({ workflow: 'implement-audit', access: 'rw', context: { files: ['README.md'] } }))
+  const auditNode = iaNodes.find((n) => n.id === 'audit')
+  assert.equal(auditNode.context.includeWriterDiff, true)
+  assert.deepEqual(auditNode.context.files, ['README.md'])
+
+  const rwReview = reviewNode([{ id: 'w1', role: 'core_coder', access: 'rw', goal: 'edit', deps: [] }])
+  assert.equal(rwReview.context?.includeWriterDiff, true)
+
+  // Contextless strict_auditor auto-routing excludes gemini and routes to codex instead.
+  const autoAuditSub = db.submit(makeSpec({ role: 'strict_auditor', access: 'ro', goal: 'audit' }), router)
+  const autoCands = db.candidates(db.task(autoAuditSub.task), router)
+  assert.equal(autoCands.keys.includes('gemini/carbon'), false)
+  assert.equal(autoCands.keys.includes('codex/gpt-5.4-astra'), true)
+
+  // R1-13: Custom capabilities remain routable for established engines (codex/opencode/agy) but not gemini.
+  const envCustom = makeEnv(t, {
+    mutate: (c) => {
+      c.roles.vision_role = { tier: 1, caps: ['read', 'vision'], chain: ['carbon', 'astra'], context: 0 }
+      c.sources['codex/gpt-5.4-astra'].caps.push('vision')
+      c.sources['gemini/carbon'].caps.push('vision')
+    },
+  })
+  const vSub = envCustom.db.submit(envCustom.makeSpec({ role: 'vision_role', access: 'ro', goal: 'inspect image' }), envCustom.router)
+  const vCands = envCustom.db.candidates(envCustom.db.task(vSub.task), envCustom.router)
+  assert.deepEqual(vCands.keys, ['codex/gpt-5.4-astra'])
 })
 
 test('P1-03: 100-way gemini reader scheduling packs across 13 hosts and releases 100% of reservations, and assessReaderPlacement uses geminiSessionMiB', (t) => {

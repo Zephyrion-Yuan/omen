@@ -295,6 +295,28 @@ function completeRun(run) {
     fullText = ''
     inlineOutput = ''
     blockingCard = { kind: 'action_card', title: 'Confirm', summary: 'Confirm action' }
+  } else if (prompt.includes('[WAIT_AUTH_EXPIRED]')) {
+    status = 'failed'
+    fullText = ''
+    inlineOutput = ''
+    errorCode = 'auth_expired'
+    error = 'Gemini auth expired during polling.'
+  } else if (prompt.includes('[HTTP_429_PLAIN]')) {
+    status = 'failed'
+    fullText = ''
+    inlineOutput = ''
+    error = 'executeSubscription HTTP 429: '
+  } else if (prompt.includes('[RESOURCE_EXHAUSTED]')) {
+    status = 'failed'
+    fullText = ''
+    inlineOutput = ''
+    errorCode = 'RESOURCE_EXHAUSTED'
+    error = 'Upstream request rejected'
+  } else if (prompt.includes('[STALE]')) {
+    status = 'stale'
+    fullText = ''
+    inlineOutput = ''
+    error = 'Run owner died before completion'
   } else if (prompt.includes('[RATE_LIMIT]')) {
     status = 'failed'
     fullText = ''
@@ -365,7 +387,24 @@ const TOOLS = [
   { name: 'gemini_cancel', description: 'Stop active runs', inputSchema: { type: 'object', properties: { sessionIds: { type: 'array' } }, required: ['sessionIds'] } },
 ]
 
+const pendingDelayedRuns = new Map()
+
 function handleGeminiRun(id, args) {
+  const prompt = typeof args.prompt === 'string' ? args.prompt : ''
+  const delayRunMatch = prompt.match(/\[DELAY_RUN_MS:(\d+)\]/)
+  if (delayRunMatch) {
+    const waitDelay = Number(delayRunMatch[1])
+    const timer = setTimeout(() => {
+      pendingDelayedRuns.delete(id)
+      handleGeminiRunNow(id, args)
+    }, waitDelay)
+    pendingDelayedRuns.set(id, { timer })
+    return
+  }
+  return handleGeminiRunNow(id, args)
+}
+
+function handleGeminiRunNow(id, args) {
   const prompt = typeof args.prompt === 'string' ? args.prompt : ''
   if (prompt.includes('[CRASH_AFTER_SUBMIT]')) process.exit(1)
   if (prompt.includes('[AUTH_EXPIRED]')) {
@@ -430,13 +469,13 @@ function handleGeminiRun(id, args) {
   persistSession(run)
   run.timer = setTimeout(() => completeRun(run), delayMs)
 
+  const lateCid = prompt.includes('[LATE_CID]')
   return toolReply(id, {
     ok: true,
     status: 'running',
     sessionId,
     runId,
-    conversationId,
-    webUrl,
+    ...(lateCid ? {} : { conversationId, webUrl }),
     resolved: {
       model,
       modeCategory: inferModeCategory(model),
@@ -555,7 +594,17 @@ rl.on('line', (line) => {
       serverInfo: { name: 'gemini-run-mcp', version: '1.1.0' },
     })
   }
-  if (method === 'notifications/initialized' || method === 'notifications/cancelled') return
+  if (method === 'notifications/initialized') return
+  if (method === 'notifications/cancelled') {
+    const reqId = params && params.requestId
+    const pending = pendingDelayedRuns.get(reqId)
+    if (pending) {
+      clearTimeout(pending.timer)
+      pendingDelayedRuns.delete(reqId)
+      sendError(reqId, -32800, 'Request cancelled')
+    }
+    return
+  }
   if (method === 'ping') return sendResult(id, {})
   if (method === 'tools/list') return sendResult(id, { tools: TOOLS })
   if (method === 'tools/call') {

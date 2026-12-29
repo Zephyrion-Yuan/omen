@@ -161,26 +161,26 @@ export const ENGINE_CAPABILITIES: Record<
     readonly writable: boolean
     readonly requiresNetwork: boolean
     readonly localTools: boolean
-    readonly allowedCaps: readonly string[]
+    readonly allowedCaps: readonly string[] | null
   }
 > = {
   codex: {
     writable: true,
     requiresNetwork: false,
     localTools: true,
-    allowedCaps: ['read', 'code', 'plan', 'reason', 'audit'],
+    allowedCaps: null,
   },
   opencode: {
     writable: true,
     requiresNetwork: false,
     localTools: true,
-    allowedCaps: ['read', 'code', 'plan', 'reason', 'audit'],
+    allowedCaps: null,
   },
   agy: {
     writable: true,
     requiresNetwork: false,
     localTools: true,
-    allowedCaps: ['read', 'code', 'plan', 'reason', 'audit'],
+    allowedCaps: null,
   },
   gemini: {
     writable: false,
@@ -197,10 +197,9 @@ export function engineSupportsRole(
   roleCaps: readonly string[],
   acc: 'ro' | 'rw' = 'ro',
 ): boolean {
-  return (
-    engineSupportsAccess(eng, acc) &&
-    roleCaps.every((c) => ENGINE_CAPABILITIES[eng].allowedCaps.includes(c))
-  )
+  if (!engineSupportsAccess(eng, acc)) return false
+  const allowed = ENGINE_CAPABILITIES[eng].allowedCaps
+  return allowed === null || roleCaps.every((c) => allowed.includes(c))
 }
 export function engineAllowsNetwork(eng: Engine, repo: Pick<Repo, 'network'>): boolean {
   return !ENGINE_CAPABILITIES[eng].requiresNetwork || Boolean(repo.network)
@@ -639,6 +638,7 @@ export type ContextEvidence = {
   files: { path: string; bytes: number; sha256: string }[]
   totalBytes: number
   gitDiffBytes: number
+  gitDiffSha256?: string
   gitDiffSource?: string
   frozenWriterDigest?: string
   inlineEncodedBytes?: number
@@ -690,6 +690,10 @@ export type Job = {
   goal: string
   role?: string
   context?: ContextSpec
+  preparedDiffPath?: string
+  preparedDiffSha256?: string
+  preparedDiffSource?: string
+  preparedDiffBytes?: number
   timeout: number
   expected?: string
   unlaunchedBaseline?: boolean

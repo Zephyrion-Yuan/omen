@@ -7,6 +7,7 @@ import {
   fstatSync,
   openSync,
   readFileSync,
+  rmSync,
   writeFileSync,
   writeSync,
   existsSync,
@@ -34,7 +35,7 @@ import { authorized } from './fingerprints.js'
 import { kernelLock, resources, statStamp, verifyWorkspace } from './work.js'
 import { tryPermit } from './resources.js'
 import { execute } from './sandbox.js'
-import { isCodeReviewRole } from './gemini-context.js'
+import { captureGeminiHostPatch, isCodeReviewRole } from './gemini-context.js'
 import { SharedBox } from './shared-box.js'
 import type { Job, Outcome } from './types.js'
 
@@ -43,6 +44,7 @@ function enforceGeminiContextEvidence(j: Job, out: Outcome): Outcome {
     j.workspace.writer ||
     j.endpoint.engine !== 'gemini' ||
     out.fault ||
+    (Boolean(j.session) && !j.expectedWriter) ||
     !(isCodeReviewRole(j.role) || Boolean(j.expectedWriter))
   ) {
     return out
@@ -378,6 +380,7 @@ async function accept(a: string) {
     timer: NodeJS.Timeout | undefined,
     dispatched = false,
     earlyFinalized = false
+  let hostPreparedDiffPath: string | undefined
   try {
     let result: Outcome
     let executedOutcome: Outcome | undefined
@@ -427,7 +430,40 @@ async function accept(a: string) {
         )
       }
       check(!existsSync(join(folder, 'stop')), 'Cancelled before start')
-      if (shared) {
+      let geminiPrepError: unknown
+      if (
+        j.endpoint.engine === 'gemini' &&
+        (j.context?.gitDiff || j.context?.includeWriterDiff)
+      ) {
+        try {
+          const captured = captureGeminiHostPatch({
+            repoPath: j.repo.path,
+            workspacePath: j.readerView?.path ?? j.workspace.path,
+            hasGit: j.workspace.kind === 'git' || existsSync(join(j.repo.path, '.git')),
+            context: j.context,
+            expectedWriter: j.expectedWriter,
+          })
+          if (captured) {
+            const hostInputsDir = privateDir(join(dir(j.hostId || j.attempt), 'gemini-inputs'))
+            const diffFile = join(hostInputsDir, j.attempt + '.diff')
+            rmSync(diffFile, { force: true })
+            hostPreparedDiffPath = diffFile
+            writeFileSync(diffFile, captured.diff, { mode: 0o600, flag: 'wx' })
+            j.preparedDiffPath = join(
+              process.platform === 'darwin' ? hostInputsDir : '/run/omen/gemini-inputs',
+              j.attempt + '.diff',
+            )
+            j.preparedDiffSha256 = captured.sha256
+            j.preparedDiffSource = captured.source
+            j.preparedDiffBytes = captured.bytes
+          }
+        } catch (e) {
+          geminiPrepError = e
+        }
+      }
+      if (geminiPrepError !== undefined) {
+        result = prepareFailure(geminiPrepError)
+      } else if (shared) {
         box ??= SharedBox.start(seed, lifetime.signal, drain)
         const b = await box
         // R44 P1-06: If cancelled while awaiting `SharedBox.start()`, no prompt was submitted —
@@ -557,6 +593,11 @@ async function accept(a: string) {
   } finally {
     clearTimeout(timer)
     clearTimeout(watchdog)
+    if (hostPreparedDiffPath) {
+      try {
+        rmSync(hostPreparedDiffPath, { force: true })
+      } catch {}
+    }
     active.delete(a)
     stalledAborts.delete(a)
     if (stalledAborts.size > 0 && active.size <= stalledAborts.size) lifetime.abort()

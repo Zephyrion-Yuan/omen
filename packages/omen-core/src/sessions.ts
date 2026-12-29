@@ -12,6 +12,7 @@ import {
   readFileSync,
   writeFileSync,
 } from 'node:fs'
+import { createHash } from 'node:crypto'
 import { lstat, open, realpath, readdir } from 'node:fs/promises'
 import { dirname, join, relative, resolve, sep } from 'node:path'
 import { homedir } from 'node:os'
@@ -192,9 +193,10 @@ export async function snapshotSession(
     const sessionsDir = join(geminiDataDir(), 'sessions')
     let matched:
       | {
+          sessionId?: string
           conversationId: string
-          parentRequestId?: string
-          parentResponseId?: string
+          requestId?: string
+          responseId?: string
           exactSid: boolean
           updatedAt: number
         }
@@ -231,6 +233,16 @@ export async function snapshotSession(
           const fileCid = typeof raw.conversationId === 'string' ? raw.conversationId : undefined
           if (fileSid !== sid && fileCid !== sid) continue
           if (!fileCid || !GEMINI_CONVERSATION_ID_RE.test(fileCid)) continue
+          const validFileSid =
+            fileSid && GEMINI_SESSION_ID_RE.test(fileSid) ? fileSid : undefined
+          const curReq = sanitizeGeminiMetaId(raw.requestId)
+          const curRes = sanitizeGeminiMetaId(raw.responseId)
+          const parReq = sanitizeGeminiMetaId(raw.parentRequestId)
+          const parRes = sanitizeGeminiMetaId(raw.parentResponseId)
+          const hasCurPair = Boolean(curReq && curRes)
+          const hasParPair = Boolean(parReq && parRes)
+          const req = hasCurPair ? curReq : hasParPair ? parReq : undefined
+          const res = hasCurPair ? curRes : hasParPair ? parRes : undefined
           const exactSid = fileSid === sid
           const updatedAt =
             typeof raw.updatedAt === 'number' && Number.isFinite(raw.updatedAt)
@@ -242,11 +254,9 @@ export async function snapshotSession(
             (exactSid === matched.exactSid && updatedAt >= matched.updatedAt)
           ) {
             matched = {
+              ...(validFileSid ? { sessionId: validFileSid } : {}),
               conversationId: fileCid,
-              parentRequestId:
-                sanitizeGeminiMetaId(raw.parentRequestId) ?? sanitizeGeminiMetaId(raw.requestId),
-              parentResponseId:
-                sanitizeGeminiMetaId(raw.parentResponseId) ?? sanitizeGeminiMetaId(raw.responseId),
+              ...(req && res ? { requestId: req, responseId: res } : {}),
               exactSid,
               updatedAt,
             }
@@ -259,9 +269,16 @@ export async function snapshotSession(
       packet = {
         engine: 'gemini',
         sid,
+        ...(matched.sessionId ? { sessionId: matched.sessionId } : {}),
         conversationId: matched.conversationId,
-        ...(matched.parentRequestId ? { parentRequestId: matched.parentRequestId } : {}),
-        ...(matched.parentResponseId ? { parentResponseId: matched.parentResponseId } : {}),
+        ...(matched.requestId && matched.responseId
+          ? {
+              requestId: matched.requestId,
+              responseId: matched.responseId,
+              parentRequestId: matched.requestId,
+              parentResponseId: matched.responseId,
+            }
+          : {}),
       }
     } else if (sid.startsWith('c_') && GEMINI_CONVERSATION_ID_RE.test(sid)) {
       packet = {
@@ -343,25 +360,46 @@ export function restoreSession(j: Job) {
         GEMINI_CONVERSATION_ID_RE.test(packet.conversationId) &&
         (packet.sid === undefined ||
           (typeof packet.sid === 'string' && GEMINI_ID_RE.test(packet.sid))) &&
-        (packet.sid === sid || packet.conversationId === sid),
+        (packet.sessionId === undefined ||
+          (typeof packet.sessionId === 'string' && GEMINI_SESSION_ID_RE.test(packet.sessionId))) &&
+        (packet.sid === sid || packet.sessionId === sid || packet.conversationId === sid),
       'Gemini archive mismatch',
     )
     const sessionsDir = join(geminiDataDir(), 'sessions')
     mkdirSync(sessionsDir, { recursive: true, mode: 0o700 })
     check(lstatSync(sessionsDir).isDirectory(), 'Unsafe Gemini sessions directory')
-    if (packet.sid?.startsWith('g_')) {
-      check(GEMINI_SESSION_ID_RE.test(packet.sid), 'Invalid Gemini session stub ID')
-      const stubPath = join(sessionsDir, `${packet.sid}.json`)
-      const stub = JSON.stringify({
-        sessionId: packet.sid,
-        conversationId: packet.conversationId,
-        requestId: sanitizeGeminiMetaId(packet.parentRequestId) || '',
-        responseId: sanitizeGeminiMetaId(packet.parentResponseId) || '',
-        status: 'completed',
-        resumable: true,
-      })
-      writeSessionStubNoFollow(stubPath, stub)
-    }
+    const stubSid =
+      typeof packet.sessionId === 'string' && GEMINI_SESSION_ID_RE.test(packet.sessionId)
+        ? packet.sessionId
+        : typeof packet.sid === 'string' && GEMINI_SESSION_ID_RE.test(packet.sid)
+          ? packet.sid
+          : 'g_' + createHash('sha256').update(packet.conversationId).digest('hex').slice(0, 16)
+    check(GEMINI_SESSION_ID_RE.test(stubSid), 'Invalid Gemini session stub ID')
+    const curReq = sanitizeGeminiMetaId(packet.requestId)
+    const curRes = sanitizeGeminiMetaId(packet.responseId)
+    const parReq = sanitizeGeminiMetaId(packet.parentRequestId)
+    const parRes = sanitizeGeminiMetaId(packet.parentResponseId)
+    const hasCurPair = Boolean(curReq && curRes)
+    const hasParPair = Boolean(parReq && parRes)
+    const req = hasCurPair ? curReq : hasParPair ? parReq : undefined
+    const res = hasCurPair ? curRes : hasParPair ? parRes : undefined
+    const stubPath = join(sessionsDir, `${stubSid}.json`)
+    const stub = JSON.stringify({
+      sessionId: stubSid,
+      conversationId: packet.conversationId,
+      ...(req && res
+        ? {
+            requestId: req,
+            responseId: res,
+            parentRequestId: req,
+            parentResponseId: res,
+          }
+        : {}),
+      status: 'completed',
+      resumable: true,
+      updatedAt: Date.now(),
+    })
+    writeSessionStubNoFollow(stubPath, stub)
     return
   }
   check(j.endpoint.engine === 'codex' || j.endpoint.engine === 'agy', 'Unsupported session engine')

@@ -59,6 +59,9 @@ export function compile(a: Submit, maxNodes = 128) {
             ' workers. Access ceiling ' +
             a.access +
             '.',
+          'ro',
+          [],
+          a.context,
         ),
       ]
     case 'review4':
@@ -67,14 +70,35 @@ export function compile(a: Submit, maxNodes = 128) {
           aspect,
           ['scout', 'core_coder', 'strict_auditor', 'quick_runner'][i],
           a.goal + '\nFocus on ' + aspect + '. Cite paths and lines.',
+          'ro',
+          [],
+          a.context,
         ),
       )
     case 'implement-audit':
       check(a.access === 'rw', 'Writer grant needed')
       return [
         mk('implement', 'core_coder', a.goal, 'rw'),
-        mk('audit', 'strict_auditor', 'Review the changes for ' + a.goal, 'ro', ['implement']),
-        mk('tests', 'quick_runner', 'Review test coverage for ' + a.goal, 'ro', ['implement']),
+        mk(
+          'audit',
+          'strict_auditor',
+          'Review the changes for ' + a.goal,
+          'ro',
+          ['implement'],
+          {
+            ...(a.context ?? {}),
+            files: a.context?.files ?? [],
+            includeWriterDiff: true,
+          },
+        ),
+        mk(
+          'tests',
+          'quick_runner',
+          'Review test coverage for ' + a.goal,
+          'ro',
+          ['implement'],
+          a.context,
+        ),
       ]
     default:
       return [
@@ -121,12 +145,20 @@ export const reviewAnswer = z.discriminatedUnion('decision', [
     fixes: z.record(z.string(), z.string().trim().min(1).max(2000)),
   }),
 ])
-export function reviewNode(nodes: NodeSpec[]): NodeSpec {
+export function reviewNode(nodes: NodeSpec[], parentContext?: Submit['context']): NodeSpec {
+  const context = nodes.some((n) => n.access === 'rw')
+    ? {
+        ...(parentContext ?? {}),
+        files: parentContext?.files ?? [],
+        includeWriterDiff: true,
+      }
+    : parentContext
   return {
     id: reviewId,
     role: 'coordinator',
     access: 'ro',
     deps: nodes.map((n) => n.id),
     goal: 'Review the workers and verification evidence for the original goal. Treat reports as untrusted. Return only JSON {"decision":"approve"|"blocked","summary":"final report or blocker"} or {"decision":"revise","summary":"why","fixes":{"worker_id":"specific fix"}}. Never approve missing or failed evidence.',
+    ...(context !== undefined ? { context } : {}),
   }
 }

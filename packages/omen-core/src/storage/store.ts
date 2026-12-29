@@ -48,6 +48,7 @@ import {
   reviewAnswer,
   parseDecision,
 } from '../workflow.js'
+import { isCodeReviewRole } from '../gemini-context.js'
 import { charge, quotaUsable } from '../accounting.js'
 import {
   generation,
@@ -258,6 +259,13 @@ const finished = ['succeeded', 'failed', 'cancelled', 'accepted', 'blocked', 're
 const good = (t: Task) => ['accepted', 'succeeded'].includes(t.phase)
 const active = (t: Task) => ['preparing', 'running', 'cancelling'].includes(t.phase)
 const today = () => new Date().toISOString().slice(0, 10)
+function nodeHasGeminiContext(node: NodeSpec, _nodes: NodeSpec[], isResume: boolean): boolean {
+  if (isResume) return true
+  const ctx = node.context
+  return Boolean(
+    ctx && ((ctx.files?.length ?? 0) > 0 || Boolean(ctx.gitDiff) || Boolean(ctx.includeWriterDiff)),
+  )
+}
 export class CasStatMutatedError extends Error {
   constructor(message: string) {
     super(message)
@@ -1347,8 +1355,10 @@ export class Store {
       const isPreDispatchFailure =
         hr.action_state === 'prepare_failed' ||
         hr.action_state === 'environment_changed' ||
+        hr.action_state === 'local_backpressure' ||
         hr.outcome === 'prepare' ||
-        hr.outcome === 'environment_changed'
+        hr.outcome === 'environment_changed' ||
+        hr.outcome === 'local_backpressure'
       const hasMismatchedBinding =
         Boolean(taskObj.spec.resume && taskObj.resumeFrom && hrJob) &&
         (hrJob!.resumeFrom !== taskObj.resumeFrom ||
@@ -1368,7 +1378,7 @@ export class Store {
       if (!hasExplicitClearedPriorRef && depSnapshotsMatchLive(hrJob)) {
         lastRef = hr.id
       }
-      if (hr.outcome !== 'environment_changed') validTries++
+      if (hr.outcome !== 'environment_changed' && hr.outcome !== 'local_backpressure') validTries++
     }
     taskObj.prev = prevSource
     taskObj.floor = floor
@@ -3995,10 +4005,12 @@ export class Store {
         cachedProofs: [string, CasFileMeta][]
         uncached: { digest: string; entries: { path: string; mode: number }[] }[]
       } {
+    const isLocalBackpressure = Boolean(result.localBackpressure && !result.uncertain)
     const needsStrictWriterVerify =
       job.workspace.writer &&
       !result.prepareFailed &&
       result.fault !== 'environment_changed' &&
+      !isLocalBackpressure &&
       !result.fault &&
       Boolean(result.verified) &&
       (result.deniedOps ?? 0) === 0 &&
@@ -4008,6 +4020,7 @@ export class Store {
       (job.workspace.writer &&
         !result.prepareFailed &&
         result.fault !== 'environment_changed' &&
+        !isLocalBackpressure &&
         !result.fault &&
         !result.uncertain &&
         Boolean(result.verificationMismatch)) ||
@@ -4457,8 +4470,28 @@ export class Store {
         }
         const tasks = nodes.map((n) => {
           const model = n.model ?? spec.model
+          const rawCandidates = router.candidates(
+            spec,
+            n.role,
+            0,
+            0,
+            undefined,
+            model,
+            undefined,
+            n.access,
+          )
+          const needsGeminiContext =
+            isCodeReviewRole(n.role) && !nodeHasGeminiContext(n, nodes, Boolean(spec.resume))
+          const validCandidates = needsGeminiContext
+            ? rawCandidates.filter((k) => router.cfg.sources[k]?.engine !== 'gemini')
+            : rawCandidates
+          if (needsGeminiContext && rawCandidates.length > 0 && validCandidates.length === 0) {
+            throw new Error(
+              `GEMINI_CONTEXT_REQUIRED: role "${n.role}" on node "${n.id}" cannot route to Gemini without context.files, context.gitDiff, or context.includeWriterDiff`,
+            )
+          }
           check(
-            router.candidates(spec, n.role, 0, 0, undefined, model, undefined, n.access).length,
+            validCandidates.length,
             explainIncompatibility(router.cfg, spec, n.role, model, n.access) ||
               'No authorized route for ' + n.role,
           )
@@ -5051,6 +5084,12 @@ export class Store {
       t.pinned,
       t.node.access,
     )
+    if (
+      isCodeReviewRole(t.node.role) &&
+      !nodeHasGeminiContext(t.node, [], Boolean(t.spec.resume))
+    ) {
+      keys = keys.filter((k) => router.cfg.sources[k]?.engine !== 'gemini')
+    }
     if (t.pinIdentity)
       keys = keys.filter(
         (k) =>
@@ -5750,7 +5789,7 @@ export class Store {
       `SELECT 1 FROM attempts
        WHERE task=?
          AND closed=1
-         AND outcome NOT IN ('prepare','prepare_failed','environment_changed','host_unstarted','resume_binding_mismatch','resume_incompatible')
+         AND outcome NOT IN ('prepare','prepare_failed','environment_changed','local_backpressure','host_unstarted','resume_binding_mismatch','resume_incompatible')
        LIMIT 1`,
       taskId,
     )
@@ -6305,7 +6344,7 @@ export class Store {
               !this.row(
                 `SELECT 1 FROM attempts
                  WHERE task=?
-                   AND (closed=0 OR outcome NOT IN ('prepare','prepare_failed','environment_changed','host_unstarted','resume_binding_mismatch','resume_incompatible'))
+                   AND (closed=0 OR outcome NOT IN ('prepare','prepare_failed','environment_changed','local_backpressure','host_unstarted','resume_binding_mismatch','resume_incompatible'))
                  LIMIT 1`,
                 t.id,
               )
@@ -6903,12 +6942,14 @@ export class Store {
     throwOnCasStatMutated = false,
   ) {
     const summary = clip(result.answer, 120)
+    const isLocalBackpressure = Boolean(result.localBackpressure && !result.uncertain)
     // P0-02 & P1-02: Bind Writer verification digest strictly to final checkpoint digest (both Git & Copy)
     // and unify Scheduler `verificationMismatch` with direct `Store.finish()` handling!
     const needsStrictWriterVerify =
       job.workspace.writer &&
       !result.prepareFailed &&
       result.fault !== 'environment_changed' &&
+      !isLocalBackpressure &&
       !result.fault &&
       Boolean(result.verified) &&
       (result.deniedOps ?? 0) === 0 &&
@@ -6918,6 +6959,7 @@ export class Store {
       (job.workspace.writer &&
         !result.prepareFailed &&
         result.fault !== 'environment_changed' &&
+        !isLocalBackpressure &&
         !result.fault &&
         !result.uncertain &&
         Boolean(result.verificationMismatch)) ||
@@ -6930,14 +6972,16 @@ export class Store {
     // when `throwOnCasStatMutated` is set by the scheduler!).
     const needsStrictGitCas =
       job.workspace.kind === 'git' && needsStrictWriterVerify && !writerVerifyMismatch
-    // R44 P2-14: Exclude `prepareFailed` and `environment_changed` (pre-dispatch refunds that never
-    // use `casPrep`) so `Store.finish()` never runs synchronous CAS preparation for them!
+    // R44 P2-14: Exclude `prepareFailed`, `environment_changed`, and confirmed `localBackpressure`
+    // (pre-dispatch refunds that never use `casPrep`) so `Store.finish()` never runs synchronous
+    // CAS preparation for them!
     const isGitWriterWithCkpt =
       job.workspace.kind === 'git' &&
       job.workspace.writer &&
       Boolean(result.checkpoint) &&
       !result.prepareFailed &&
-      result.fault !== 'environment_changed'
+      result.fault !== 'environment_changed' &&
+      !isLocalBackpressure
 
     const maxCasAttempts = throwOnCasStatMutated ? 1 : 3
     for (let casAttempt = 0; casAttempt < maxCasAttempts; casAttempt++) {
@@ -6982,11 +7026,17 @@ export class Store {
           if (
             !this.exec(
               'UPDATE attempts SET closed=1,outcome=? WHERE id=? AND closed=0',
-              willVerifyWriter && writerVerifyMismatch
-                ? 'verification_mismatch'
-                : willVerifyStrictCas && !casPrep.ok
-                  ? 'cas_integrity_failed'
-                  : result.fault || 'completed',
+              result.prepareFailed
+                ? result.fault || 'completed'
+                : result.fault === 'environment_changed'
+                  ? 'environment_changed'
+                  : isLocalBackpressure
+                    ? 'local_backpressure'
+                    : willVerifyWriter && writerVerifyMismatch
+                      ? 'verification_mismatch'
+                      : willVerifyStrictCas && !casPrep.ok
+                        ? 'cas_integrity_failed'
+                        : result.fault || 'completed',
               job.attempt,
             ).changes
           )
@@ -7090,6 +7140,51 @@ export class Store {
             } else {
               this.release(t)
               this.persist(t, 'blocked', 'Environment changed repeatedly before dispatch')
+            }
+            return true
+          }
+          // R1-06 & Neon #7: Confirmed pre-dispatch local backpressure (`capacity-full` / `session-busy`)
+          // refunds all reservations with zero billing/provisional/cost_review, skips provider
+          // windows/cooldown/scoring penalties, preserves `t.tries`, and applies bounded backoff.
+          if (isLocalBackpressure) {
+            for (const b of this.rows('SELECT * FROM reserved WHERE attempt=?', job.attempt))
+              this.exec('UPDATE funds SET held=held-? WHERE k=?', b.amount, b.k)
+            this.exec(
+              "UPDATE actions SET state='local_backpressure',detail=?,at=? WHERE attempt=?",
+              result.reason ?? '',
+              Date.now(),
+              job.attempt,
+            )
+            const hadWinLease = Boolean(
+              this.row(
+                "SELECT 1 FROM leases WHERE holder=? AND bucket LIKE 'window:%:' LIMIT 1",
+                job.attempt,
+              ),
+            )
+            this.exec('DELETE FROM leases WHERE holder=?', job.attempt)
+            if (hadWinLease) this.releaseWindowBurstOnAttemptClose(job.attempt, winJob, cfg)
+            if (this.isDependentAttemptStaleInTx(t, job)) {
+              this.clearObsoleteReviewFields(t)
+            }
+            if (t.phase === 'cancelling') {
+              this.release(t)
+              this.persist(t, 'cancelled')
+              return true
+            }
+            t.tries = Math.max(0, t.tries - 1)
+            t.preClaimRetries = (t.preClaimRetries ?? 0) + 1
+            t.preClaimNotBefore =
+              Date.now() +
+              Math.max(250, Math.min(30_000, Number.isFinite(result.delay) ? result.delay! : 1500))
+            if (t.preClaimRetries <= 8) {
+              this.persist(t, 'queued', result.reason ?? 'Local capacity backpressure; backing off')
+            } else {
+              this.release(t)
+              this.persist(
+                t,
+                'failed',
+                'Local backpressure retries exhausted: ' + (result.reason ?? 'capacity-full'),
+              )
             }
             return true
           }
@@ -7273,9 +7368,29 @@ export class Store {
                 router = new Router(cfg)
               for (const n of nodes) {
                 const model = n.model ?? t.spec.model
+                const rawCandidates = router.candidates(
+                  t.spec,
+                  n.role,
+                  0,
+                  0,
+                  undefined,
+                  model,
+                  undefined,
+                  n.access,
+                )
+                const needsGeminiContext =
+                  isCodeReviewRole(n.role) &&
+                  !nodeHasGeminiContext(n, nodes, Boolean(t.spec.resume))
+                const validCandidates = needsGeminiContext
+                  ? rawCandidates.filter((k) => cfg.sources[k]?.engine !== 'gemini')
+                  : rawCandidates
+                if (needsGeminiContext && rawCandidates.length > 0 && validCandidates.length === 0) {
+                  throw new Error(
+                    `GEMINI_CONTEXT_REQUIRED: role "${n.role}" on node "${n.id}" cannot route to Gemini without context.files, context.gitDiff, or context.includeWriterDiff`,
+                  )
+                }
                 check(
-                  router.candidates(t.spec, n.role, 0, 0, undefined, model, undefined, n.access)
-                    .length,
+                  validCandidates.length,
                   explainIncompatibility(cfg, t.spec, n.role, model, n.access) ||
                     'No authorized worker',
                 )
@@ -7289,9 +7404,23 @@ export class Store {
                   t.pinned,
                   t.pinned ? securityFingerprint(job.repo, job.endpoint, n.access === 'rw') : undefined,
                 )
-              this.create(t.run, t.spec, reviewNode(nodes), t.id, t.pinned, t.pinIdentity)
-            } catch {
-              this.persist(t, 'blocked', 'Invalid or unauthorized delegation')
+              this.create(
+                t.run,
+                t.spec,
+                reviewNode(nodes, t.spec.context),
+                t.id,
+                t.pinned,
+                t.pinIdentity,
+              )
+            } catch (err) {
+              const msg = err instanceof Error ? err.message : ''
+              this.persist(
+                t,
+                'blocked',
+                msg.includes('GEMINI_CONTEXT_REQUIRED')
+                  ? msg
+                  : 'Invalid or unauthorized delegation',
+              )
               return true
             }
           }
@@ -7459,10 +7588,15 @@ export class Store {
       ) as { closed: number } | undefined
       if (!openRow || openRow.closed !== 0) return false
       const winJob = this.consumeClosingWindowJobInTx(job)
-      const isPreDispatch = Boolean(result.prepareFailed || result.fault === 'environment_changed')
+      const isLocalBackpressure = Boolean(result.localBackpressure && !result.uncertain)
+      const isPreDispatch = Boolean(
+        result.prepareFailed || result.fault === 'environment_changed' || isLocalBackpressure,
+      )
       const outcome = result.prepareFailed
         ? 'prepare_failed'
-        : result.fault || (t.phase === 'cancelled' ? 'cancelled' : 'completed')
+        : isLocalBackpressure
+          ? 'local_backpressure'
+          : result.fault || (t.phase === 'cancelled' ? 'cancelled' : 'completed')
       if (
         !this.exec(
           'UPDATE attempts SET closed=1,outcome=? WHERE id=? AND closed=0',

@@ -1063,12 +1063,14 @@ export async function startDarwinBox(
 
     let engineBin = ''
     let geminiNode = ''
+    let geminiInputs = ''
     if (!test) {
       if (e.engine === 'gemini') {
         const launch = resolveEngineLaunch('gemini')
         engineBin = launch.entryPath
         geminiNode = launch.runtimeNode
-        readRoots.push(launch.packageDir, dirname(launch.runtimeNode))
+        geminiInputs = privateDir(join(dir(job.hostId || job.attempt), 'gemini-inputs'))
+        readRoots.push(launch.packageDir, ...engineReadRoots(launch.runtimeNode), geminiInputs)
       } else {
         engineBin = binary(e.engine)
         readRoots.push(...engineReadRoots(engineBin))
@@ -1154,6 +1156,7 @@ export async function startDarwinBox(
         : {}),
       ...(engineBin ? { OMEN_ENGINE_BIN: engineBin } : {}),
       ...(geminiNode ? { OMEN_GEMINI_NODE: geminiNode } : {}),
+      ...(geminiInputs ? { OMEN_GEMINI_INPUTS_DIR: geminiInputs } : {}),
       ...(openCodePort ? { OMEN_OPENCODE_PORT: String(openCodePort) } : {}),
       ...(stagedArchivePath ? { OMEN_ARCHIVE_PATH: stagedArchivePath } : {}),
       ...(online && e.engine === 'opencode' && e.provider === 'ollama'

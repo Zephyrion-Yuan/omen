@@ -14,7 +14,7 @@ import {
   type WriteStream,
 } from 'node:fs'
 import { rename, unlink } from 'node:fs/promises'
-import { basename, dirname, join, resolve, sep } from 'node:path'
+import { basename, dirname, join, relative, resolve, sep } from 'node:path'
 import { createRequire } from 'node:module'
 import { fileURLToPath } from 'node:url'
 import { spawn, spawnSync } from 'node:child_process'
@@ -36,7 +36,7 @@ import {
   startEgressProxy,
   type EgressProxy,
 } from './egress-proxy.js'
-import { check, dir, err, prepareFailure, state } from './paths.js'
+import { check, dir, err, prepareFailure, privateDir, state } from './paths.js'
 import { archivePath } from './sessions.js'
 import {
   checkWorktreeAncestorBoundarySync,
@@ -135,27 +135,138 @@ export function nodeSupportsGlobalProxy(nodeBin: string): boolean {
   return ok
 }
 
+function packageJsonDeclaresEntry(pkgDir: string, entryPath: string): boolean {
+  try {
+    const pkgPath = join(pkgDir, 'package.json')
+    const st = lstatSync(pkgPath, { throwIfNoEntry: false })
+    if (!st || !st.isFile() || st.isSymbolicLink() || st.size > 262144) return false
+    const parsed = JSON.parse(readFileSync(pkgPath, 'utf8'))
+    if (!parsed || typeof parsed !== 'object') return false
+    let resolvedEntry = entryPath
+    try {
+      resolvedEntry = realpathSync(entryPath)
+    } catch {}
+    const candidates: string[] = []
+    if (typeof parsed.bin === 'string') {
+      candidates.push(parsed.bin)
+    } else if (parsed.bin && typeof parsed.bin === 'object') {
+      for (const v of Object.values(parsed.bin)) {
+        if (typeof v === 'string') candidates.push(v)
+      }
+    }
+    if (typeof parsed.main === 'string') candidates.push(parsed.main)
+    for (const rel of candidates) {
+      try {
+        if (realpathSync(resolve(pkgDir, rel)) === resolvedEntry) return true
+      } catch {}
+    }
+    return false
+  } catch {
+    return false
+  }
+}
+
+export function findGeminiPackageRoot(entryPath: string): {
+  packageDir: string
+  entryRel: string
+} {
+  let cur = dirname(entryPath)
+  let foundDir: string | undefined
+  for (let depth = 0; depth <= 3; depth++) {
+    const dirSt = lstatSync(cur, { throwIfNoEntry: false })
+    if (!dirSt || !dirSt.isDirectory() || dirSt.isSymbolicLink()) break
+    try {
+      if (realpathSync(cur) !== cur) break
+    } catch {
+      break
+    }
+    if (packageJsonDeclaresEntry(cur, entryPath)) {
+      foundDir = cur
+      break
+    }
+    const parent = dirname(cur)
+    if (parent === cur) break
+    cur = parent
+  }
+  const packageDir = foundDir ?? dirname(entryPath)
+  const st = lstatSync(packageDir, { throwIfNoEntry: false })
+  check(
+    Boolean(
+      st &&
+        st.isDirectory() &&
+        !st.isSymbolicLink() &&
+        realpathSync(packageDir) === packageDir,
+    ),
+    'Gemini package directory is not a real directory: ' + packageDir,
+  )
+  const entryRel = foundDir
+    ? relative(packageDir, entryPath).split(sep).join('/')
+    : basename(entryPath)
+  check(
+    Boolean(entryRel && !entryRel.startsWith('..') && !entryRel.startsWith('/')),
+    'Gemini entry path escapes package directory: ' + entryPath,
+  )
+  return { packageDir, entryRel }
+}
+
 export function packageRequiresGlobalProxy(entryPath: string): boolean {
   try {
     let resolvedEntry = entryPath
     try {
       resolvedEntry = realpathSync(entryPath)
     } catch {}
-    const transportPath = join(dirname(resolvedEntry), 'transport.mjs')
-    const st = lstatSync(transportPath, { throwIfNoEntry: false })
-    if (!st || !st.isFile()) return false
-    return readFileSync(transportPath, 'utf8').includes('setGlobalProxyFromEnv')
+    const candidates = new Set<string>([join(dirname(resolvedEntry), 'transport.mjs')])
+    try {
+      const { packageDir } = findGeminiPackageRoot(resolvedEntry)
+      for (const rel of [
+        'transport.mjs',
+        'src/transport.mjs',
+        'dist/transport.mjs',
+        'lib/transport.mjs',
+      ]) {
+        candidates.add(join(packageDir, rel))
+      }
+    } catch {}
+    for (const transportPath of candidates) {
+      const st = lstatSync(transportPath, { throwIfNoEntry: false })
+      if (!st || !st.isFile()) continue
+      if (readFileSync(transportPath, 'utf8').includes('setGlobalProxyFromEnv')) return true
+    }
+    return false
   } catch {
     return false
   }
 }
 
 export function resolveGeminiNode(entryPath: string): string {
-  if (!packageRequiresGlobalProxy(entryPath)) return realpathSync(process.execPath)
-  const rawCandidates: string[] = []
+  const requiresGlobalProxy = packageRequiresGlobalProxy(entryPath)
   const envNode = process.env.OMEN_GEMINI_NODE?.trim()
-  if (envNode) rawCandidates.push(envNode)
-  rawCandidates.push(process.execPath)
+  if (envNode) {
+    let cand: string
+    try {
+      cand = realpathSync(envNode)
+    } catch {
+      throw Error('OMEN_GEMINI_NODE does not exist or cannot be resolved: ' + envNode)
+    }
+    const st = lstatSync(cand, { throwIfNoEntry: false })
+    if (!st || !st.isFile()) {
+      throw Error('OMEN_GEMINI_NODE is not a regular file: ' + envNode)
+    }
+    try {
+      accessSync(cand, constants.X_OK)
+    } catch {
+      throw Error('OMEN_GEMINI_NODE is not executable: ' + envNode)
+    }
+    if (requiresGlobalProxy && !nodeSupportsGlobalProxy(cand)) {
+      throw Error(
+        'OMEN_GEMINI_NODE does not support http.setGlobalProxyFromEnv (requires Node >=24.14.0 or >=25.4.0): ' +
+          envNode,
+      )
+    }
+    return cand
+  }
+  if (!requiresGlobalProxy) return realpathSync(process.execPath)
+  const rawCandidates: string[] = [process.execPath]
   for (const dirEntry of process.env.PATH?.split(':') ?? []) {
     if (dirEntry.startsWith('/')) rawCandidates.push(join(dirEntry, 'node'))
   }
@@ -190,17 +301,7 @@ export function inspectGeminiRuntime(): {
   let requiresGlobalProxy: boolean | undefined
   try {
     entryPath = binary('gemini')
-    const packageDir = dirname(entryPath)
-    const st = lstatSync(packageDir, { throwIfNoEntry: false })
-    check(
-      Boolean(
-        st &&
-          st.isDirectory() &&
-          !st.isSymbolicLink() &&
-          realpathSync(packageDir) === packageDir,
-      ),
-      'Gemini package directory is not a real directory: ' + packageDir,
-    )
+    findGeminiPackageRoot(entryPath)
     requiresGlobalProxy = packageRequiresGlobalProxy(entryPath)
     const node = resolveGeminiNode(entryPath)
     return { available: true, binary: entryPath, node, requiresGlobalProxy }
@@ -218,6 +319,7 @@ export type GeminiEngineLaunchSpec = {
   engine: 'gemini'
   entryPath: string
   packageDir: string
+  entryRel: string
   runtimeNode: string
 }
 
@@ -225,6 +327,7 @@ export type StandardEngineLaunchSpec = {
   engine: Exclude<Engine, 'gemini'>
   entryPath: string
   packageDir?: undefined
+  entryRel?: undefined
   runtimeNode?: undefined
 }
 
@@ -236,19 +339,9 @@ export function resolveEngineLaunch(engine: Engine): EngineLaunchSpec
 export function resolveEngineLaunch(engine: Engine): EngineLaunchSpec {
   const entryPath = binary(engine)
   if (engine === 'gemini') {
-    const packageDir = dirname(entryPath)
-    const st = lstatSync(packageDir, { throwIfNoEntry: false })
-    check(
-      Boolean(
-        st &&
-          st.isDirectory() &&
-          !st.isSymbolicLink() &&
-          realpathSync(packageDir) === packageDir,
-      ),
-      'Gemini package directory is not a real directory: ' + packageDir,
-    )
+    const { packageDir, entryRel } = findGeminiPackageRoot(entryPath)
     const runtimeNode = resolveGeminiNode(entryPath)
-    return { engine, entryPath, packageDir, runtimeNode }
+    return { engine, entryPath, packageDir, entryRel, runtimeNode }
   }
   return { engine, entryPath }
 }
@@ -323,13 +416,13 @@ function injectFiles(seed?: Projection) {
 function engineMounts(engine: Engine) {
   if (engine === 'gemini') {
     const launch = resolveEngineLaunch('gemini')
-    return [
+    const mounts = [
       '--ro-bind',
       launch.packageDir,
       '/opt/gemini-run-mcp',
       '--setenv',
       'OMEN_ENGINE_BIN',
-      '/opt/gemini-run-mcp/' + basename(launch.entryPath),
+      '/opt/gemini-run-mcp/' + launch.entryRel,
       '--ro-bind',
       launch.runtimeNode,
       '/opt/omen-bin/gemini-node',
@@ -337,6 +430,29 @@ function engineMounts(engine: Engine) {
       'OMEN_GEMINI_NODE',
       '/opt/omen-bin/gemini-node',
     ]
+    if (!inside('/usr', launch.runtimeNode)) {
+      const nodePrefix = dirname(dirname(launch.runtimeNode))
+      if (nodePrefix !== '/' && nodePrefix !== '/usr') {
+        const siblingLib = join(nodePrefix, 'lib')
+        try {
+          const realLib = realpathSync(siblingLib)
+          if (
+            !inside('/usr', realLib) &&
+            lstatSync(realLib, { throwIfNoEntry: false })?.isDirectory()
+          ) {
+            mounts.push(
+              '--ro-bind',
+              realLib,
+              '/opt/omen-gemini-runtime/lib',
+              '--setenv',
+              'LD_LIBRARY_PATH',
+              '/opt/omen-gemini-runtime/lib',
+            )
+          }
+        } catch {}
+      }
+    }
+    return mounts
   }
   const bin = binary(engine)
   const mounts = ['--ro-bind', bin, '/opt/engine']
@@ -365,6 +481,7 @@ export function accountArgs(
   argv: string[],
   options: { interactive?: boolean; seed?: Projection; online?: boolean } = {},
 ) {
+  check(e.engine !== 'gemini', 'accountArgs is not supported for gemini')
   const online = options.online ?? true
   const login = !!options.interactive
   return [
@@ -1582,6 +1699,19 @@ export function sandbox(job: Job, test = false, seed?: Projection, egress?: Egre
   }
   // Codex can start shell snapshot validation before its background mkdir finishes.
   if (e.engine === 'codex') args.push('--dir', '/home/omen/.codex/shell_snapshots')
+  if (!test && e.engine === 'gemini') {
+    const geminiInputs = privateDir(join(dir(job.hostId || job.attempt), 'gemini-inputs'))
+    args.push(
+      '--dir',
+      '/run/omen',
+      '--ro-bind',
+      geminiInputs,
+      '/run/omen/gemini-inputs',
+      '--setenv',
+      'OMEN_GEMINI_INPUTS_DIR',
+      '/run/omen/gemini-inputs',
+    )
+  }
   if (job.session) {
     check(job.resumeFrom && /^[0-9a-f-]{36}$/.test(job.resumeFrom), 'Missing session checkpoint')
     const archive = join(dir(job.resumeFrom), 'native-session')
@@ -1652,10 +1782,59 @@ export async function execute(
   onArchived?: (resumable: boolean, warning?: string) => void,
 ): Promise<Outcome> {
   const out = dir(job.attempt)
+  const cooperativeGemini = !test && job.endpoint.engine === 'gemini'
+  const boxCtrl = cooperativeGemini ? new AbortController() : undefined
+  let childRef: import('node:child_process').ChildProcessWithoutNullStreams | undefined
+  let dispatched = false
+  let result: Outcome | undefined
+  let cancelEscalation: NodeJS.Timeout | undefined
+  let stdinEnded = false
+  const endChildStdin = () => {
+    if (stdinEnded || !childRef) return
+    stdinEnded = true
+    try {
+      childRef.stdin.end()
+    } catch {}
+  }
+  const onAbort = () => {
+    if (!boxCtrl) return
+    if (!dispatched || !childRef) {
+      boxCtrl.abort()
+      return
+    }
+    if (result) {
+      endChildStdin()
+      if (!cancelEscalation) {
+        cancelEscalation = setTimeout(() => {
+          boxCtrl.abort()
+        }, 5000)
+        cancelEscalation.unref?.()
+      }
+      return
+    }
+    if (!stdinEnded) {
+      stdinEnded = true
+      try {
+        childRef.stdin.write(JSON.stringify({ cancel: job.attempt }) + '\n')
+        childRef.stdin.end()
+      } catch {}
+    }
+    if (!cancelEscalation) {
+      cancelEscalation = setTimeout(() => {
+        boxCtrl.abort()
+      }, 5000)
+      cancelEscalation.unref?.()
+    }
+  }
+  if (cooperativeGemini) {
+    if (signal.aborted) boxCtrl!.abort()
+    else signal.addEventListener('abort', onAbort, { once: true })
+  }
   let box: StartedBox
   try {
-    box = await startBox(job, test, signal)
+    box = await startBox(job, test, boxCtrl ? boxCtrl.signal : signal)
   } catch (e) {
+    if (cooperativeGemini) signal.removeEventListener('abort', onAbort)
     if (test) throw e
     const msg = err(e)
     // R31 P1-01 & R55 P1-03: Pre-launch dependency/environment drift OR transient FS error
@@ -1676,6 +1855,7 @@ export async function execute(
     return prepareFailure(e)
   }
   const child = box.process
+  childRef = child
   if (test && child.pid) registerVerifierPid(job.attempt, child.pid)
   const logOpen = openAppendLogStreamNonBlocking(join(out, test ? 'verify' : 'events'))
   const log = logOpen.stream
@@ -1698,8 +1878,7 @@ export async function execute(
     child.stderr.resume()
   }
   child.stdin.on('error', () => {})
-  let dispatched = false
-  if (test) child.stdin.end()
+  if (test) endChildStdin()
   const exit = new Promise<number | null>((resolve, reject) => {
     child.once('error', reject)
     child.once('close', resolve)
@@ -1710,8 +1889,7 @@ export async function execute(
     archiveSize = 0,
     archiveFailed = false,
     archiveFinalized = false
-  let result: Outcome | undefined,
-    seq = 0,
+  let seq = 0,
     startedAt: number | undefined,
     firstEventAt: number | undefined,
     firstTextAt: number | undefined
@@ -1753,8 +1931,17 @@ export async function execute(
       const x = JSON.parse(line)
       if (!dispatched) {
         check(x.ready === true, 'Missing engine handshake')
+        if (cooperativeGemini && signal.aborted) {
+          boxCtrl!.abort()
+          continue
+        }
         dispatched = true
-        child.stdin.end(JSON.stringify(job) + '\n')
+        if (cooperativeGemini) {
+          child.stdin.write(JSON.stringify(job) + '\n')
+        } else {
+          stdinEnded = true
+          child.stdin.end(JSON.stringify(job) + '\n')
+        }
         continue
       }
       if (x.drain || x.archiving) continue
@@ -1784,6 +1971,7 @@ export async function execute(
       }
       if (x.archiveDone) {
         await finalizeArchive(Boolean(x.resumable), x.sessionWarning)
+        if (cooperativeGemini && result) endChildStdin()
         continue
       }
       if (x.event) {
@@ -1833,6 +2021,10 @@ export async function execute(
         }
         result = enriched
         onOutcome?.(enriched)
+        if (cooperativeGemini) {
+          const expectsArchive = Boolean(enriched.session && !job.workspace.writer && !enriched.fault)
+          if (!expectsArchive || archiveFinalized) endChildStdin()
+        }
       }
     }
   })()
@@ -1892,6 +2084,13 @@ export async function execute(
     }
     return { answer: '', fault: 'crash', uncertain: true, reason: err(e) }
   } finally {
+    if (cooperativeGemini) {
+      signal.removeEventListener('abort', onAbort)
+      if (cancelEscalation) {
+        clearTimeout(cancelEscalation)
+        cancelEscalation = undefined
+      }
+    }
     if (test) unregisterVerifierPid(job.attempt)
     await observe.close().catch(() => {})
     if (log) {

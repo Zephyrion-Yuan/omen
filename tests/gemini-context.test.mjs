@@ -16,10 +16,13 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
 import {
+  captureGeminiHostPatch,
   isCodeReviewRole,
+  MAX_GEMINI_OUTPUT_BYTES,
   prepareGeminiContext,
   readBoundedGeminiOutput,
 } from '../dist/gemini-context.js'
+import { readFileSync } from 'node:fs'
 
 function sha256(content) {
   return createHash('sha256').update(content).digest('hex')
@@ -454,4 +457,108 @@ test('gemini-run-mcp fixture matches real v1.1.0 MCP wire protocol (targets/sess
   assert.equal(exitCode, 1)
 
   child.stdin.end()
+})
+
+test('R1-03, R1-04, R1-05 & Neon #10: staged/working Git patch, Git untracked + Copy writer diffs, immutable bundle, and resume guard', (t) => {
+  // R1-03: Real staged vs working Git semantics via captureGeminiHostPatch
+  const repo = makeTempDir(t, 'omen-r103-git-')
+  initGitRepo(repo)
+  writeFileSync(join(repo, 'app.txt'), 'v1-committed\n')
+  execFileSync('git', ['add', 'app.txt'], { cwd: repo })
+  execFileSync('git', ['commit', '-q', '-m', 'init'], { cwd: repo })
+  writeFileSync(join(repo, 'app.txt'), 'v2-staged\n')
+  execFileSync('git', ['add', 'app.txt'], { cwd: repo })
+  writeFileSync(join(repo, 'app.txt'), 'v3-working\n')
+
+  const stagedPatch = captureGeminiHostPatch({
+    repoPath: repo,
+    workspacePath: repo,
+    hasGit: true,
+    context: { files: [], gitDiff: 'staged', includeWriterDiff: false },
+  })
+  assert.ok(stagedPatch && stagedPatch.bytes > 0)
+  assert.match(stagedPatch.diff, /-v1-committed/)
+  assert.match(stagedPatch.diff, /\+v2-staged/)
+  assert.doesNotMatch(stagedPatch.diff, /v3-working/)
+
+  const workingPatch = captureGeminiHostPatch({
+    repoPath: repo,
+    workspacePath: repo,
+    hasGit: true,
+    context: { files: [], gitDiff: 'working', includeWriterDiff: false },
+  })
+  assert.ok(workingPatch && workingPatch.bytes > 0)
+  assert.match(workingPatch.diff, /-v2-staged/)
+  assert.match(workingPatch.diff, /\+v3-working/)
+  assert.doesNotMatch(workingPatch.diff, /v1-committed/)
+
+  // R1-04: Git frozen writer with ONLY a newly created untracked file
+  const gitWriter = makeTempDir(t, 'omen-r104-git-')
+  initGitRepo(gitWriter)
+  writeFileSync(join(gitWriter, 'existing.txt'), 'base\n')
+  execFileSync('git', ['add', 'existing.txt'], { cwd: gitWriter })
+  execFileSync('git', ['commit', '-q', '-m', 'base'], { cwd: gitWriter })
+  const baseCommit = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: gitWriter, encoding: 'utf8' }).trim()
+  writeFileSync(join(gitWriter, 'brand-new.ts'), 'export const added = 42\n')
+
+  const newOnlyPatch = captureGeminiHostPatch({
+    repoPath: gitWriter,
+    workspacePath: gitWriter,
+    hasGit: true,
+    context: { files: [], includeWriterDiff: true },
+    expectedWriter: {
+      workspace: { kind: 'git', writer: true, path: gitWriter, identity: 'id1', common: join(gitWriter, '.git'), branch: 'omen/w', base: baseCommit },
+      digest: 'sha256:git-new-only',
+    },
+  })
+  assert.ok(newOnlyPatch && newOnlyPatch.bytes > 0, 'untracked new file must produce non-empty writer diff')
+  assert.match(newOnlyPatch.diff, /\+\+\+ b\/brand-new\.ts/)
+  assert.match(newOnlyPatch.diff, /\+export const added = 42/)
+
+  // R1-04: Copy frozen writer covering add, modify, and delete
+  const copyParent = makeTempDir(t, 'omen-r104-copy-')
+  const baseDir = join(copyParent, 'base')
+  const workDir = join(copyParent, 'work')
+  mkdirSync(baseDir, { recursive: true })
+  mkdirSync(workDir, { recursive: true })
+  writeFileSync(join(baseDir, 'keep.txt'), 'line1\nold\n')
+  writeFileSync(join(baseDir, 'removed.txt'), 'bye\n')
+  writeFileSync(join(workDir, 'keep.txt'), 'line1\nnew\n')
+  writeFileSync(join(workDir, 'added.txt'), 'hello\n')
+
+  const copyPatch = captureGeminiHostPatch({
+    repoPath: copyParent,
+    workspacePath: workDir,
+    hasGit: false,
+    context: { files: [], includeWriterDiff: true },
+    expectedWriter: {
+      workspace: { kind: 'copy', writer: true, path: workDir, identity: 'id2', origin: copyParent, originIdentity: 'oid', baseline: 'b1' },
+      digest: 'sha256:copy-writer',
+    },
+  })
+  assert.ok(copyPatch && copyPatch.bytes > 0)
+  assert.match(copyPatch.diff, /\+\+\+ b\/added\.txt/)
+  assert.match(copyPatch.diff, /--- a\/removed\.txt/)
+  assert.match(copyPatch.diff, /-old/)
+  assert.match(copyPatch.diff, /\+new/)
+
+  // R1-05: Immutable per-attempt bundle resists post-preparation source mutation (zero TOCTOU)
+  const srcDir = makeTempDir(t, 'omen-r105-src-')
+  const bundleDir = join(makeTempDir(t, 'omen-r105-bundle-'), 'attempt-1')
+  writeFileSync(join(srcDir, 'secret.ts'), 'const version = 1\n')
+  const prepared = prepareGeminiContext({
+    cwd: srcDir,
+    role: 'strict_auditor',
+    bundleDir,
+    context: { files: ['secret.ts'], includeWriterDiff: false },
+  })
+  writeFileSync(join(srcDir, 'secret.ts'), 'const version = 999 // MUTATED AFTER PREP\n')
+  const bundledContent = readFileSync(join(prepared.bundleDir, 'secret.ts'), 'utf8')
+  assert.equal(bundledContent, 'const version = 1\n')
+  assert.equal(sha256(bundledContent), prepared.evidence.files[0].sha256)
+
+  // Neon #10: Resuming strict_auditor without expectedWriter does not require re-uploading context
+  const resumed = prepareGeminiContext({ cwd: srcDir, role: 'strict_auditor', resuming: true })
+  assert.equal(resumed.evidence.files.length, 0)
+  assert.equal(MAX_GEMINI_OUTPUT_BYTES, 4 * 1024 * 1024)
 })

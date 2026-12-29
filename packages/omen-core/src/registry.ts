@@ -62,18 +62,35 @@ export function classifyForEngine(eng: Engine, model: string): readonly [string,
   const raw = model.trim()
   const lower = raw.toLowerCase()
   const upper = raw.toUpperCase()
-  if (lower === 'carbon' || lower.startsWith('carbon-') || upper === 'MODE_CATEGORY_ULTRA')
+  if (
+    lower === 'carbon' ||
+    lower.startsWith('carbon-') ||
+    lower === 'ultra' ||
+    upper === 'MODE_CATEGORY_ULTRA'
+  )
     return ['carbon', 4] as const
   if (
     lower === 'neon' ||
     lower.startsWith('neon-') ||
+    lower === 'pro' ||
+    lower === 'thinking' ||
     upper === 'MODE_CATEGORY_PRO' ||
     upper === 'MODE_CATEGORY_THINKING'
   )
     return ['neon', 3] as const
-  if (lower === 'helium' || lower.startsWith('helium-') || upper === 'MODE_CATEGORY_FAST')
+  if (
+    lower === 'helium' ||
+    lower.startsWith('helium-') ||
+    lower === 'fast' ||
+    upper === 'MODE_CATEGORY_FAST'
+  )
     return ['helium', 2] as const
-  if (lower === 'auto' || upper === 'MODE_CATEGORY_AUTO' || upper === 'MODE_CATEGORY_FLASH_LITE')
+  if (
+    lower === 'auto' ||
+    lower === 'flash-lite' ||
+    upper === 'MODE_CATEGORY_AUTO' ||
+    upper === 'MODE_CATEGORY_FLASH_LITE'
+  )
     return ['gemini-auto', 1] as const
   return ['unclassified', 0] as const
 }
@@ -149,12 +166,13 @@ export function namedSources(c: Config) {
     if (e.tier === 0 && e.pool === 'unclassified') {
       const [pool, tier] = classifyForEngine(e.engine, e.model)
       if (tier) {
+        const allowedCaps = ENGINE_CAPABILITIES[e.engine].allowedCaps
         e.pool = pool
         e.tier = tier
         e.caps = [
           ...new Set([
             ...e.caps,
-            ...(ENGINE_CAPABILITIES[e.engine].allowedCaps.includes('code') ? ['code'] : []),
+            ...(allowedCaps === null || allowedCaps.includes('code') ? ['code'] : []),
             'read',
             ...(tier >= 3 ? ['plan', 'reason'] : []),
             ...(tier === 4 ? ['audit'] : []),
@@ -213,9 +231,17 @@ export function mergeDiscovered(
 export async function discover() {
   const sources: Config['sources'] = {},
     warnings: string[] = []
-  const add = (eng: Engine, provider: string, model: string, efforts: string[] = []) => {
-    const [pool, tier] = classifyForEngine(eng, model)
-    const key = sourceName(eng, provider, model)
+  const add = (
+    eng: Engine,
+    provider: string,
+    model: string,
+    efforts: string[] = [],
+    opts?: { key?: string; pool?: string; tier?: number },
+  ) => {
+    const [defaultPool, defaultTier] = classifyForEngine(eng, model)
+    const pool = opts?.pool ?? defaultPool
+    const tier = opts?.tier ?? defaultTier
+    const key = opts?.key ?? sourceName(eng, provider, model)
     const effort =
       eng === 'gemini'
         ? pool === 'carbon' || pool === 'neon'
@@ -272,11 +298,44 @@ export async function discover() {
     }
     return false
   }
-  const canonicalGeminiModel = (entry: any): string | undefined => {
+  const GEMINI_CATEGORY_MODEL: Record<string, string> = {
+    MODE_CATEGORY_ULTRA: 'ultra',
+    MODE_CATEGORY_PRO: 'pro',
+    MODE_CATEGORY_THINKING: 'thinking',
+    MODE_CATEGORY_FAST: 'fast',
+    MODE_CATEGORY_FLASH_LITE: 'flash-lite',
+    MODE_CATEGORY_AUTO: 'auto',
+  }
+  const GEMINI_CATEGORY_SLUG: Record<string, string> = {
+    MODE_CATEGORY_ULTRA: 'carbon',
+    MODE_CATEGORY_PRO: 'neon',
+    MODE_CATEGORY_THINKING: 'thinking',
+    MODE_CATEGORY_FAST: 'helium',
+    MODE_CATEGORY_FLASH_LITE: 'flash-lite',
+    MODE_CATEGORY_AUTO: 'auto',
+  }
+  const normalizeGeminiToken = (value: string): string =>
+    value
+      .toLowerCase()
+      .replace(/[^a-z0-9._-]+/g, '-')
+      .replace(/^[^a-z0-9]+|[-._]+$/g, '')
+      .slice(0, 80)
+  const resolveGeminiCatalogEntry = (
+    entry: any,
+  ):
+    | {
+        model: string
+        pool: string
+        tier: number
+        baseSlug: string
+        rawId: string
+      }
+    | undefined => {
     const modeCategory =
       typeof entry === 'object' && entry && typeof entry.modeCategory === 'string'
         ? entry.modeCategory.trim()
         : ''
+    const modeUpper = modeCategory.toUpperCase()
     const displayName =
       typeof entry === 'string'
         ? entry.trim()
@@ -287,24 +346,46 @@ export async function discover() {
       typeof entry === 'object' && entry && typeof entry.id === 'string'
         ? entry.id.trim()
         : ''
-    for (const candidate of [modeCategory, rawId, displayName]) {
+
+    let upstreamModel: string | undefined
+    if (/^[0-9a-f]{16}$/i.test(rawId)) {
+      upstreamModel = rawId.toLowerCase()
+    } else if (Object.hasOwn(GEMINI_CATEGORY_MODEL, modeUpper)) {
+      upstreamModel = GEMINI_CATEGORY_MODEL[modeUpper]
+    } else {
+      const normalized = normalizeGeminiToken(displayName) || normalizeGeminiToken(rawId)
+      if (normalized) upstreamModel = normalized
+    }
+    if (!upstreamModel || upstreamModel.length > 80) return undefined
+
+    let pool = 'unclassified'
+    let tier = 0
+    for (const candidate of [modeCategory, displayName, rawId, upstreamModel]) {
       if (!candidate) continue
-      const [pool, tier] = classifyForEngine('gemini', candidate)
-      if (tier > 0) {
-        if (pool === 'carbon') return 'carbon'
-        if (pool === 'neon') return 'neon'
-        if (pool === 'helium') return 'helium'
-        if (pool === 'gemini-auto') return 'auto'
+      const [p, t] = classifyForEngine('gemini', candidate)
+      if (t > 0) {
+        pool = p
+        tier = t
+        break
       }
     }
-    const basis = displayName || rawId
-    if (!basis) return undefined
-    const slug = basis
-      .toLowerCase()
-      .replace(/[^a-z0-9._-]+/g, '-')
-      .replace(/^[^a-z0-9]+|[-._]+$/g, '')
-      .slice(0, 80)
-    return slug || undefined
+
+    const baseSlug =
+      (Object.hasOwn(GEMINI_CATEGORY_SLUG, modeUpper) ? GEMINI_CATEGORY_SLUG[modeUpper] : '') ||
+      (pool === 'carbon'
+        ? 'carbon'
+        : pool === 'neon'
+          ? 'neon'
+          : pool === 'helium'
+            ? 'helium'
+            : pool === 'gemini-auto'
+              ? 'auto'
+              : '') ||
+      normalizeGeminiToken(displayName) ||
+      normalizeGeminiToken(rawId) ||
+      upstreamModel
+
+    return { model: upstreamModel, pool, tier, baseSlug, rawId }
   }
   const headlessEnv: NodeJS.ProcessEnv = { ...process.env, BROWSER: '' }
   delete headlessEnv.DISPLAY
@@ -513,10 +594,31 @@ export async function discover() {
         const seen = new Set<string>()
         let discovered = 0
         for (const m of parsed.models) {
-          const canonical = canonicalGeminiModel(m)
-          if (!canonical || seen.has(canonical)) continue
-          seen.add(canonical)
-          if (add('gemini', 'gemini', canonical)) discovered++
+          const resolved = resolveGeminiCatalogEntry(m)
+          if (!resolved || seen.has(resolved.model)) continue
+          seen.add(resolved.model)
+          let slug = resolved.baseSlug
+          let key = sourceName('gemini', 'gemini', slug)
+          if (Object.hasOwn(sources, key)) {
+            const idSuffix = normalizeGeminiToken(resolved.rawId).slice(0, 6)
+            if (idSuffix) {
+              slug = `${resolved.baseSlug}-${idSuffix}`
+              key = sourceName('gemini', 'gemini', slug)
+            }
+            if (Object.hasOwn(sources, key)) {
+              slug = `${resolved.baseSlug}-${hash(resolved.model).slice(0, 6)}`
+              key = sourceName('gemini', 'gemini', slug)
+            }
+          }
+          if (
+            add('gemini', 'gemini', resolved.model, [], {
+              key,
+              pool: resolved.pool,
+              tier: resolved.tier,
+            })
+          ) {
+            discovered++
+          }
         }
         if (discovered === 0) {
           throw Error('no valid gemini models in auth.json')
@@ -564,12 +666,23 @@ export function validate(c: Config) {
     // Seamlessly migrate legacy ['@integrity'] sentinel to dynamic auto-verification.
     r.verify = normalizeVerify(r.verify)
   }
-  for (const e of Object.values(c.sources)) {
+  const GEMINI_ALLOWED_EFFORTS = new Set(['low', 'medium', 'high', 'auto'])
+  for (const [id, e] of Object.entries(c.sources)) {
     check(!e.enabled || e.tier > 0, 'Classify source before enabling')
     check(
       !(e.engine === 'gemini' && e.caps.includes('code')),
       'Gemini engine is read-only and cannot have "code" capability',
     )
+    if (e.engine === 'gemini') {
+      check(
+        e.model.length <= 80,
+        `Gemini source "${id}" model "${e.model}" exceeds 80-character upstream limit`,
+      )
+      check(
+        e.effort === undefined || GEMINI_ALLOWED_EFFORTS.has(e.effort),
+        `Gemini source "${id}" has unsupported effort "${e.effort}" (allowed: low, medium, high, auto)`,
+      )
+    }
     check(
       !e.enabled || !e.pricing || c.money,
       'Configure global monetary budgets before enabling a priced endpoint',
@@ -737,9 +850,9 @@ export function explainIncompatibility(
     return `Model "${model}" (${sample.engine}) is read-only and cannot run with access="${nodeAccess}". Use access="ro" or choose a writable engine (codex, opencode, agy).`
   }
   if (!engineSupportsRole(sample.engine, r.caps, nodeAccess)) {
-    const unsupported = r.caps.filter(
-      (cap) => !ENGINE_CAPABILITIES[sample.engine].allowedCaps.includes(cap),
-    )
+    const allowedCaps = ENGINE_CAPABILITIES[sample.engine].allowedCaps
+    const unsupported =
+      allowedCaps === null ? [] : r.caps.filter((cap) => !allowedCaps.includes(cap))
     return `Model "${model}" (${sample.engine}) is read-only and incompatible with role "${role}" (requires unsupported capabilities: ${unsupported.join(', ')}). Use a read-only role or choose a writable engine.`
   }
   if (!engineAllowsNetwork(sample.engine, repo)) {

@@ -60,8 +60,8 @@ async function launch(j: Job) {
 
     return
   }
-  const env = ['XDG_STATE_HOME', 'XDG_CONFIG_HOME', 'PATH', 'HOME'].flatMap((k) =>
-    process.env[k] ? ['--setenv=' + k + '=' + process.env[k]] : [],
+  const env = ['XDG_STATE_HOME', 'XDG_CONFIG_HOME', 'PATH', 'HOME', 'OMEN_GEMINI_NODE'].flatMap(
+    (k) => (process.env[k] ? ['--setenv=' + k + '=' + process.env[k]] : []),
   )
   env.push('--setenv=NODE_COMPILE_CACHE=' + cacheDir)
   const online = j.repo.network

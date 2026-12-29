@@ -53,7 +53,10 @@ export function classify(error: Event): Pick<Outcome, 'fault' | 'reason' | 'dela
   else if (match(/credit_balance_exhausted|spend.limit|billing/)) fault = 'billing'
   else if (match(/usagelimitexceeded|quota_exhausted|insufficient_quota|quota exhausted/))
     fault = 'quota'
-  else if (status === 429 || match(/rate.limit|resource_exhausted|too many requests/))
+  else if (
+    status === 429 ||
+    match(/\bhttp\s*429\b|rate.limit|resource_exhausted|too many requests/i)
+  )
     fault = 'limit'
   else if (status === 503 || match(/overloaded|\bservice unavailable\b|\bhttp(?: status)? 503\b/))
     fault = 'overload'
@@ -453,17 +456,23 @@ export function prepareGeminiHostState(
   }
   const configPath = join(baseDir, 'config.json')
   const safeTimeout = Number.isFinite(timeoutMs) ? timeoutMs : 60000
+  const proxy =
+    process.env.HTTPS_PROXY ||
+    process.env.https_proxy ||
+    process.env.HTTP_PROXY ||
+    process.env.http_proxy ||
+    ''
   writeFileSync(
     configPath,
     JSON.stringify({
       dataDir: baseDir,
-      proxy: '',
+      proxy,
       maxConcurrent: Math.max(1, width),
       autoRefresh: false,
       defaultWaitMs: 30000,
       maxWaitMs: 120000,
       timeoutMs: Math.max(60000, safeTimeout),
-      maxTimeoutMs: Math.max(1800000, safeTimeout),
+      maxTimeoutMs: Math.max(86_400_000, safeTimeout),
     }),
     { mode: 0o600 },
   )
@@ -520,6 +529,7 @@ export class Connection {
           ...process.env,
           GEMINI_MCP_DATA_DIR: dataDir,
           GEMINI_MCP_CONFIG: configPath,
+          NODE_USE_ENV_PROXY: '1',
         },
       }))
       p.on('error', () => {})

@@ -268,18 +268,20 @@ export class SharedBox {
               const tid = isGeminiRouted
                 ? ev.runId
                 : (ev.params?.turnId ?? ev.params?.turn?.id)
+              const hasTid = typeof tid === 'string' && tid.length > 0
               const upgradedGeminiCid =
                 isGeminiRouted &&
                 typeof ev.conversationId === 'string' &&
                 ev.conversationId.length > 0 &&
                 session !== ev.conversationId
+              const upgradedGeminiTurn = isGeminiRouted && hasTid && turn !== tid
               if (
                 typeof sid === 'string' &&
                 sid.length > 0 &&
-                (!session || (!turn && typeof tid === 'string') || upgradedGeminiCid)
+                (!session || (!turn && hasTid) || upgradedGeminiCid || upgradedGeminiTurn)
               ) {
-                session = sid
-                if (typeof tid === 'string' && tid.length > 0) turn = tid
+                if (!session || upgradedGeminiCid) session = sid
+                if (hasTid) turn = tid
                 try {
                   bound(session, turn)
                 } catch {}
