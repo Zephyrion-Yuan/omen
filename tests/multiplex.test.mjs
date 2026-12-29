@@ -48,7 +48,7 @@ const job = {
 }
 const defaults = initial().admission
 test('host placement separates trust, generations, workspaces and all exclusive operations', () => {
-  assert.deepEqual(defaults.maxMux, { codex: 8, opencode: 8, agy: 1 })
+  assert.deepEqual(defaults.maxMux, { codex: 8, opencode: 8, agy: 1, gemini: 8 })
   assert.equal(layout(job, defaults).width, 8)
   for (const change of [
     { source: 'y' },

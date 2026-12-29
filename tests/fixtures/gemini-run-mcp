@@ -1,0 +1,576 @@
+#!/usr/bin/env node
+// Test-only executable mock matching real WncFht/gemini-run-mcp v1.1.0 MCP stdio & CLI wire protocol.
+// No provider connection or real credentials.
+'use strict'
+
+const loadBuiltin = (id) =>
+  typeof require === 'function' ? require(id) : process.getBuiltinModule(id)
+
+const fs = loadBuiltin('node:fs')
+const os = loadBuiltin('node:os')
+const path = loadBuiltin('node:path')
+const crypto = loadBuiltin('node:crypto')
+const { createInterface } = loadBuiltin('node:readline')
+
+function defaultDataDir() {
+  if (process.env.GEMINI_MCP_DATA_DIR && process.env.GEMINI_MCP_DATA_DIR.trim()) {
+    return process.env.GEMINI_MCP_DATA_DIR.trim()
+  }
+  const xdgState = process.env.XDG_STATE_HOME && process.env.XDG_STATE_HOME.trim()
+  if (xdgState) return path.join(xdgState, 'gemini-run-mcp')
+  const home = process.env.HOME || os.homedir()
+  return path.join(home, '.local', 'state', 'gemini-run-mcp')
+}
+
+function loadConfig() {
+  const fallback = {
+    maxConcurrent: 3,
+    dataDir: defaultDataDir(),
+    maxInlineOutputChars: 12000,
+    defaultWaitMs: 30000,
+  }
+  const raw = process.env.GEMINI_MCP_CONFIG
+  if (!raw || !raw.trim()) return fallback
+  try {
+    const trimmed = raw.trim()
+    const parsed = trimmed.startsWith('{')
+      ? JSON.parse(trimmed)
+      : fs.existsSync(trimmed)
+        ? JSON.parse(fs.readFileSync(trimmed, 'utf8'))
+        : {}
+    return {
+      maxConcurrent:
+        typeof parsed.maxConcurrent === 'number' && parsed.maxConcurrent > 0
+          ? Math.floor(parsed.maxConcurrent)
+          : fallback.maxConcurrent,
+      dataDir:
+        typeof process.env.GEMINI_MCP_DATA_DIR === 'string' && process.env.GEMINI_MCP_DATA_DIR.trim()
+          ? process.env.GEMINI_MCP_DATA_DIR.trim()
+          : typeof parsed.dataDir === 'string' && parsed.dataDir.trim()
+            ? parsed.dataDir.trim()
+            : fallback.dataDir,
+      maxInlineOutputChars:
+        typeof parsed.maxInlineOutputChars === 'number' && parsed.maxInlineOutputChars > 0
+          ? Math.floor(parsed.maxInlineOutputChars)
+          : fallback.maxInlineOutputChars,
+      defaultWaitMs:
+        typeof parsed.defaultWaitMs === 'number' && parsed.defaultWaitMs >= 0
+          ? Math.floor(parsed.defaultWaitMs)
+          : fallback.defaultWaitMs,
+    }
+  } catch {
+    return fallback
+  }
+}
+
+// CLI subcommand: `gemini-run-mcp auth status`
+if (process.argv[2] === 'auth') {
+  const sub = process.argv[3] || 'status'
+  if (sub === 'status') {
+    const authPath = path.join(defaultDataDir(), 'auth.json')
+    try {
+      const data = JSON.parse(fs.readFileSync(authPath, 'utf8'))
+      const cookieOk = typeof data?.cookie === 'string' && data.cookie.trim().length > 0
+      if (data && data.authStatus === 'ok' && cookieOk) {
+        const email = typeof data.email === 'string' && data.email.trim() ? data.email.trim() : 'fixture@example.com'
+        console.log(`Email: ${email} (authuser=${data.authuser || '0'})`)
+        console.log(`Status: ${data.authStatus}`)
+        console.log(`Models (${Array.isArray(data.models) ? data.models.length : 0}):`)
+        for (const m of Array.isArray(data.models) ? data.models : []) {
+          console.log(`  - ${m.displayName || m} [${m.id || ''}] (${m.modeCategory || '-'})`)
+        }
+        process.exit(0)
+      }
+      console.log(`Status: ${(data && data.authStatus) || 'expired'}`)
+      process.exit(1)
+    } catch {
+      console.log('Not authenticated. Run `gemini-run-mcp auth login` or `auth import`.')
+      process.exit(1)
+    }
+  }
+  console.error(`Unsupported fixture auth subcommand: ${sub}`)
+  process.exit(1)
+}
+
+const config = loadConfig()
+fs.mkdirSync(path.join(config.dataDir, 'sessions'), { recursive: true })
+fs.mkdirSync(path.join(config.dataDir, 'outputs'), { recursive: true })
+
+function egressOk() {
+  return Boolean(
+    process.env.http_proxy &&
+      process.env.http_proxy.startsWith('http://127.0.0.1:') &&
+      process.env.http_proxy !== 'http://127.0.0.1:1' &&
+      process.env.HTTPS_PROXY === process.env.http_proxy &&
+      !process.env.all_proxy &&
+      fs.existsSync('/run/omen/egress.sock') &&
+      ['no_proxy', 'NO_PROXY'].every((k) =>
+        ['localhost', '127.0.0.1', '::1'].every((x) =>
+          (process.env[k] || '').split(',').includes(x),
+        ),
+      ),
+  )
+}
+
+function send(frame) {
+  process.stdout.write(JSON.stringify(frame) + '\n')
+}
+function sendResult(id, result) {
+  if (id === undefined) return
+  send({ jsonrpc: '2.0', id, result })
+}
+function sendError(id, code, message) {
+  if (id === undefined) return
+  send({ jsonrpc: '2.0', id, error: { code, message } })
+}
+function toolReply(id, payload) {
+  sendResult(id, {
+    isError: !payload.ok,
+    content: [{ type: 'text', text: JSON.stringify(payload) }],
+  })
+}
+
+function inferModeCategory(model) {
+  const m = String(model || '').toLowerCase()
+  if (m.includes('carbon') || m.includes('ultra')) return 'MODE_CATEGORY_ULTRA'
+  if (m.includes('helium') || m.includes('flash') || m.includes('fast')) return 'MODE_CATEGORY_FAST'
+  if (m.includes('auto')) return 'MODE_CATEGORY_AUTO'
+  return 'MODE_CATEGORY_PRO'
+}
+
+function safeSlice(str, maxLen) {
+  if (maxLen <= 0) return ''
+  if (str.length <= maxLen) return str
+  let out = str.slice(0, maxLen)
+  const last = out.charCodeAt(out.length - 1)
+  if (last >= 0xd800 && last <= 0xdbff) out = out.slice(0, out.length - 1)
+  return out
+}
+
+function buildTruncatedOutput(targetLen) {
+  if (targetLen <= 0) return ''
+  const unit = '测试中文输出🚀✨Gemini输出内容\n'
+  const full = unit.repeat(Math.ceil(targetLen / unit.length) + 1)
+  let out = full.slice(0, targetLen)
+  const last = out.charCodeAt(out.length - 1)
+  if (last >= 0xd800 && last <= 0xdbff) out = out.slice(0, targetLen - 1) + 'x'
+  return out
+}
+
+const randHex16 = () => crypto.randomBytes(8).toString('hex')
+const sessionFile = (sid) => path.join(config.dataDir, 'sessions', `${sid}.json`)
+const outputFile = (rid) => path.join(config.dataDir, 'outputs', `${rid}.md`)
+
+const TERMINAL = new Set(['completed', 'failed', 'cancelled', 'stale', 'timeout', 'needs_input'])
+
+let activeCount = 0
+const activeSessions = new Set()
+const runsByKey = new Map() // `${sessionId}:${runId}` -> run
+const latestBySession = new Map() // sessionId -> run
+const cloudToLocal = new Map() // conversationId -> sessionId
+const waiters = new Set()
+const wake = () => {
+  for (const fn of [...waiters]) fn()
+}
+
+function loadExistingSessions() {
+  try {
+    const dir = path.join(config.dataDir, 'sessions')
+    for (const name of fs.readdirSync(dir)) {
+      if (!/^g_[0-9a-f]{16}\.json$/.test(name)) continue
+      try {
+        const st = JSON.parse(fs.readFileSync(path.join(dir, name), 'utf8'))
+        if (st?.sessionId && st?.conversationId) {
+          cloudToLocal.set(st.conversationId, st.sessionId)
+        }
+      } catch {}
+    }
+  } catch {}
+}
+loadExistingSessions()
+
+function persistSession(run) {
+  try {
+    fs.writeFileSync(
+      sessionFile(run.sessionId),
+      JSON.stringify({
+        sessionId: run.sessionId,
+        runId: run.runId,
+        conversationId: run.conversationId,
+        requestId: run.requestId,
+        responseId: run.responseId,
+        status: run.status,
+        phase: run.phase,
+        webUrl: run.webUrl,
+        outputPath: run.outputPath,
+        updatedAt: Date.now(),
+      }),
+      { mode: 0o600 },
+    )
+  } catch {}
+}
+
+function slotSummary() {
+  return { active: activeCount, limit: config.maxConcurrent }
+}
+
+function releaseLane(run) {
+  if (!run.active) return
+  run.active = false
+  activeCount = Math.max(0, activeCount - 1)
+  activeSessions.delete(run.sessionId)
+}
+
+function projectItem(run, includeOutput) {
+  const item = {
+    sessionId: run.sessionId,
+    runId: run.runId,
+    status: run.status,
+    phase: run.phase,
+    conversationId: run.conversationId,
+    model: run.model,
+    reasoningEffort: run.effort,
+    resumable: Boolean(run.conversationId),
+    webUrl: run.webUrl,
+    ...(run.actual ? { actual: run.actual } : {}),
+    ...(run.blockingCard ? { blockingCard: run.blockingCard } : {}),
+    ...(run.finishedAt
+      ? { finishedAt: run.finishedAt, outputPath: run.outputPath, totalChars: run.totalChars }
+      : {}),
+    ...(run.error ? { error: run.error } : {}),
+    ...(run.errorCode ? { errorCode: run.errorCode } : {}),
+  }
+  if (includeOutput && run.finishedAt) {
+    item.output = run.inlineOutput ?? ''
+    item.truncated = Boolean(run.truncated)
+  }
+  return item
+}
+
+function completeRun(run) {
+  if (run.status !== 'running') return
+  run.timer = undefined
+  releaseLane(run)
+
+  const prompt = run.prompt
+  const args = run.args
+  const model = run.model
+  const effort = run.effort
+  const baseActual = {
+    model,
+    thinkingLevel: effort,
+    modeCategory: inferModeCategory(model),
+    slug: model,
+    downgraded: false,
+  }
+
+  let status = 'completed'
+  let fullText = `done ${model} ${effort}`
+  let inlineOutput = fullText
+  let truncated = false
+  let outputPath = outputFile(run.runId)
+  let actual = baseActual
+  let blockingCard = null
+  let error = ''
+  let errorCode = ''
+
+  if (prompt.includes('[CHECK_EGRESS]') && !egressOk()) {
+    status = 'failed'
+    fullText = ''
+    inlineOutput = ''
+    error = 'missing egress bridge'
+  } else if (prompt.includes('[SESSION_CONTINUE]')) {
+    const ok = Boolean(args.sessionId && (cloudToLocal.has(args.sessionId) || fs.existsSync(sessionFile(args.sessionId)) || String(args.sessionId).startsWith('c_fixture_')))
+    if (!ok) {
+      status = 'failed'
+      fullText = ''
+      inlineOutput = ''
+      error = `Unknown or mismatched sessionId: ${String(args.sessionId || '')}`
+    } else {
+      fullText = `continued ${args.sessionId}`
+      inlineOutput = fullText
+    }
+  } else if (prompt.includes('[NEEDS_INPUT]')) {
+    status = 'needs_input'
+    fullText = ''
+    inlineOutput = ''
+    blockingCard = { kind: 'action_card', title: 'Confirm', summary: 'Confirm action' }
+  } else if (prompt.includes('[RATE_LIMIT]')) {
+    status = 'failed'
+    fullText = ''
+    inlineOutput = ''
+    error = 'HTTP 429 Too Many Requests'
+  } else if (prompt.includes('[OVERLOAD]')) {
+    status = 'failed'
+    fullText = ''
+    inlineOutput = ''
+    error = 'HTTP 503 Service Unavailable'
+  } else if (prompt.includes('[EMPTY]')) {
+    status = 'failed'
+    fullText = ''
+    inlineOutput = ''
+    errorCode = 'empty_response'
+    error = 'Gemini completed without returning any text.'
+  } else if (prompt.includes('[BAD_OUTPUT_PATH]')) {
+    status = 'completed'
+    fullText = 'truncated preview'
+    inlineOutput = 'truncated preview'
+    truncated = true
+    outputPath = '/etc/passwd'
+  } else if (/\[TRUNCATED:(\d+)\]/.test(prompt)) {
+    const totalChars = Number(prompt.match(/\[TRUNCATED:(\d+)\]/)[1])
+    fullText = buildTruncatedOutput(totalChars)
+    fs.writeFileSync(outputPath, fullText, 'utf8')
+    const previewCap = Math.min(config.maxInlineOutputChars, 200, Math.max(0, totalChars - 1))
+    inlineOutput = safeSlice(fullText, previewCap)
+    truncated = true
+  } else if (prompt.includes('[ECHO_ARGS]')) {
+    fullText = JSON.stringify({
+      model: args.model,
+      reasoningEffort: args.reasoningEffort,
+      cwd: args.cwd,
+      files: args.files,
+      gitDiff: args.gitDiff,
+      sessionId: args.sessionId,
+    })
+    inlineOutput = fullText
+  } else if (prompt.includes('[DOWNGRADED]')) {
+    actual = { ...baseActual, thinkingLevel: 'low', downgraded: true }
+  }
+
+  if (outputPath !== '/etc/passwd' && !truncated) {
+    try {
+      fs.writeFileSync(outputPath, fullText, 'utf8')
+    } catch {}
+  }
+
+  run.status = status
+  run.phase = status
+  run.actual = actual
+  run.blockingCard = blockingCard
+  run.error = error
+  run.errorCode = errorCode
+  run.inlineOutput = inlineOutput
+  run.truncated = truncated
+  run.outputPath = outputPath
+  run.totalChars = fullText.length
+  run.finishedAt = Date.now()
+  persistSession(run)
+  wake()
+}
+
+const TOOLS = [
+  { name: 'gemini_run', description: 'Start or resume an async Gemini Web turn', inputSchema: { type: 'object', properties: { prompt: { type: 'string' } }, required: ['prompt'] } },
+  { name: 'gemini_wait', description: 'Snapshot or wait for runs', inputSchema: { type: 'object', properties: { targets: { type: 'array' }, sessionIds: { type: 'array' }, mode: { type: 'string' }, waitMs: { type: 'integer' }, includeOutput: { type: 'boolean' } } } },
+  { name: 'gemini_cancel', description: 'Stop active runs', inputSchema: { type: 'object', properties: { sessionIds: { type: 'array' } }, required: ['sessionIds'] } },
+]
+
+function handleGeminiRun(id, args) {
+  const prompt = typeof args.prompt === 'string' ? args.prompt : ''
+  if (prompt.includes('[CRASH_AFTER_SUBMIT]')) process.exit(1)
+  if (prompt.includes('[AUTH_EXPIRED]')) {
+    return toolReply(id, { ok: false, code: 'auth_expired', error: 'Gemini auth expired. Run `gemini-run-mcp auth login` or `auth refresh`.' })
+  }
+  if (prompt.includes('[CAPACITY_FULL]') || activeCount >= config.maxConcurrent) {
+    return toolReply(id, { ok: false, code: 'capacity-full', error: 'All worker slots are occupied.', slots: slotSummary() })
+  }
+
+  let sessionId = ''
+  let conversationId = ''
+  if (typeof args.sessionId === 'string' && args.sessionId) {
+    if (args.sessionId.startsWith('c_')) {
+      conversationId = args.sessionId
+      sessionId = cloudToLocal.get(conversationId) || `g_${randHex16()}`
+      cloudToLocal.set(conversationId, sessionId)
+    } else {
+      sessionId = args.sessionId
+      const prev = latestBySession.get(sessionId)
+      conversationId = prev?.conversationId || `c_fixture_${randHex16()}`
+    }
+  } else {
+    sessionId = `g_${randHex16()}`
+    conversationId = `c_fixture_${randHex16()}`
+    cloudToLocal.set(conversationId, sessionId)
+  }
+
+  if (prompt.includes('[SESSION_BUSY]') || activeSessions.has(sessionId)) {
+    return toolReply(id, { ok: false, code: 'session-busy', error: 'Session is already running.', sessionId })
+  }
+
+  const runId = `run_${randHex16()}`
+  const model = typeof args.model === 'string' && args.model ? args.model : 'neon'
+  const effort = typeof args.reasoningEffort === 'string' && args.reasoningEffort ? args.reasoningEffort : 'high'
+  const webUrl = `https://gemini.google.com/app/${conversationId.replace(/^c_/, '')}`
+  const slowMatch = prompt.match(/\[SLOW_MS:(\d+)\]/)
+  const delayMs = slowMatch ? Number(slowMatch[1]) : 10
+
+  const run = {
+    sessionId,
+    runId,
+    conversationId,
+    requestId: `r_${randHex16()}`,
+    responseId: `rc_${randHex16()}`,
+    prompt,
+    args,
+    model,
+    effort,
+    webUrl,
+    status: 'running',
+    phase: 'ROUTED',
+    active: true,
+    outputPath: outputFile(runId),
+    totalChars: 0,
+    finishedAt: null,
+    timer: undefined,
+  }
+  activeCount++
+  activeSessions.add(sessionId)
+  runsByKey.set(`${sessionId}:${runId}`, run)
+  latestBySession.set(sessionId, run)
+  persistSession(run)
+  run.timer = setTimeout(() => completeRun(run), delayMs)
+
+  return toolReply(id, {
+    ok: true,
+    status: 'running',
+    sessionId,
+    runId,
+    conversationId,
+    webUrl,
+    resolved: {
+      model,
+      modeCategory: inferModeCategory(model),
+      reasoningEffort: effort,
+      timeoutMs: args.timeoutMs || 600000,
+      context: {
+        inlineEncodedBytes: 0,
+        inlinedFiles: Array.isArray(args.files) ? args.files.length : 0,
+        uploadedFiles: 0,
+      },
+    },
+    slots: slotSummary(),
+  })
+}
+
+function resolveWaitTargets(args) {
+  if (Array.isArray(args.targets) && args.targets.length > 0) {
+    return args.targets.map((t) => {
+      const r = runsByKey.get(`${t.sessionId}:${t.runId}`)
+      return r || { sessionId: t.sessionId, runId: t.runId, status: 'not-found' }
+    })
+  }
+  if (Array.isArray(args.sessionIds) && args.sessionIds.length > 0) {
+    return args.sessionIds.map((sid) => latestBySession.get(sid) || { sessionId: sid, status: 'not-found' })
+  }
+  return [...latestBySession.values()].filter((r) => r.status === 'running')
+}
+
+function handleGeminiWait(id, args) {
+  const mode = args.mode === 'all' ? 'all' : 'any'
+  const waitMs = typeof args.waitMs === 'number' && args.waitMs >= 0 ? args.waitMs : config.defaultWaitMs
+  const includeOutput = args.includeOutput !== false
+  const deadline = Date.now() + waitMs
+
+  const evaluate = () => {
+    const list = resolveWaitTargets(args)
+    const hasMissing = list.some((s) => s.status === 'not-found')
+    const done = (s) => TERMINAL.has(s.status)
+    const ready = hasMissing || !list.length || (mode === 'all' ? list.every(done) : list.some(done))
+    return { list, ready }
+  }
+
+  const finish = (list, ready) => {
+    toolReply(id, {
+      ok: true,
+      waitExpired: !ready,
+      slots: slotSummary(),
+      items: list.map((s) => (s.status === 'not-found' ? s : projectItem(s, includeOutput))),
+    })
+  }
+
+  const first = evaluate()
+  if (first.ready || waitMs === 0) return finish(first.list, first.ready)
+
+  let settled = false
+  let timer
+  const onWake = () => {
+    if (settled) return
+    const cur = evaluate()
+    if (cur.ready || Date.now() >= deadline) {
+      settled = true
+      clearTimeout(timer)
+      waiters.delete(onWake)
+      finish(cur.list, cur.ready)
+    }
+  }
+  waiters.add(onWake)
+  timer = setTimeout(onWake, Math.max(1, deadline - Date.now()))
+}
+
+function handleGeminiCancel(id, args) {
+  const sids = Array.isArray(args.sessionIds) ? args.sessionIds : []
+  const items = sids.map((sid) => {
+    const run = latestBySession.get(sid)
+    if (!run) return { sessionId: sid, status: 'not-found' }
+    if (run.status !== 'running') {
+      return { sessionId: sid, runId: run.runId, status: 'already-terminal', webUrl: run.webUrl }
+    }
+    if (run.timer) {
+      clearTimeout(run.timer)
+      run.timer = undefined
+    }
+    releaseLane(run)
+    const cloudStopped = !run.prompt.includes('[CANCEL_UNCONFIRMED]')
+    run.status = 'cancelled'
+    run.phase = 'cancelled'
+    run.error = 'Cancelled by user.'
+    run.finishedAt = Date.now()
+    persistSession(run)
+    wake()
+    return {
+      sessionId: sid,
+      runId: run.runId,
+      status: 'cancelled',
+      cloudStopped,
+      webUrl: run.webUrl,
+    }
+  })
+  return toolReply(id, { ok: true, slots: slotSummary(), items })
+}
+
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity })
+rl.on('line', (line) => {
+  if (!line || !line.trim()) return
+  let msg
+  try {
+    msg = JSON.parse(line)
+  } catch {
+    return sendError(null, -32700, 'Parse error')
+  }
+  const { id, method, params } = msg
+  if (method === 'initialize') {
+    return sendResult(id, {
+      protocolVersion: (params && params.protocolVersion) || '2025-11-25',
+      capabilities: { tools: {} },
+      serverInfo: { name: 'gemini-run-mcp', version: '1.1.0' },
+    })
+  }
+  if (method === 'notifications/initialized' || method === 'notifications/cancelled') return
+  if (method === 'ping') return sendResult(id, {})
+  if (method === 'tools/list') return sendResult(id, { tools: TOOLS })
+  if (method === 'tools/call') {
+    const name = params && params.name
+    const args = (params && params.arguments) || {}
+    if (name === 'gemini_run') return handleGeminiRun(id, args)
+    if (name === 'gemini_wait') return handleGeminiWait(id, args)
+    if (name === 'gemini_cancel') return handleGeminiCancel(id, args)
+    return sendError(id, -32602, `Unknown tool: ${String(name || '')}`)
+  }
+  if (id !== undefined) sendError(id, -32601, `Method not found: ${String(method || '')}`)
+})
+rl.on('close', () => {
+  for (const run of runsByKey.values()) {
+    if (run.timer) clearTimeout(run.timer)
+  }
+  process.exit(0)
+})

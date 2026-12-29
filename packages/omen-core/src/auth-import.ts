@@ -64,6 +64,7 @@ const CREDENTIAL_BEARING_FILES: Record<Identity['engine'], Set<string>> = {
     '.gemini/antigravity-cli/oauth_creds.json',
     '.gemini/antigravity-cli/credentials.json',
   ]),
+  gemini: new Set(['.local/state/gemini-run-mcp/auth.json']),
 }
 
 function quoteIdent(name: string) {

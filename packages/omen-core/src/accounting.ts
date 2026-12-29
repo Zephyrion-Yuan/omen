@@ -38,7 +38,7 @@ export function quotaFor(e: Endpoint, raw: any, now = Date.now()): Quota {
     .filter((w) => Number.isFinite(w.remaining) && w.remaining >= 0 && w.remaining <= 100)
     .sort((a, b) => a.remaining - b.remaining || (b.resetAt ?? 0) - (a.resetAt ?? 0))[0]
   return {
-    origin: e.engine === 'opencode' ? 'passive' : e.engine,
+    origin: e.engine === 'opencode' || e.engine === 'gemini' ? 'passive' : e.engine,
     observedAt: now,
     remaining: selected?.remaining ?? null,
     resetAt: selected?.resetAt,

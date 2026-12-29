@@ -27,7 +27,7 @@ const tool = (
 export const tools = [
   tool(
     'run',
-    'Submits a task or DAG to Omen models under kernel sandbox isolation. Prefer absolute repo path. Never shell out directly to opencode/codex/agy when Omen is available. Check omen_wait by key before retrying.',
+    'Submits a task or DAG to Omen models under kernel sandbox isolation. Prefer absolute repo path. Never shell out directly to opencode/codex/agy/gemini-run-mcp when Omen is available. Use context or nodes[i].context for explicit read-only context bundles. Check omen_wait by key before retrying.',
     {
       key: s,
       repo: s,
@@ -45,11 +45,32 @@ export const tools = [
       resume: s,
       workflow: en('single', 'plan', 'review4', 'implement-audit'),
       waitMs: i,
+      context: {
+        type: 'object',
+        description:
+          'Explicit read-only context bundle (files, gitDiff, includeWriterDiff). Also accepted on nodes[i].context.',
+        properties: {
+          files: a,
+          gitDiff: {
+            oneOf: [
+              en('working', 'staged'),
+              {
+                type: 'object',
+                properties: { mode: en('working', 'staged', 'ref'), ref: s },
+                required: ['mode'],
+                additionalProperties: false,
+              },
+            ],
+          },
+          includeWriterDiff: b,
+        },
+        additionalProperties: false,
+      },
       nodes: {
         type: 'array',
         items: { type: 'object' },
         description:
-          'Each node requires id, role and goal. Optional model, deps, access, verify (narrowed repo verify command).',
+          'Each node requires id, role and goal. Optional model, deps, access, verify (narrowed repo verify command), context.',
       },
     },
     ['key', 'repo', 'goal'],

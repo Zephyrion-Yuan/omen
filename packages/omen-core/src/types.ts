@@ -14,7 +14,7 @@ export const sourceId = z
 export const sourceSelector = z.union([z.literal('*'), z.array(sourceId).max(256)])
 const list = z.array(name).max(128)
 export const access = z.enum(['ro', 'rw'])
-export const engine = z.enum(['codex', 'opencode', 'agy'])
+export const engine = z.enum(['codex', 'opencode', 'agy', 'gemini'])
 export const egressHost = z
   .string()
   .min(1)
@@ -89,10 +89,12 @@ const admission = z.strictObject({
       codex: z.int().min(1).max(MAX_MUX_WIDTH).default(8),
       opencode: z.int().min(1).max(MAX_MUX_WIDTH).default(8),
       agy: z.literal(1).default(1),
+      gemini: z.int().min(1).max(MAX_MUX_WIDTH).default(8),
     })
     .prefault({}),
   codexSessionMiB: z.int().min(8).max(1024).default(12),
   opencodeSessionMiB: z.int().min(12).max(1024).default(16),
+  geminiSessionMiB: z.int().min(4).max(1024).default(12),
   maxColdStarts: z.int().min(1).max(32).default(4),
   maxWriters: z.union([z.int().min(1).max(256), z.literal('auto')]).default('auto'),
   maxVerifiers: z.int().min(1).max(32).default(2),
@@ -102,6 +104,7 @@ const admission = z.strictObject({
   codexMiB: z.int().min(256).max(65536).default(384),
   opencodeMiB: z.int().min(384).max(65536).default(640),
   agyMiB: z.int().min(256).max(65536).default(512),
+  geminiMiB: z.int().min(128).max(65536).default(256),
 }).transform((limits) => {
   // Keep explicit numeric budgets independent of the default 12 GiB auto ceiling.
   if (limits.workerBudgetMiB === 'auto') limits.workerMaxMiB ??= 12 * 1024
@@ -152,6 +155,62 @@ export type Endpoint = z.infer<typeof endpoint>
 export type Engine = Endpoint['engine']
 export type Repo = Config['repos'][string]
 export type SourceSelector = z.infer<typeof sourceSelector>
+export const ENGINE_CAPABILITIES: Record<
+  Engine,
+  {
+    readonly writable: boolean
+    readonly requiresNetwork: boolean
+    readonly localTools: boolean
+    readonly allowedCaps: readonly string[]
+  }
+> = {
+  codex: {
+    writable: true,
+    requiresNetwork: false,
+    localTools: true,
+    allowedCaps: ['read', 'code', 'plan', 'reason', 'audit'],
+  },
+  opencode: {
+    writable: true,
+    requiresNetwork: false,
+    localTools: true,
+    allowedCaps: ['read', 'code', 'plan', 'reason', 'audit'],
+  },
+  agy: {
+    writable: true,
+    requiresNetwork: false,
+    localTools: true,
+    allowedCaps: ['read', 'code', 'plan', 'reason', 'audit'],
+  },
+  gemini: {
+    writable: false,
+    requiresNetwork: true,
+    localTools: false,
+    allowedCaps: ['read', 'plan', 'reason', 'audit'],
+  },
+}
+export function engineSupportsAccess(eng: Engine, acc: 'ro' | 'rw'): boolean {
+  return acc === 'ro' || ENGINE_CAPABILITIES[eng].writable
+}
+export function engineSupportsRole(
+  eng: Engine,
+  roleCaps: readonly string[],
+  acc: 'ro' | 'rw' = 'ro',
+): boolean {
+  return (
+    engineSupportsAccess(eng, acc) &&
+    roleCaps.every((c) => ENGINE_CAPABILITIES[eng].allowedCaps.includes(c))
+  )
+}
+export function engineAllowsNetwork(eng: Engine, repo: Pick<Repo, 'network'>): boolean {
+  return !ENGINE_CAPABILITIES[eng].requiresNetwork || Boolean(repo.network)
+}
+export function engineSessionMiB(limits: Limits, eng: Engine): number {
+  if (eng === 'codex') return limits.codexSessionMiB
+  if (eng === 'opencode') return limits.opencodeSessionMiB
+  if (eng === 'gemini') return limits.geminiSessionMiB
+  return 0
+}
 export type RepoFacts = {
   writerKind?: 'git' | 'copy'
   deps: string[]
@@ -165,6 +224,30 @@ export type RepoFacts = {
   unverifiable?: boolean
 }
 const goal = z.string().trim().min(1).max(32000)
+export const gitDiffSpec = z.union([
+  z.enum(['working', 'staged']),
+  z
+    .strictObject({
+      mode: z.enum(['working', 'staged', 'ref']),
+      ref: z
+        .string()
+        .trim()
+        .min(1)
+        .max(200)
+        .refine((s) => !s.startsWith('-'), 'gitDiff ref must not start with "-"')
+        .optional(),
+    })
+    .refine(
+      (v) => v.mode !== 'ref' || Boolean(v.ref),
+      'gitDiff.ref is required when mode is "ref"',
+    ),
+])
+export const contextSpec = z.strictObject({
+  files: z.array(z.string().trim().min(1).max(1024)).max(64).default([]),
+  gitDiff: gitDiffSpec.optional(),
+  includeWriterDiff: z.boolean().default(false),
+})
+export type ContextSpec = z.infer<typeof contextSpec>
 export const nodeSpec = z.strictObject({
   id: name,
   goal,
@@ -173,6 +256,7 @@ export const nodeSpec = z.strictObject({
   access: access.default('ro'),
   deps: z.array(name).max(256).default([]),
   verify: z.string().max(500).optional(),
+  context: contextSpec.optional(),
 })
 export type NodeSpec = z.infer<typeof nodeSpec>
 const key = z.string().min(1).max(180)
@@ -410,6 +494,7 @@ export const requests = {
     overrides: z.record(name, list.min(1)).default({}),
     workflow: z.enum(['single', 'review4', 'implement-audit', 'plan']).default('single'),
     nodes: z.array(nodeSpec).min(1).max(256).optional(),
+    context: contextSpec.optional(),
     waitMs: ms.default(0),
     resume: name.optional(),
   }),
@@ -543,6 +628,23 @@ export type Timings = {
   verifyMs?: number
   totalMs?: number
 }
+export type ActualAttribution = {
+  model: string
+  thinkingLevel: string
+  modeCategory: string
+  slug: string
+  downgraded: boolean
+}
+export type ContextEvidence = {
+  files: { path: string; bytes: number; sha256: string }[]
+  totalBytes: number
+  gitDiffBytes: number
+  gitDiffSource?: string
+  frozenWriterDigest?: string
+  inlineEncodedBytes?: number
+  uploadedFiles?: number
+  truncated: boolean
+}
 export type Outcome = {
   answer: string
   transcript?: string
@@ -570,6 +672,10 @@ export type Outcome = {
   warm?: boolean
   usageCumulative?: Record<string, number>
   timings?: Timings
+  actual?: ActualAttribution
+  contextEvidence?: ContextEvidence
+  webUrl?: string
+  localBackpressure?: boolean
 }
 export type Job = {
   attempt: string
@@ -582,6 +688,8 @@ export type Job = {
   facts?: RepoFacts
   workspace: WorkspaceLease
   goal: string
+  role?: string
+  context?: ContextSpec
   timeout: number
   expected?: string
   unlaunchedBaseline?: boolean
