@@ -11,6 +11,7 @@ import {
   mkdtempSync,
   openSync,
   readdirSync,
+  readlinkSync,
   readSync,
   realpathSync,
   rmSync,
@@ -18,7 +19,7 @@ import {
   writeSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { dirname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path'
+import { basename, dirname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path'
 import type { ContextSpec, WorkspaceLease } from './types.js'
 
 export type GeminiContextGitDiff =
@@ -280,6 +281,76 @@ function tryReadRegularFileForDiff(
   }
 }
 
+function readAddedRegularFileForDiff(
+  filePath: string,
+  maxBytes: number,
+  label: string,
+): { buffer: Buffer; mode: number; binary: boolean } | null {
+  let fd: number
+  try {
+    fd = openSync(filePath, openReadFlags())
+  } catch (err: any) {
+    if (err?.code === 'ENOENT') return null
+    if (err?.code === 'ELOOP') {
+      throw new Error(
+        `GEMINI_CONTEXT_UNSUPPORTED_ENTRY: cannot represent non-regular/non-symlink path ${label}`,
+      )
+    }
+    throw err
+  }
+
+  try {
+    const st = fstatSync(fd)
+    if (!st.isFile()) {
+      throw new Error(
+        `GEMINI_CONTEXT_UNSUPPORTED_ENTRY: cannot represent non-regular/non-symlink path ${label}`,
+      )
+    }
+    if (st.nlink !== 1) {
+      throw new Error(
+        `GEMINI_CONTEXT_HARDLINK: refusing to read hardlinked file (nlink=${st.nlink}): ${label}`,
+      )
+    }
+
+    if (st.size > maxBytes) {
+      // Peek first 8000 bytes to determine whether it is a binary file before failing size cap.
+      const probe = Buffer.allocUnsafe(Math.min(8000, st.size))
+      const n = readSync(fd, probe, 0, probe.length, 0)
+      if (isBinaryBuffer(probe.subarray(0, n))) {
+        return { buffer: Buffer.alloc(0), mode: st.mode, binary: true }
+      }
+      throw new Error(
+        `GEMINI_CONTEXT_DIFF_TOO_LARGE: file "${label}" (${st.size} bytes) exceeds ${MAX_DIFF_BYTES} bytes limit`,
+      )
+    }
+
+    const chunks: Buffer[] = []
+    let total = 0
+    const chunkSize = Math.min(64 * 1024, Math.max(1024, Math.floor(maxBytes) + 1))
+    const scratch = Buffer.allocUnsafe(chunkSize)
+    while (true) {
+      const n = readSync(fd, scratch, 0, scratch.length, null)
+      if (n === 0) break
+      total += n
+      if (total > maxBytes) {
+        const prefix = Buffer.concat(chunks, Math.min(total - n, 8000))
+        const tail = scratch.subarray(0, Math.min(n, Math.max(0, 8000 - prefix.length)))
+        if (isBinaryBuffer(Buffer.concat([prefix, tail]))) {
+          return { buffer: Buffer.alloc(0), mode: st.mode, binary: true }
+        }
+        throw new Error(
+          `GEMINI_CONTEXT_DIFF_TOO_LARGE: file "${label}" exceeded ${MAX_DIFF_BYTES} bytes diff limit`,
+        )
+      }
+      chunks.push(Buffer.from(scratch.subarray(0, n)))
+    }
+    const buffer = Buffer.concat(chunks, total)
+    return { buffer, mode: st.mode, binary: isBinaryBuffer(buffer) }
+  } finally {
+    closeSync(fd)
+  }
+}
+
 function writeFileExclusiveReadOnly(destPath: string, data: Buffer): void {
   const flags =
     constants.O_WRONLY |
@@ -396,6 +467,18 @@ function splitLinesWithNewline(buf: Buffer): string[] {
 
 function gitModeString(mode: number): string {
   return (mode & 0o111) !== 0 ? '100755' : '100644'
+}
+
+function formatAddedSymlinkDiff(rel: string, target: string): string {
+  return (
+    `diff --git a/${rel} b/${rel}\n` +
+    `new file mode 120000\n` +
+    `--- /dev/null\n` +
+    `+++ b/${rel}\n` +
+    `@@ -0,0 +1 @@\n` +
+    `+${target}\n` +
+    `\\ No newline at end of file\n`
+  )
 }
 
 function formatAddedFileDiff(rel: string, buf: Buffer, mode: number, binary: boolean): string {
@@ -819,18 +902,32 @@ function assembleGitWriterDiff(
     const absPath = resolve(realWorkspace, relRaw)
     if (!absPath.startsWith(realWorkspacePrefix)) continue
 
-    let realPath: string
+    let realParent: string
     try {
-      const lst = lstatSync(absPath)
-      if (lst.isSymbolicLink() || !lst.isFile()) continue
-      realPath = realpathSync(absPath)
-    } catch {
+      realParent = realpathSync(dirname(absPath))
+    } catch (err: any) {
+      if (err?.code === 'ENOENT') continue
+      throw err
+    }
+    if (realParent !== realWorkspace && !realParent.startsWith(realWorkspacePrefix)) {
       continue
     }
-    if (!realPath.startsWith(realWorkspacePrefix)) continue
 
-    const rel = relative(realWorkspace, realPath).split(sep).join('/')
-    if (isGitMetaRelPath(rel)) continue
+    const canonicalEntryPath = join(realParent, basename(absPath))
+    if (!canonicalEntryPath.startsWith(realWorkspacePrefix)) continue
+    const rel = relative(realWorkspace, canonicalEntryPath).split(sep).join('/')
+    if (!rel || rel === '.' || rel.startsWith('..') || isAbsolute(rel) || isGitMetaRelPath(rel)) {
+      continue
+    }
+
+    let st
+    try {
+      st = lstatSync(canonicalEntryPath)
+    } catch (err: any) {
+      if (err?.code === 'ENOENT') continue
+      throw err
+    }
+
     const remaining = maxBytes - usedBytes
     if (remaining <= 0) {
       throw new Error(
@@ -838,9 +935,31 @@ function assembleGitWriterDiff(
       )
     }
 
-    const read = tryReadRegularFileForDiff(realPath, remaining, rel)
-    if (!read) continue
-    const hunk = formatAddedFileDiff(rel, read.buffer, read.mode, read.binary)
+    let hunk: string
+    if (st.isSymbolicLink()) {
+      const target = readlinkSync(canonicalEntryPath, 'utf8')
+      const targetBytes = Buffer.byteLength(target, 'utf8')
+      if (targetBytes > remaining) {
+        throw new Error(
+          `GEMINI_CONTEXT_DIFF_TOO_LARGE: symlink target for "${rel}" (${targetBytes} bytes) exceeds ${MAX_DIFF_BYTES} bytes limit`,
+        )
+      }
+      hunk = formatAddedSymlinkDiff(rel, target)
+    } else if (st.isFile()) {
+      if (st.nlink !== 1) {
+        throw new Error(
+          `GEMINI_CONTEXT_HARDLINK: refusing to read hardlinked file (nlink=${st.nlink}): ${rel}`,
+        )
+      }
+      const read = readAddedRegularFileForDiff(canonicalEntryPath, remaining, rel)
+      if (!read) continue
+      hunk = formatAddedFileDiff(rel, read.buffer, read.mode, read.binary)
+    } else {
+      throw new Error(
+        `GEMINI_CONTEXT_UNSUPPORTED_ENTRY: cannot represent non-regular/non-symlink path ${rel}`,
+      )
+    }
+
     const hunkBytes = Buffer.byteLength(hunk, 'utf8')
     if (usedBytes + hunkBytes > maxBytes) {
       throw new Error(
@@ -867,6 +986,11 @@ function captureGitWriterDiff(realWorkspace: string, base: string, maxBytes: num
       stdio: ['ignore', 'pipe', 'pipe'],
     })
   } catch (err: any) {
+    if (err?.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER' || err?.code === 'ENOBUFS') {
+      throw new Error(
+        `GEMINI_CONTEXT_DIFF_TOO_LARGE: untracked file listing exceeds ${MAX_DIFF_BYTES} bytes limit`,
+      )
+    }
     const detail =
       typeof err?.stderr === 'string' && err.stderr.trim()
         ? err.stderr.trim()
@@ -980,7 +1104,6 @@ function captureFrozenGitWriterDiff(
           `--work-tree=${realWorkspace}`,
           'ls-files',
           '--others',
-          '--exclude-standard',
           '-z',
         ],
         {
@@ -992,6 +1115,11 @@ function captureFrozenGitWriterDiff(
         },
       )
     } catch (err: any) {
+      if (err?.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER' || err?.code === 'ENOBUFS') {
+        throw new Error(
+          `GEMINI_CONTEXT_DIFF_TOO_LARGE: untracked file listing exceeds ${MAX_DIFF_BYTES} bytes limit`,
+        )
+      }
       const detail =
         typeof err?.stderr === 'string' && err.stderr.trim()
           ? err.stderr.trim()
@@ -1317,6 +1445,7 @@ export function prepareGeminiContext(opts: {
   let realBundleDir: string | undefined
   let realBundleDirPrefix: string | undefined
   let createdBundleDir = false
+  let createdBundlePath: string | undefined
   const bundleFiles: string[] = []
   if (opts.bundleDir !== undefined) {
     if (
@@ -1344,16 +1473,21 @@ export function prepareGeminiContext(opts: {
       )
     }
     createdBundleDir = true
-    chmodSync(resolvedBundlePath, 0o700)
-    const bLst = lstatSync(resolvedBundlePath)
-    if (bLst.isSymbolicLink() || !bLst.isDirectory()) {
-      throw new Error(`GEMINI_CONTEXT_INVALID_BUNDLE_DIR: bundleDir must be a non-symlink directory: ${opts.bundleDir}`)
-    }
-    realBundleDir = realpathSync(resolvedBundlePath)
-    realBundleDirPrefix = realBundleDir.endsWith(sep) ? realBundleDir : realBundleDir + sep
+    createdBundlePath = resolvedBundlePath
   }
 
   try {
+    if (createdBundlePath !== undefined) {
+      chmodSync(createdBundlePath, 0o700)
+      const bLst = lstatSync(createdBundlePath)
+      if (bLst.isSymbolicLink() || !bLst.isDirectory()) {
+        throw new Error(
+          `GEMINI_CONTEXT_INVALID_BUNDLE_DIR: bundleDir must be a non-symlink directory: ${opts.bundleDir}`,
+        )
+      }
+      realBundleDir = realpathSync(createdBundlePath)
+      realBundleDirPrefix = realBundleDir.endsWith(sep) ? realBundleDir : realBundleDir + sep
+    }
     const realCwdPrefix = realCwd.endsWith(sep) ? realCwd : realCwd + sep
     const ctx = opts.context
 
@@ -1656,9 +1790,9 @@ export function prepareGeminiContext(opts: {
       evidence,
     }
   } catch (err) {
-    if (createdBundleDir && realBundleDir) {
+    if (createdBundleDir && (realBundleDir || createdBundlePath)) {
       try {
-        cleanupSealedBundleDir(realBundleDir)
+        cleanupSealedBundleDir(realBundleDir ?? createdBundlePath!)
       } catch {}
     }
     throw err

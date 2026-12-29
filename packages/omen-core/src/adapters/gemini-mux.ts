@@ -27,13 +27,126 @@ const TERMINAL_STATUSES = new Set([
   'needs_input',
 ])
 
+function extractErrorMessage(p: Record<string, any>, fallback: string): string {
+  if (typeof p.error === 'string' && p.error) return p.error
+  if (p.error && typeof p.error === 'object') {
+    if (typeof p.error.message === 'string' && p.error.message) return p.error.message
+    if (typeof p.error.error === 'string' && p.error.error) return p.error.error
+    if (typeof p.error.status === 'string' && p.error.status) return p.error.status
+    if (p.error.code !== undefined && p.error.code !== null && String(p.error.code)) {
+      return String(p.error.code)
+    }
+    try {
+      const s = JSON.stringify(p.error)
+      if (s && s !== '{}') return s.slice(0, 400)
+    } catch {}
+  }
+  if (typeof p.message === 'string' && p.message) return p.message
+  return fallback
+}
+
+export function extractTopLevelJsonRpcId(line: string): number | undefined {
+  const n = line.length
+  const isWs = (c: number) => c === 0x20 || c === 0x09 || c === 0x0a || c === 0x0d
+  let i = 0
+  while (i < n && isWs(line.charCodeAt(i))) i++
+  if (i >= n || line.charCodeAt(i) !== 0x7b /* '{' */) return undefined
+  i++
+
+  let depth = 1
+  let expectKey = true
+
+  while (i < n) {
+    const ch = line.charCodeAt(i)
+    if (ch === 0x22 /* '"' */) {
+      const start = i + 1
+      i++
+      let hasEscape = false
+      while (i < n) {
+        const c = line.charCodeAt(i)
+        if (c === 0x5c /* '\\' */) {
+          hasEscape = true
+          i += 2
+        } else if (c === 0x22 /* '"' */) {
+          break
+        } else {
+          i++
+        }
+      }
+      if (i >= n) return undefined
+      const end = i
+      i++
+
+      if (depth === 1 && expectKey) {
+        let isIdKey =
+          !hasEscape &&
+          end - start === 2 &&
+          line.charCodeAt(start) === 0x69 /* 'i' */ &&
+          line.charCodeAt(start + 1) === 0x64 /* 'd' */
+        if (!isIdKey && hasEscape && end - start <= 12) {
+          try {
+            isIdKey = JSON.parse(line.slice(start - 1, end + 1)) === 'id'
+          } catch {
+            return undefined
+          }
+        }
+        while (i < n && isWs(line.charCodeAt(i))) i++
+        if (i >= n || line.charCodeAt(i) !== 0x3a /* ':' */) return undefined
+        i++
+        expectKey = false
+
+        if (isIdKey) {
+          while (i < n && isWs(line.charCodeAt(i))) i++
+          const numStart = i
+          while (i < n) {
+            const c = line.charCodeAt(i)
+            if (c >= 0x30 /* '0' */ && c <= 0x39 /* '9' */) i++
+            else break
+          }
+          if (i === numStart) return undefined
+          if (i - numStart > 1 && line.charCodeAt(numStart) === 0x30 /* '0' */) return undefined
+          if (i >= n) return undefined
+          const delim = line.charCodeAt(i)
+          if (delim !== 0x2c /* ',' */ && delim !== 0x7d /* '}' */ && !isWs(delim)) {
+            return undefined
+          }
+          const val = Number(line.slice(numStart, i))
+          return Number.isSafeInteger(val) && val >= 0 ? val : undefined
+        }
+      }
+      continue
+    }
+
+    if (ch === 0x7b /* '{' */ || ch === 0x5b /* '[' */) {
+      depth++
+    } else if (ch === 0x7d /* '}' */ || ch === 0x5d /* ']' */) {
+      depth--
+      if (depth === 0) break
+    } else if (ch === 0x2c /* ',' */) {
+      if (depth === 1) expectKey = true
+    } else if (ch === 0x3a /* ':' */) {
+      if (depth === 1) expectKey = false
+    }
+    i++
+  }
+
+  return undefined
+}
+
 export function parseToolPayload(resp: any): Record<string, any> {
   if (!resp || typeof resp !== 'object') {
-    return { ok: false, error: 'Malformed MCP response', malformed: true }
+    return {
+      ok: false,
+      error: 'Malformed MCP response',
+      _envelopeRpcError: false,
+      _envelopeRpcCode: undefined,
+      _envelopeMalformed: true,
+      _envelopeToolError: false,
+    }
   }
   if (resp.error !== undefined && resp.error !== null) {
     const e = resp.error
-    const rpcCode = typeof e === 'object' && typeof e.code === 'number' ? e.code : undefined
+    const rpcCode = typeof e === 'object' ? e.code : undefined
     const status = typeof e === 'object' && e.status !== undefined ? e.status : undefined
     const message =
       typeof e === 'string'
@@ -46,9 +159,12 @@ export function parseToolPayload(resp: any): Record<string, any> {
     return {
       ok: false,
       error: message,
-      rpcError: true,
-      ...(rpcCode !== undefined ? { rpcCode } : {}),
+      ...(typeof e === 'object' ? { errorDetail: e } : {}),
       ...(status !== undefined ? { status } : {}),
+      _envelopeRpcError: true,
+      _envelopeRpcCode: rpcCode,
+      _envelopeMalformed: false,
+      _envelopeToolError: false,
     }
   }
   const isToolError = Boolean(resp.result?.isError)
@@ -57,8 +173,10 @@ export function parseToolPayload(resp: any): Record<string, any> {
     return {
       ok: false,
       error: 'Missing MCP tool payload text',
-      isToolError,
-      malformed: true,
+      _envelopeRpcError: false,
+      _envelopeRpcCode: undefined,
+      _envelopeMalformed: true,
+      _envelopeToolError: isToolError,
     }
   }
   try {
@@ -68,47 +186,67 @@ export function parseToolPayload(resp: any): Record<string, any> {
         return {
           ok: false,
           error: content[0].text.trim().slice(0, 400) || 'MCP tool error',
-          isToolError: true,
-          malformed: true,
+          _envelopeRpcError: false,
+          _envelopeRpcCode: undefined,
+          _envelopeMalformed: false,
+          _envelopeToolError: true,
         }
       }
       return {
         ok: false,
         error: 'Malformed MCP tool payload JSON',
-        isToolError: false,
-        malformed: true,
+        _envelopeRpcError: false,
+        _envelopeRpcCode: undefined,
+        _envelopeMalformed: true,
+        _envelopeToolError: false,
       }
     }
+    const nestedErrorObj =
+      parsed.error && typeof parsed.error === 'object' ? parsed.error : undefined
     if (isToolError) {
       return {
         ...parsed,
+        ...(nestedErrorObj ? { errorDetail: nestedErrorObj } : {}),
         ok: false,
-        isToolError: true,
-        error: typeof parsed.error === 'string' && parsed.error ? parsed.error : 'MCP tool error',
-      }
-    }
-    return parsed
-  } catch {
-    if (isToolError) {
-      return {
-        ok: false,
-        error: content[0].text.trim().slice(0, 400) || 'MCP tool error',
-        isToolError: true,
-        malformed: true,
+        error: extractErrorMessage(parsed, 'MCP tool error'),
+        _envelopeRpcError: false,
+        _envelopeRpcCode: undefined,
+        _envelopeMalformed: false,
+        _envelopeToolError: true,
       }
     }
     return {
+      ...parsed,
+      ...(nestedErrorObj
+        ? {
+            errorDetail: nestedErrorObj,
+            error: extractErrorMessage(parsed, 'MCP tool error'),
+          }
+        : {}),
+      _envelopeRpcError: false,
+      _envelopeRpcCode: undefined,
+      _envelopeMalformed: false,
+      _envelopeToolError: false,
+    }
+  } catch {
+    return {
       ok: false,
-      error: 'Malformed MCP tool payload JSON',
-      isToolError: false,
-      malformed: true,
+      error: isToolError
+        ? content[0].text.trim().slice(0, 400) || 'MCP tool error'
+        : 'Malformed MCP tool payload JSON',
+      _envelopeRpcError: false,
+      _envelopeRpcCode: undefined,
+      _envelopeMalformed: !isToolError,
+      _envelopeToolError: isToolError,
     }
   }
 }
 
 export function classifyGeminiError(obj: any): Pick<Outcome, 'fault' | 'reason' | 'delay'> {
   const isObj = Boolean(obj && typeof obj === 'object')
-  const nested = isObj && obj.error && typeof obj.error === 'object' ? obj.error : undefined
+  const nestedError = isObj && obj.error && typeof obj.error === 'object' ? obj.error : undefined
+  const detail =
+    isObj && obj.errorDetail && typeof obj.errorDetail === 'object' ? obj.errorDetail : undefined
   const message =
     typeof obj === 'string'
       ? obj
@@ -116,11 +254,18 @@ export function classifyGeminiError(obj: any): Pick<Outcome, 'fault' | 'reason' 
         ? obj.error
         : typeof obj?.message === 'string' && obj.message
           ? obj.message
-          : typeof nested?.message === 'string' && nested.message
-            ? nested.message
-            : ''
+          : typeof nestedError?.message === 'string' && nestedError.message
+            ? nestedError.message
+            : typeof detail?.message === 'string' && detail.message
+              ? detail.message
+              : ''
   const code = isObj
-    ? (obj.errorCode ?? obj.code ?? nested?.errorCode ?? nested?.code)
+    ? (obj.errorCode ??
+      obj.code ??
+      nestedError?.errorCode ??
+      nestedError?.code ??
+      detail?.errorCode ??
+      detail?.code)
     : undefined
   const toNumericHttpStatus = (...vals: unknown[]): number => {
     for (const v of vals) {
@@ -137,17 +282,27 @@ export function classifyGeminiError(obj: any): Pick<Outcome, 'fault' | 'reason' 
         obj.httpStatus,
         obj.statusCode,
         obj.status,
-        nested?.httpStatus,
-        nested?.statusCode,
-        nested?.status,
-        nested?.code,
+        nestedError?.httpStatus,
+        nestedError?.statusCode,
+        nestedError?.status,
+        nestedError?.code,
+        detail?.httpStatus,
+        detail?.statusCode,
+        detail?.status,
+        detail?.code,
       )
     : NaN
   const symbolicStatus = isObj
-    ? [obj.status, nested?.status].find((v) => typeof v === 'string' && v.trim() !== '')
+    ? [obj.status, nestedError?.status, detail?.status].find(
+        (v) => typeof v === 'string' && v.trim() !== '',
+      )
     : undefined
-  const retryAfter = isObj ? (obj.retryAfter ?? nested?.retryAfter) : undefined
-  const retryAfterMs = isObj ? (obj.retryAfterMs ?? nested?.retryAfterMs) : undefined
+  const retryAfter = isObj
+    ? (obj.retryAfter ?? nestedError?.retryAfter ?? detail?.retryAfter)
+    : undefined
+  const retryAfterMs = isObj
+    ? (obj.retryAfterMs ?? nestedError?.retryAfterMs ?? detail?.retryAfterMs)
+    : undefined
   const delayNum = Number(
     retryAfterMs ??
       (retryAfter !== undefined
@@ -165,10 +320,14 @@ export function classifyGeminiError(obj: any): Pick<Outcome, 'fault' | 'reason' 
     isObj ? obj.errorCode : undefined,
     isObj ? obj.code : undefined,
     isObj ? obj.status : undefined,
-    nested?.message,
-    nested?.errorCode,
-    nested?.code,
-    nested?.status,
+    nestedError?.message,
+    nestedError?.errorCode,
+    nestedError?.code,
+    nestedError?.status,
+    detail?.message,
+    detail?.errorCode,
+    detail?.code,
+    detail?.status,
   ]
     .filter((v) => v !== undefined && v !== null && String(v) !== '')
     .join(' ')
@@ -197,7 +356,7 @@ export function classifyGeminiError(obj: any): Pick<Outcome, 'fault' | 'reason' 
   return classify({
     message,
     code,
-    errorCode: isObj ? (obj.errorCode ?? nested?.errorCode) : undefined,
+    errorCode: isObj ? (obj.errorCode ?? nestedError?.errorCode ?? detail?.errorCode) : undefined,
     status: Number.isFinite(status) ? status : symbolicStatus,
     retryAfter,
     retryAfterMs,
@@ -323,7 +482,8 @@ export class GeminiMux {
         cleanupSealedBundleDir(dir)
       } catch {}
     }
-    c.resolve(outcome)
+    const session = outcome.session || bestSession(c)
+    c.resolve(session && !outcome.session ? { ...outcome, session } : outcome)
   }
 
   private sendCancelRpc(c: Call): Promise<void> {
@@ -347,7 +507,11 @@ export class GeminiMux {
         const payload = parseToolPayload(resp)
         if (payload.ok !== false && Array.isArray(payload.items)) {
           const item = payload.items.find(
-            (it: any) => it?.sessionId === sid && (!c.runId || !it?.runId || it.runId === c.runId),
+            (it: any) =>
+              it?.sessionId === sid &&
+              typeof c.runId === 'string' &&
+              c.runId.length > 0 &&
+              it?.runId === c.runId,
           )
           if (item?.cloudStopped === true) {
             c.cloudStoppedConfirmed = true
@@ -476,9 +640,6 @@ export class GeminiMux {
           : undefined,
       })
     } catch (e) {
-      try {
-        cleanupSealedBundleDir(attemptBundleDir)
-      } catch {}
       return prepareFailure(e)
     }
 
@@ -586,6 +747,8 @@ export class GeminiMux {
               fault: 'task',
               uncertain: false,
               reason: 'Gemini turn cancelled',
+              ...(c.webUrl ? { webUrl: c.webUrl } : {}),
+              ...(bestSession(c) ? { session: bestSession(c) } : {}),
               contextEvidence,
             })
             return
@@ -619,6 +782,9 @@ export class GeminiMux {
             if (typeof payload.sessionId === 'string' && payload.sessionId && !c.sessionId) {
               c.sessionId = payload.sessionId
             }
+            if (typeof payload.runId === 'string' && payload.runId && !c.runId) {
+              c.runId = payload.runId
+            }
             if (
               typeof payload.conversationId === 'string' &&
               payload.conversationId &&
@@ -629,21 +795,33 @@ export class GeminiMux {
             if (typeof payload.webUrl === 'string' && payload.webUrl && !c.webUrl) {
               c.webUrl = payload.webUrl
             }
-            const structuredToolRejection = payload.rpcError !== true && payload.malformed !== true
-            if (structuredToolRejection && payload.code === 'auth_expired') {
+            const hasRunEvidence = Boolean(payload.runId || payload.status)
+            const hasAnyAcceptedCoords = Boolean(
+              payload.sessionId || payload.runId || payload.conversationId || payload.status,
+            )
+            if (
+              payload.code === 'auth_expired' &&
+              !payload._envelopeRpcError &&
+              !payload._envelopeMalformed &&
+              !hasAnyAcceptedCoords
+            ) {
               this.settle(c, {
                 answer: '',
                 fault: 'auth',
                 prepareFailed: true,
                 uncertain: false,
                 reason: payload.error || 'Gemini auth expired',
+                ...(c.webUrl ? { webUrl: c.webUrl } : {}),
+                ...(bestSession(c) ? { session: bestSession(c) } : {}),
                 contextEvidence,
               })
               return
             }
             if (
-              structuredToolRejection &&
-              (payload.code === 'capacity-full' || payload.code === 'session-busy')
+              (payload.code === 'capacity-full' || payload.code === 'session-busy') &&
+              !payload._envelopeRpcError &&
+              !payload._envelopeMalformed &&
+              !hasRunEvidence
             ) {
               this.settle(c, {
                 answer: '',
@@ -652,11 +830,17 @@ export class GeminiMux {
                 delay: 1500,
                 uncertain: false,
                 reason: payload.error || payload.code,
+                ...(c.webUrl ? { webUrl: c.webUrl } : {}),
+                ...(bestSession(c) ? { session: bestSession(c) } : {}),
                 contextEvidence,
               })
               return
             }
-            if (c.cancelled && payload.rpcCode === -32800) {
+            if (
+              c.cancelled &&
+              payload._envelopeRpcError === true &&
+              payload._envelopeRpcCode === -32800
+            ) {
               this.settle(c, {
                 answer: '',
                 fault: 'task',
@@ -669,9 +853,12 @@ export class GeminiMux {
               return
             }
             if (
-              payload.rpcCode === -32602 ||
-              (structuredToolRejection &&
-                (payload.code === 'invalid_arguments' || payload.code === 'invalid_input'))
+              (payload._envelopeRpcError === true && payload._envelopeRpcCode === -32602) ||
+              (!payload._envelopeRpcError &&
+                !payload._envelopeMalformed &&
+                !payload._envelopeToolError &&
+                (payload.code === 'invalid_arguments' || payload.code === 'invalid_input') &&
+                !hasAnyAcceptedCoords)
             ) {
               this.settle(c, {
                 answer: '',
@@ -1074,9 +1261,8 @@ export class GeminiMux {
     try {
       for await (const line of createInterface({ input: this.p.stdout, crlfDelay: Infinity })) {
         if (Buffer.byteLength(line) > MAX_FRAME_BYTES) {
-          const match = line.slice(0, 512).match(/^.{0,256}"id"\s*:\s*(\d+)/)
-          const id = match ? Number(match[1]) : NaN
-          if (Number.isSafeInteger(id)) {
+          const id = extractTopLevelJsonRpcId(line)
+          if (id !== undefined) {
             const pending = this.pendingRpc.get(id)
             if (pending) {
               this.pendingRpc.delete(id)

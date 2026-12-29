@@ -594,8 +594,9 @@ test('R2-02, R2-05 & R2-15: production frozenGit view capture, Copy mode/BOM/new
   const repoDir = join(prodRoot, 'repo')
   mkdirSync(repoDir, { recursive: true })
   initGitRepo(repoDir)
+  writeFileSync(join(repoDir, '.gitignore'), 'important.ts\n')
   writeFileSync(join(repoDir, 'tracked.ts'), 'export const a = 1\n')
-  execFileSync('git', ['add', 'tracked.ts'], { cwd: repoDir })
+  execFileSync('git', ['add', '.gitignore', 'tracked.ts'], { cwd: repoDir })
   execFileSync('git', ['commit', '-q', '-m', 'base'], { cwd: repoDir })
   const baseCommit = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repoDir, encoding: 'utf8' }).trim()
   const { allocate, checkpoint, ensureFrozenReaderViewSync } = await import('../dist/work.js')
@@ -606,6 +607,10 @@ test('R2-02, R2-05 & R2-15: production frozenGit view capture, Copy mode/BOM/new
   t.after(() => rmSync(writerLease.path, { recursive: true, force: true }))
   writeFileSync(join(writerLease.path, 'tracked.ts'), 'export const a = 2\n')
   writeFileSync(join(writerLease.path, 'untracked-new.ts'), 'export const b = 99\n')
+  // R3-02: Also include a new symlink and a force-added ignored file in the writer checkpoint!
+  symlinkSync('tracked.ts', join(writerLease.path, 'alias.ts'))
+  writeFileSync(join(writerLease.path, 'important.ts'), 'export const forced = true\n')
+  execFileSync('git', ['add', '-f', 'important.ts'], { cwd: writerLease.path })
   privateDir(dir('r202-w1-att'))
   const writerJob = {
     attempt: 'r202-w1-att',
@@ -649,6 +654,8 @@ test('R2-02, R2-05 & R2-15: production frozenGit view capture, Copy mode/BOM/new
     assert.match(frozenPatch.diff, /\+export const a = 2/)
     assert.match(frozenPatch.diff, /\+\+\+ b\/untracked-new\.ts/)
     assert.match(frozenPatch.diff, /\+export const b = 99/)
+    assert.match(frozenPatch.diff, /new file mode 120000[\s\S]*\+\+\+ b\/alias\.ts[\s\S]*\+tracked\.ts/, 'R3-02: frozen diff must include new symlink with mode 120000')
+    assert.match(frozenPatch.diff, /\+\+\+ b\/important\.ts[\s\S]*\+export const forced = true/, 'R3-02: frozen diff must include force-added ignored file')
   } finally {
     cleanupSealedBundleDir(frozen.viewPath)
   }

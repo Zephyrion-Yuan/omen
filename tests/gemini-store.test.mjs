@@ -410,12 +410,80 @@ test('R2-03, R2-04, R2-06, R2-07, R2-10 & R2-11: review4/multi-writer context ga
   const s1Task = db.all(writerDepDag.run).find((tk) => tk.node.id === 's1')
   assert.equal(db.candidates(s1Task, router).keys.some((k) => k.startsWith('gemini/')), false)
 
-  // R2-04: Multi-writer plan reviewNode does NOT inject unbindable includeWriterDiff: true
+  // R2-04 & R3-03: Multi-writer plan reviewNode omits unbindable includeWriterDiff, sets requireContext: true,
+  // and excludes Gemini on coordinator_review when no parent context is provided (while pinned Gemini blocks cleanly)
   const multiRwReview = reviewNode([
     { id: 'w1', role: 'core_coder', access: 'rw', goal: 'edit 1', deps: [] },
     { id: 'w2', role: 'core_coder', access: 'rw', goal: 'edit 2', deps: [] },
   ])
   assert.equal(multiRwReview.context?.includeWriterDiff, undefined)
+  assert.equal(multiRwReview.requireContext, true)
+  const planEnv = makeEnv(t, {
+    mutate: (c) => {
+      c.roles.coordinator.chain = ['carbon', 'astra']
+    },
+  })
+  const multiPlan = planEnv.db.submit(
+    planEnv.makeSpec({ workflow: 'plan', access: 'rw', goal: 'plan two writers' }),
+    planEnv.router,
+  )
+  const [planJob] = planEnv.db.admit([{ task: multiPlan.task, work: roLease }], planEnv.router)
+  assert.ok(planJob)
+  planEnv.db.finish(
+    planJob,
+    {
+      answer: JSON.stringify({
+        nodes: [
+          { id: 'w1', role: 'core_coder', access: 'rw', goal: 'edit 1', deps: [] },
+          { id: 'w2', role: 'core_coder', access: 'rw', goal: 'edit 2', deps: [] },
+        ],
+      }),
+      verified: true,
+    },
+    planEnv.cfg,
+  )
+  const coordTask = planEnv.db.all(multiPlan.run).find((tk) => tk.node.id === 'coordinator_review')
+  assert.ok(coordTask, 'plan expansion must create coordinator_review')
+  assert.equal(coordTask.node.requireContext, true)
+  assert.equal(coordTask.node.context?.includeWriterDiff, undefined)
+  assert.equal(
+    planEnv.db.candidates(coordTask, planEnv.router).keys.some((k) => k.startsWith('gemini/')),
+    false,
+    'R3-03: contextless multi-writer coordinator_review must exclude gemini',
+  )
+  assert.equal(
+    planEnv.db.candidates(coordTask, planEnv.router).keys.includes('codex/gpt-5.4-astra'),
+    true,
+  )
+  // Gemini-only coordinator multi-writer plan without context must block planner with GEMINI_CONTEXT_REQUIRED
+  const geminiOnlyCoordEnv = makeEnv(t, {
+    mutate: (c) => {
+      c.roles.coordinator.chain = ['carbon']
+      c.roles.core_coder.chain = ['astra']
+    },
+  })
+  const geminiOnlyPlan = geminiOnlyCoordEnv.db.submit(
+    geminiOnlyCoordEnv.makeSpec({ workflow: 'plan', access: 'rw', goal: 'plan two writers gemini-only coord' }),
+    geminiOnlyCoordEnv.router,
+  )
+  const [geminiOnlyPlanJob] = geminiOnlyCoordEnv.db.admit([{ task: geminiOnlyPlan.task, work: roLease }], geminiOnlyCoordEnv.router)
+  assert.equal(geminiOnlyPlanJob.source, 'gemini/carbon')
+  geminiOnlyCoordEnv.db.finish(
+    geminiOnlyPlanJob,
+    {
+      answer: JSON.stringify({
+        nodes: [
+          { id: 'w1', role: 'core_coder', access: 'rw', goal: 'edit 1', deps: [] },
+          { id: 'w2', role: 'core_coder', access: 'rw', goal: 'edit 2', deps: [] },
+        ],
+      }),
+      verified: true,
+    },
+    geminiOnlyCoordEnv.cfg,
+  )
+  assert.equal(geminiOnlyCoordEnv.db.task(geminiOnlyPlan.task).phase, 'blocked')
+  assert.match(geminiOnlyCoordEnv.db.task(geminiOnlyPlan.task).reason ?? '', /GEMINI_CONTEXT_REQUIRED/)
+  assert.equal(geminiOnlyCoordEnv.db.all(geminiOnlyPlan.run).length, 1, 'blocked multi-writer plan must not spawn orphan child tasks')
 
   // R2-06: Pre-launch Gemini auth_expired (prepareFailed: true, fault: 'auth') refunds priced reserve, cools account, and re-queues for failover
   const authSub = db.submit(makeSpec({ role: 'scout', access: 'ro', goal: 'reason about algorithm' }), router)
@@ -451,6 +519,13 @@ test('R2-03, R2-04, R2-06, R2-07, R2-10 & R2-11: review4/multi-writer context ga
   envBp.db.settleInactiveAttempt(inactJob, { answer: '', fault: 'transport', localBackpressure: true, uncertain: false, session: 'g_0000000000000001' }, envBp.cfg)
   assert.equal(envBp.db.task(inactSub.task).tries, 0)
   assert.equal(envBp.db.task(inactSub.task).session, 'g_0000000000000001')
+
+  // R3-04: settleInactiveAttempt overrides a stale earlier session with current attempt's result.session
+  const staleSub = envBp.db.submit(envBp.makeSpec({ role: 'scout', model: 'gemini/carbon', access: 'ro' }), envBp.router)
+  const [staleJob] = envBp.db.admit([{ task: staleSub.task, work: roLease }], envBp.router)
+  envBp.db.exec("UPDATE tasks SET phase='cancelled', data=json_set(data,'$.phase','cancelled','$.session','codex_stale_session') WHERE id=?", staleSub.task)
+  envBp.db.settleInactiveAttempt(staleJob, { answer: '', fault: 'transport', uncertain: true, session: 'g_0000000000000002' }, envBp.cfg)
+  assert.equal(envBp.db.task(staleSub.task).session, 'g_0000000000000002')
 })
 
 test('P1-03: 100-way gemini reader scheduling packs across 13 hosts and releases 100% of reservations, and assessReaderPlacement uses geminiSessionMiB', (t) => {

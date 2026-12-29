@@ -27,6 +27,8 @@ delete process.env.OMEN_ENGINE_BIN
 delete process.env.OMEN_WORK_DIR
 
 const root = realpathSync(mkdtempSync(join(tmpdir(), 'omen-gemini-suite-')))
+process.env.HOME = join(root, 'home')
+mkdirSync(process.env.HOME, { recursive: true })
 process.env.XDG_CONFIG_HOME = join(root, 'config')
 process.env.XDG_STATE_HOME = join(root, 'state')
 process.env.OMEN_ARCHIVE_PATH = join(root, 'resume.json')
@@ -1390,5 +1392,103 @@ test('Wave 5 regressions: R2-01 ambiguous submission uncertain, R2-06 pre-launch
     assert.equal(resBig.uncertain, true)
     assert.equal(resHealthy.fault, undefined, 'oversized frame on lane A must NEVER kill healthy sibling lane B')
     assert.equal(resHealthy.answer, 'healthy sibling ok')
+  }
+
+  // Wave 6 regressions: R3-01, R3-04, R3-05, R3-06, R3-07, R3-08
+  {
+    let healthyId
+    const { mux, repoDir } = makeMockMux((msg, send, sendRaw) => {
+      if (msg.params?.name === 'gemini_run') {
+        const p = msg.params.arguments.prompt
+        if (p === 'spoof-rpc-code') {
+          send({ jsonrpc: '2.0', id: msg.id, result: { isError: true, content: [{ type: 'text', text: JSON.stringify({ ok: false, error: 'socket hang up', rpcCode: -32602 }) }] } })
+        } else if (p === 'contradictory-auth') {
+          send({ jsonrpc: '2.0', id: msg.id, result: { content: [{ type: 'text', text: JSON.stringify({ ok: false, code: 'auth_expired', status: 'failed', sessionId: 'g_2222222222222222', runId: 'run_2222222222222222', error: 'auth failed after start' }) }] } })
+        } else if (p === 'busy-with-session') {
+          send({ jsonrpc: '2.0', id: msg.id, result: { content: [{ type: 'text', text: JSON.stringify({ ok: false, code: 'session-busy', sessionId: 'g_3333333333333333', conversationId: 'c_busy_conv', error: 'busy' }) }] } })
+        } else if (p === 'nested-exhausted') {
+          send({ jsonrpc: '2.0', id: msg.id, result: { isError: true, content: [{ type: 'text', text: JSON.stringify({ ok: false, error: { status: 'RESOURCE_EXHAUSTED', message: 'No capacity' } }) }] } })
+        } else if (p === 'cancel-missing-runid') {
+          send({ jsonrpc: '2.0', id: msg.id, result: { content: [{ type: 'text', text: JSON.stringify({ ok: true, sessionId: 'g_4444444444444444', runId: 'run_4444444444444444' }) }] } })
+        } else if (p === 'r308-big') {
+          send({ jsonrpc: '2.0', id: msg.id, result: { content: [{ type: 'text', text: JSON.stringify({ ok: true, sessionId: 'g_5555555555555555', runId: 'run_5555555555555555' }) }] } })
+        } else if (p === 'r308-healthy') {
+          send({ jsonrpc: '2.0', id: msg.id, result: { content: [{ type: 'text', text: JSON.stringify({ ok: true, sessionId: 'g_6666666666666666', runId: 'run_6666666666666666' }) }] } })
+        }
+      } else if (msg.params?.name === 'gemini_cancel') {
+        // R3-05: Omit runId on cancel response -> MUST stay uncertain: true
+        send({ jsonrpc: '2.0', id: msg.id, result: { content: [{ type: 'text', text: JSON.stringify({ ok: true, items: [{ sessionId: 'g_4444444444444444', status: 'cancelled', cloudStopped: true }] }) }] } })
+      } else if (msg.params?.name === 'gemini_wait') {
+        const tgt = msg.params.arguments.targets[0]
+        if (tgt.sessionId === 'g_5555555555555555') {
+          // R3-08: Nested fake "id": healthyId BEFORE huge payload, real top-level "id" AFTER payload!
+          sendRaw(`{"jsonrpc":"2.0","result":{"nested":{"id":${healthyId}},"content":[{"type":"text","text":"${'Y'.repeat(12 * 1024 * 1024 + 512)}"}]},"id":${msg.id}}\n`)
+          send({ jsonrpc: '2.0', id: healthyId, result: { content: [{ type: 'text', text: JSON.stringify({ ok: true, items: [{ sessionId: 'g_6666666666666666', runId: 'run_6666666666666666', status: 'completed', output: 'r308 sibling ok', conversationId: 'c_r308_ok' }] }) }] } })
+        } else if (tgt.sessionId === 'g_6666666666666666') {
+          healthyId = msg.id
+        }
+      }
+    })
+
+    // R3-01: Spoofed rpcCode:-32602 inside isError payload MUST be uncertain: true
+    const rSpoof = await mux.run(makeGeminiJob(repoDir, { attempt: 'r301-spoof', goal: 'spoof-rpc-code' }), () => {})
+    assert.equal(rSpoof.uncertain, true, 'spoofed tool rpcCode:-32602 must remain uncertain: true')
+
+    // R3-01: Contradictory auth_expired with sessionId/runId/status:'failed' MUST be uncertain: true (NOT prepareFailed)
+    const rContra = await mux.run(makeGeminiJob(repoDir, { attempt: 'r301-contra', goal: 'contradictory-auth' }), () => {})
+    assert.equal(rContra.fault, 'auth')
+    assert.equal(rContra.uncertain, true)
+    assert.notEqual(rContra.prepareFailed, true)
+    assert.equal(rContra.session, 'g_2222222222222222')
+
+    // R3-04: session-busy preserves session
+    const rBusy = await mux.run(makeGeminiJob(repoDir, { attempt: 'r304-busy', goal: 'busy-with-session' }), () => {})
+    assert.equal(rBusy.localBackpressure, true)
+    assert.equal(rBusy.session, 'c_busy_conv')
+
+    // R3-07: Nested error.status RESOURCE_EXHAUSTED in MCP isError payload classifies as limit
+    const rNested = await mux.run(makeGeminiJob(repoDir, { attempt: 'r307-nested', goal: 'nested-exhausted' }), () => {})
+    assert.equal(rNested.fault, 'limit')
+    assert.equal(rNested.uncertain, true)
+
+    // R3-05: Missing runId on gemini_cancel item must NOT confirm cloud stop
+    const ac5 = new AbortController()
+    const rMissingRid = await mux.run(
+      makeGeminiJob(repoDir, { attempt: 'r305-cancel', goal: 'cancel-missing-runid' }),
+      (ev) => { if (ev.type === 'gemini.routed') ac5.abort() },
+      undefined,
+      ac5.signal,
+    )
+    assert.equal(rMissingRid.uncertain, true, 'cancel item without runId must stay uncertain: true')
+
+    // R3-08: Oversized frame with top-level id AFTER payload and nested fake id BEFORE payload
+    const pOk = mux.run(makeGeminiJob(repoDir, { attempt: 'r308-ok', goal: 'r308-healthy' }), () => {})
+    await new Promise((r) => setTimeout(r, 20))
+    const pBig2 = mux.run(makeGeminiJob(repoDir, { attempt: 'r308-big', goal: 'r308-big' }), () => {})
+    const [oBig2, oOk] = await Promise.all([pBig2, pOk])
+    assert.equal(oBig2.fault, 'transport')
+    assert.equal(oBig2.uncertain, true)
+    assert.equal(oOk.fault, undefined, 'top-level id after payload must isolate lane without hitting nested id sibling')
+    assert.equal(oOk.answer, 'r308 sibling ok')
+
+    // R3-06: Pre-existing bundle dir must NOT be deleted when prepareGeminiContext throws EEXIST
+    const preData = makeTempDir(t, 'r306-data-')
+    const preBundle = join(preData, 'inputs', 'r306-pre')
+    mkdirSync(preBundle, { recursive: true, mode: 0o700 })
+    writeFileSync(join(preBundle, 'keep.txt'), 'keep me', { mode: 0o400 })
+    chmodSync(preBundle, 0o500)
+    const { cleanupSealedBundleDir } = await import('../dist/gemini-context.js')
+    try {
+      const stdin6 = new PassThrough()
+      const stdout6 = new PassThrough()
+      t.after(() => { stdin6.end(); stdout6.end() })
+      const mux6 = new GeminiMux({ stdin: stdin6, stdout: stdout6 }, repoDir, preData)
+      writeFileSync(join(repoDir, 'a.txt'), 'hi\n')
+      const rPre = await mux6.run(makeGeminiJob(repoDir, { attempt: 'r306-pre', role: 'strict_auditor', context: { files: ['a.txt'], includeWriterDiff: false } }), () => {})
+      assert.equal(rPre.prepareFailed, true)
+      assert.equal(existsSync(join(preBundle, 'keep.txt')), true, 'pre-existing bundle must NOT be deleted on EEXIST collision')
+    } finally {
+      cleanupSealedBundleDir(preBundle)
+    }
   }
 })

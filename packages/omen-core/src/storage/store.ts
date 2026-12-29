@@ -275,7 +275,7 @@ function nodeRequiresGeminiContext(
   return (
     (isCodeReviewRole(node.role) && !isResume) ||
     Boolean(node.requireContext) ||
-    (node.access === 'ro' && nodeHasBindableWriter(node, allNodes) && !isResume)
+    (node.access === 'ro' && nodeWriterDeps(node, allNodes).length >= 1 && !isResume)
   )
 }
 function nodeHasGeminiContext(node: NodeSpec, allNodes: NodeSpec[], isResume: boolean): boolean {
@@ -7453,8 +7453,10 @@ export class Store {
             }
             try {
               const nodes = children(result.answer, t.spec, cfg.maxNodes),
+                rev = reviewNode(nodes, t.spec.context),
+                planNodes = [...nodes, rev],
                 router = new Router(cfg)
-              for (const n of nodes) {
+              for (const n of planNodes) {
                 const model = n.model ?? t.spec.model
                 const rawCandidates = router.candidates(
                   t.spec,
@@ -7468,7 +7470,7 @@ export class Store {
                 )
                 const validCandidates = validateNodeGeminiCandidates(
                   n,
-                  nodes,
+                  planNodes,
                   Boolean(t.spec.resume),
                   rawCandidates,
                   cfg.sources,
@@ -7492,7 +7494,7 @@ export class Store {
               this.create(
                 t.run,
                 t.spec,
-                reviewNode(nodes, t.spec.context),
+                rev,
                 t.id,
                 t.pinned,
                 t.pinIdentity,
@@ -7740,7 +7742,7 @@ export class Store {
           }
         }
       }
-      if (!t.session && result.session) t.session = result.session
+      if (result.session) t.session = result.session
       // R52 P1-04: Share baseline-drift reconciliation classification between active `finish()`
       // and inactive `settleInactiveAttempt()` so blocked/cancelled writers preserve `t.work` and
       // workspace/origin leases in `reconcile` on `COPY_BASELINE_*` / `WRITER_GIT_STATE_CHANGED`!
