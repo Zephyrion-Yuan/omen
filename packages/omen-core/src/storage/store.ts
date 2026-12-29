@@ -19,23 +19,26 @@ import { estimate } from '../resources.js'
 import { DatabaseSync, type StatementSync } from 'node:sqlite'
 import { sanitizeText } from '../caller.js'
 import { id, check, stable, hash, dir, state } from '../paths.js'
-import type {
-  CallerMeta,
-  Config,
-  Control,
-  Job,
-  NodeSpec,
-  Outcome,
-  PersistedCaller,
-  PsAgentRow,
-  PsCallerGroup,
-  PsHostRow,
-  PsQuery,
-  PsSnapshot,
-  Query,
-  RepoFacts,
-  Submit,
-  WorkspaceLease,
+import {
+  engineAllowsNetwork,
+  engineSessionMiB,
+  engineSupportsAccess,
+  type CallerMeta,
+  type Config,
+  type Control,
+  type Job,
+  type NodeSpec,
+  type Outcome,
+  type PersistedCaller,
+  type PsAgentRow,
+  type PsCallerGroup,
+  type PsHostRow,
+  type PsQuery,
+  type PsSnapshot,
+  type Query,
+  type RepoFacts,
+  type Submit,
+  type WorkspaceLease,
 } from '../types.js'
 import {
   compile,
@@ -57,7 +60,7 @@ import {
 import { quotaKey, accountKey } from '../quota.js'
 import type { Endpoint, Repo, Quota } from '../types.js'
 import { requireGrant, resolvedRepoSources } from '../project.js'
-import { Router } from '../registry.js'
+import { Router, explainIncompatibility } from '../registry.js'
 import {
   casMetaFromStat,
   casMetaMatches,
@@ -3690,12 +3693,7 @@ export class Store {
         const compatibleList = byRepoSource.get(t.spec.repo + '\0' + key)
         if (!compatibleList?.length) continue
         const width = cfg.admission.maxMux[e.engine]
-        const extra =
-          width > 1
-            ? e.engine === 'codex'
-              ? cfg.admission.codexSessionMiB
-              : cfg.admission.opencodeSessionMiB
-            : 0
+        const extra = width > 1 ? engineSessionMiB(cfg.admission, e.engine) : 0
         const memMiB = estimate(cfg.admission, e, false)
         const pk = profileKey(repo, e)
         const secFp = securityFingerprint(repo, e, false)
@@ -4460,8 +4458,9 @@ export class Store {
         const tasks = nodes.map((n) => {
           const model = n.model ?? spec.model
           check(
-            router.candidates(spec, n.role, 0, 0, undefined, model).length,
-            'No authorized route for ' + n.role,
+            router.candidates(spec, n.role, 0, 0, undefined, model, undefined, n.access).length,
+            explainIncompatibility(router.cfg, spec, n.role, model, n.access) ||
+              'No authorized route for ' + n.role,
           )
           const target =
             model && Object.hasOwn(router.cfg.sources, model)
@@ -5050,6 +5049,7 @@ export class Store {
       },
       t.node.model ?? t.spec.model,
       t.pinned,
+      t.node.access,
     )
     if (t.pinIdentity)
       keys = keys.filter(
@@ -5412,6 +5412,7 @@ export class Store {
   }
   private updateWindows(job: Job, result: Outcome, cfg: Config) {
     if (!job.repo.network) return
+    if (result.localBackpressure) return
     const acc = accountKey(job.repo, job.endpoint)
     const limited = result.fault === 'limit' || result.fault === 'overload'
     const now = Date.now()
@@ -6308,6 +6309,14 @@ export class Store {
                  LIMIT 1`,
                 t.id,
               )
+            check(
+              engineSupportsAccess(e.engine, w.writer ? 'rw' : 'ro'),
+              'Engine ' + e.engine + ' does not support access ' + (w.writer ? 'rw' : 'ro'),
+            )
+            check(
+              engineAllowsNetwork(e.engine, repo),
+              'Engine ' + e.engine + ' requires network authorization',
+            )
             const job: Job = {
               run: t.run,
               task: t.id,
@@ -6334,6 +6343,8 @@ export class Store {
                   ?.epoch ?? 0,
               workspace: w,
               goal,
+              role: t.node.role,
+              ...(t.node.context ? { context: t.node.context } : {}),
               timeout: cfg.timeoutMs,
               expected: t.expected,
               ...(unlaunchedBaseline ? { unlaunchedBaseline: true } : {}),
@@ -7140,6 +7151,7 @@ export class Store {
           this.updateWindows(winJob, result, cfg)
           if (
             recoverable &&
+            !result.localBackpressure &&
             fault !== 'host_lost' &&
             (!job.repo.network || !['limit', 'overload'].includes(fault))
           )
@@ -7259,8 +7271,15 @@ export class Store {
             try {
               const nodes = children(result.answer, t.spec, cfg.maxNodes),
                 router = new Router(cfg)
-              for (const n of nodes)
-                check(router.candidates(t.spec, n.role, 0, 0).length, 'No authorized worker')
+              for (const n of nodes) {
+                const model = n.model ?? t.spec.model
+                check(
+                  router.candidates(t.spec, n.role, 0, 0, undefined, model, undefined, n.access)
+                    .length,
+                  explainIncompatibility(cfg, t.spec, n.role, model, n.access) ||
+                    'No authorized worker',
+                )
+              }
               for (const n of nodes)
                 this.create(
                   t.run,
@@ -7480,6 +7499,7 @@ export class Store {
         const fault = result.fault
         if (
           fault &&
+          !result.localBackpressure &&
           ['limit', 'quota', 'auth', 'billing', 'overload', 'transport'].includes(fault) &&
           (!job.repo.network || !['limit', 'overload'].includes(fault))
         ) {

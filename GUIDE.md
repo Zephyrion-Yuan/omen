@@ -28,7 +28,8 @@
 - Linux（内核支持 unprivileged user namespaces / `bubblewrap`、`cgroup v2`）
 - Node.js `22.13+`（22.x）或 `23.5+` / `24.x` / `25.x` / `26.x`（Node 路径取自 `process.execPath`）
 - 必需系统命令：`bwrap`、`flock`、`git`、`diff`、`systemd-run`
-- 底层引擎按需安装：`codex`、`opencode`、`agy`
+- 底层引擎按需安装：`codex`、`opencode`、`agy`、`gemini-run-mcp`
+- **Gemini Web（`gemini-run-mcp`）额外要求**：需要支持 `http.setGlobalProxyFromEnv` 的 **Node.js `>= 24.14.0` 或 `>= 25.4.0`**，可通过环境变量 `OMEN_GEMINI_NODE` 指定该 Node 二进制路径，或将其安装在 `PATH` 中；既有的 `codex` / `opencode` / `agy` 三大引擎与 Omen 主进程继续在 Node 22 上正常运行，无需强升全局默认 Node。
 
 ```bash
 # 推荐：直接通过 npm 全局安装
@@ -79,7 +80,7 @@ Omen 3.1 原生支持 macOS（Apple Silicon & Intel），使用 macOS 内置 **A
 系统要求：
 - macOS（自带 `/usr/bin/sandbox-exec`、`/usr/bin/python3`、`/usr/sbin/lsof`、`/usr/bin/vm_stat`、`launchctl`）
 - Node.js `22.13+`（22.x）或 `23.5+` / `24.x` / `25.x` / `26.x`（例如 Homebrew `brew install node`）
-- 底层引擎按需安装：`codex`、`opencode`、`agy`
+- 底层引擎按需安装：`codex`、`opencode`、`agy`、`gemini-run-mcp`（启用 `gemini-run-mcp` 时需在 `OMEN_GEMINI_NODE` 或 `PATH` 中提供 Node.js `>= 24.14.0` 或 `>= 25.4.0`；其余三引擎继续兼容 Node 22）
 
 ```bash
 # 推荐：直接通过 npm 全局安装
@@ -513,7 +514,7 @@ omen auth status
 ### 2.1 模型发现与日常维护命令
 
 ```bash
-omen models sync      # 发现 Codex / OpenCode / Agy 模型并刷新未启用的旧默认值（保留所有已启用自定义）
+omen models sync      # 发现 Codex / OpenCode / Agy / Gemini Web 模型并刷新未启用的旧默认值（保留所有已启用自定义）
 omen models table     # 只读表格：查看源 ID、池名、优先级、并发上限、剩余额度、成功率与延迟
 omen models           # 启动交互式 TUI 编辑器
 omen models validate  # 校验 models.jsonc 语法与约束
@@ -522,7 +523,12 @@ omen models validate  # 校验 models.jsonc 语法与约束
 发现机制：
 - **Codex**：优先通过 `codex app-server --stdio` 调 `model/list`，失败时回退本地 `models_cache.json`；
 - **OpenCode**：优先通过 `opencode api model.list`，空目录回退 `opencode models`；
-- **Agy**：无头模式执行 `agy models`（自动剥离桌面 `DISPLAY`/`WAYLAND_DISPLAY`/`DBUS_SESSION_BUS_ADDRESS` 与 `BROWSER`）。
+- **Agy**：无头模式执行 `agy models`（自动剥离桌面 `DISPLAY`/`WAYLAND_DISPLAY`/`DBUS_SESSION_BUS_ADDRESS` 与 `BROWSER`）；
+- **Gemini Web（`gemini-run-mcp`）**：读取 Omen 隔离目录（未导入时可回退扫描宿主机 `gemini-run-mcp` 状态目录）中的 `auth.json` 模型列表，自动映射为只读云端源，全部固定使用 `quota: "passive"` 且**不包含 `code` 写能力**（仅参与只读角色，永不接受 `access: "rw"`）：
+  - `carbon` → Tier 4（Ultra，默认启用，`caps: ["read","plan","reason","audit"]`）
+  - `neon` → Tier 3（Pro / Thinking，默认启用，`caps: ["read","plan","reason"]`）
+  - `helium` → Tier 2（Fast，`caps: ["read"]`）
+  - `auto`（池名 `gemini-auto`）→ Tier 1（保守档，`caps: ["read"]`）
 - 已知模型族自动归类到内置逻辑池与等级（`tier 1–4`），未知新模型默认放入 `unclassified`，由操作员审核分类后再启用。
 
 ### 2.2 交互式编辑器与常用配置命令
@@ -578,16 +584,17 @@ omen auth login restricted codex/gpt-6.3-astra
 
 #### 方式 A：从宿主机安全导入现有登录态（推荐：`omen auth import`）
 
-如果你本机已经在宿主机终端里登录好了 `codex`、`opencode`（含自定义 HTTP/本地回环 API Provider）或 `agy`，无需手动拷贝文件，直接用 `omen auth import` 一键同步到 Omen 隔离目录：
+如果你本机已经在宿主机终端里登录好了 `codex`、`opencode`（含自定义 HTTP/本地回环 API Provider）、`agy` 或 `gemini-run-mcp`，无需手动拷贝文件，直接用 `omen auth import` 一键同步到 Omen 隔离目录：
 
 ```bash
-# 一键扫描并导入本机已存在的 codex / opencode / agy 登录态（未登录的引擎自动跳过并回报）
+# 一键扫描并导入本机已存在的 codex / opencode / agy / gemini 登录态（未登录的引擎自动跳过并回报）
 omen auth import all
 
 # 按引擎单独导入（默认导入到 shared/default，自动校验并通知 omend 重新开放调度）
 omen auth import codex
 omen auth import opencode
 omen auth import agy
+omen auth import gemini
 
 # 最小权限：仅导入 OpenCode 中的某一个 Provider（增量合并，不影响已导入的其他 Provider）
 omen auth import opencode <provider-name>
@@ -600,6 +607,7 @@ omen auth import opencode --from /path/to/backup-home --offline
 
 `omen auth import` 内置严格的 **Fail-Closed 安全与清洗机制**（切勿用 `cp` 直接拷贝宿主文件）：
 - **严格白名单**：只导入引擎运行必需的凭据与配置文件，**绝不拷贝** `brain/`、`conversations/`、`history.jsonl`、`sessions/`、`shell_snapshots/` 等私人聊天记录或任意其他目录；
+- **Gemini Web 最小凭据清洗**：先在宿主机执行 `gemini-run-mcp auth login`（令牌过期时在宿主机执行 `gemini-run-mcp auth refresh`），随后运行 `omen auth import gemini`。导入过程**仅提取并清洗 `auth.json`**，绝不泄漏宿主机上的 `cdp-profile/`、`sessions/`、`outputs/` 等浏览器配置或会话产物；
 - **macOS 钥匙串自动导入（Agy）**：在 macOS 上，`agy` 默认将 OAuth 凭据写入登录钥匙串（`gemini / antigravity-unified`）。在 **Mac 本地终端**（钥匙串已解锁状态，非 SSH）运行 `omen auth import agy` 时，Omen 会自动通过 `/usr/bin/security` 读取并解码（兼容直出 JSON、`go-keyring-base64:` 与十六进制编码）后写入 Omen 隔离目录 `0600` 文件；此后后台 `launchd`、Apple Seatbelt 沙箱以及 SSH 会话下的 `omen models sync` 均走该隔离文件，不再触碰宿主钥匙串（显式 `--from` 备份目录导入绝不读取宿主钥匙串）；
 - **OpenCode 深度清洗**：自动剔除宿主 `opencode.json` 中的 `mcp`/`plugin`/`instructions` 等非认证区块；对 `opencode.db` 执行 SQLite 一致性备份，清空全部历史会话表、Blob 表、`env_secret` 与已停用（`active=0`）历史密钥，执行 `VACUUM` 彻底清除空闲页字节残留，并校验完整表结构兼容性；
 - **增量轮换无残留**：按单个 Provider 轮换密钥时，自动清理被更高优先级容器或旧 `auth.json` 遮蔽的陈旧密钥，防止出口代理继续命中旧 Key；
@@ -622,11 +630,12 @@ omen auth login agy
 omen auth refresh codex                     # 刷新 OpenAI 托管 ChatGPT 登录令牌
 ```
 
-| 引擎 | 核验命令 | 返回含义 |
+| 引擎 | 核验方式 / 命令 | 返回含义 |
 |---|---|---|
 | Codex | 断网运行 `codex login status` | `signed_in` 表示识别到本地有效登录 |
 | OpenCode | 断网运行 `opencode auth list --standalone --format json` | `configured` 表示存在集成凭据；空数组为 `signed_out` |
 | Agy | 默认联网运行 `agy login --status`（`--offline` 时断网） | `signed_in` 表示核验成功；离线或超时返回 `unverified` |
+| Gemini Web | 校验隔离投影中的 `.local/state/gemini-run-mcp/auth.json` 与 `gemini-run-mcp` 可执行文件 | `authStatus: "ok"` 且含非空 `cookie` 与身份字段返回 `signed_in`；过期或缺失文件返回 `signed_out`；未安装 CLI 返回 `missing` |
 
 安全设计：
 - 凭据在 `projection-cache` 中按“账号 + 授权代次”保存为只读投影（目录 `0700`、文件 `0400`），任务沙箱绝不把修改后的认证文件回写到主账号目录；
@@ -795,6 +804,33 @@ omen auto off
 
 > **提示**：独立并行 Writer 之间不会自动合并；请按文件/模块切分职责避免冲突，最后通过 `omen_control(op: "integrate")` 一次性合并与全量验证。只读审查节点一次只应依赖单一 Writer 的工作树。
 
+#### 显式只读上下文包（`context`）与防虚假审查校验
+
+云端只读引擎（如 Gemini Web / `gemini-run-mcp`）无法直接读取本地磁盘文件。`omen_run` 与自定义 DAG 中的 `nodes[i]` 均支持显式传入 `context` 对象，由 Omen 在宿主机侧完成路径安全校验与内容打包后投递给模型：
+
+- `files`：相对仓库根目录的常规文件路径数组（最多 64 个文件、合计 32 MiB；拒绝绝对路径、`..` 目录穿越及指向仓库外的符号链接）。
+- `gitDiff`：支持 `"working"`、`"staged"`，或对象 `{"mode": "working" | "staged" | "ref", "ref": "<git-ref>"}`（上限 16 MiB，强制 `--no-ext-diff --no-textconv`）。
+- `includeWriterDiff`：设为 `true` 时，自动附加上游冻结写手快照的差异摘要，供写手完成后的独立审计节点使用。
+
+**防虚假审查（Anti-Fake-Review）硬约束**：
+- 当 `strict_auditor`、`sanitized_auditor` 或依赖写手产出的后续审查节点调度到 `gemini` 时，**必须**提供非空的 `context.files`、`context.gitDiff` 或 `context.includeWriterDiff`，否则准入直接报错 `GEMINI_CONTEXT_REQUIRED`；
+- 任务完成时 Omen 会复核上下文投递证据（文件字节数、SHA-256 与 diff 字节数），若缺少有效投递证据则判定失败（`GEMINI_CONTEXT_EVIDENCE_MISSING`），防止云端模型在未收到真实代码的情况下输出“虚假审查”。
+
+```json
+{
+  "key": "gemini-audit-01",
+  "repo": "/abs/path/to/repo",
+  "role": "strict_auditor",
+  "model": "gemini/carbon",
+  "access": "ro",
+  "context": {
+    "files": ["src/auth.ts", "tests/auth.test.mjs"],
+    "gitDiff": { "mode": "ref", "ref": "HEAD~1" }
+  },
+  "goal": "审查本次认证逻辑改动是否存在越权或竞态风险，引用具体文件与行号。"
+}
+```
+
 ### 5.3 `omen_wait`：长等待与 MCP 心跳
 
 ```json
@@ -915,13 +951,15 @@ omen control '{"op":"accept","target":"<RUN_ID>","epoch":1,"key":"accept-01"}'
     "maxWriters": "auto",
     "maxVerifiers": 2,
     "maxIdleHosts": 4,
-    "maxMux": { "codex": 8, "opencode": 8, "agy": 1 },
+    "maxMux": { "codex": 8, "opencode": 8, "agy": 1, "gemini": 8 },
     "codexSessionMiB": 12,
     "opencodeSessionMiB": 16,
+    "geminiSessionMiB": 12,
     "initialWindow": 4,
     "codexMiB": 384,
     "opencodeMiB": 640,
     "agyMiB": 512,
+    "geminiMiB": 256,
     "writerMiB": 1536
   }
 }
@@ -930,7 +968,8 @@ omen control '{"op":"accept","target":"<RUN_ID>","epoch":1,"key":"accept-01"}'
 关键机制：
 - **内存准入**结合 Linux 可用内存或 macOS 系统采样与任务承诺量。余量不足时排队，自动预算的配置方法见下节。
 - **硬件级上限**：`systemd` 监管下每个 Host 单元自动绑定 `MemoryMax` 与 `MemorySwapMax=0`（禁止把重型编译挤进 swap 拖垮整机）。跑大型 Rust/C++ 编译时可按项目实测调整 `writerMiB` 与总预算上限。
-- **同域进程复用（`maxMux`）**：Codex 与 OpenCode 同域只读会话支持单进程多路复用（默认 8 路，可配 `1–64`），空闲默认保活 `warmMs: 30000`；Agy、Writer、显式 `resume` 与依赖上游工作树的审查节点始终独占 Host。
+- **同域进程复用（`maxMux`）**：Codex、OpenCode 与 Gemini Web（`gemini-run-mcp`）同域只读会话支持单进程多路复用（默认 8 路，可配 `1–64`；Gemini Web 默认进程预留 `geminiMiB: 256`、每路会话增量 `geminiSessionMiB: 12`），空闲默认保活 `warmMs: 30000`；Agy、Writer、显式 `resume` 与依赖上游工作树的审查节点始终独占 Host。
+- **Gemini Web 4 域名严格出口白名单**：Gemini Web 沙箱在内核 `--unshare-net`（Linux）/ Seatbelt 断网（macOS）基础上，仅通过 Omen `EgressProxy` 放行 4 个固定 Google 域名：`gemini.google.com`、`push.clients6.google.com`、`contribution-qw.usercontent.google.com`、`contribution-rt.usercontent.google.com`，拒绝任何其他外联请求。
 - **AIMD 动态限流窗口**：每个联网源与上游账号维护独立 AIMD 窗口（初始宽度 `4`），稳定完成一窗则 `+1`，遇 HTTP 429 或过载立即减半并尊重 `Retry-After`（默认退避 3 秒），到期先放单路探针恢复。
 
 <a id="adaptive-memory"></a>
@@ -1028,7 +1067,7 @@ node tests/bench-io.mjs
 
 每个模型源支持三种 `quota` 模式（默认 `passive`）：
 - `passive`：根据真实执行反馈与限流响应动态更新；
-- `native`：每分钟在授权网络与专用账号下探测 Codex 或 Agy 官方额度窗口（可用 `quotaBucket` 指定目标桶 ID），未知或过期快照不会盲目放行；
+- `native`：每分钟在授权网络与专用账号下探测 Codex 或 Agy 官方额度窗口（可用 `quotaBucket` 指定目标桶 ID；OpenCode 与 Gemini Web 仅支持 `passive`/`manual`），未知或过期快照不会盲目放行；
 - `manual`：适配无标准额度 API 的供应商，通过 `omen usage set REPO SOURCE PERCENT` 写入 5 分钟有效的剩余百分比快照。
 - 共享同一订阅额度的多个源应配置相同的 `groups` 数组，以便故障与限流联动熔断。
 

@@ -1,0 +1,1117 @@
+import { test, after } from 'node:test'
+import assert from 'node:assert/strict'
+import { execFileSync, spawn } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import {
+  chmodSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs'
+import http from 'node:http'
+import { tmpdir } from 'node:os'
+import { dirname, join, resolve } from 'node:path'
+
+// Isolate all Omen state/config/archive paths before importing dist modules.
+delete process.env.OMEN_SOCKET
+delete process.env.GEMINI_MCP_DATA_DIR
+delete process.env.OMEN_GEMINI_NODE
+delete process.env.OMEN_GEMINI_DATA_DIR
+delete process.env.OMEN_ENGINE_BIN
+delete process.env.OMEN_WORK_DIR
+
+const root = realpathSync(mkdtempSync(join(tmpdir(), 'omen-gemini-suite-')))
+process.env.XDG_CONFIG_HOME = join(root, 'config')
+process.env.XDG_STATE_HOME = join(root, 'state')
+process.env.OMEN_ARCHIVE_PATH = join(root, 'resume.json')
+after(() => rmSync(root, { recursive: true, force: true }))
+
+const { privateDir, state, conf, dir } = await import('../dist/paths.js')
+privateDir(state)
+privateDir(conf)
+
+const { config, endpoint, requests } = await import('../dist/types.js')
+const { initial, classifyForEngine, validate, discover, Router, explainIncompatibility } =
+  await import('../dist/registry.js')
+const { GEMINI_EGRESS_HOSTS, inspectProviderEgress, allowHost } =
+  await import('../dist/egress-proxy.js')
+const { authorized, securityFingerprint } = await import('../dist/fingerprints.js')
+const {
+  engineBinaryName,
+  nodeSupportsGlobalProxy,
+  packageRequiresGlobalProxy,
+  resolveGeminiNode,
+  resolveEngineLaunch,
+  inspectGeminiRuntime,
+  sandbox,
+} = await import('../dist/sandbox.js')
+const { startDarwinBox } = await import('../dist/sandbox-darwin.js')
+const { allowedProfileFiles, profileHome, generation } = await import('../dist/profiles.js')
+const { sanitizeGeminiAuth, importProfile } = await import('../dist/auth-import.js')
+const { status: authStatus } = await import('../dist/auth.js')
+const { GeminiMux } = await import('../dist/adapters/gemini-mux.js')
+const { Connection, prepareGeminiHostState } = await import('../dist/adapters/engines.js')
+const { snapshotSession, restoreSession, archivePath } = await import('../dist/sessions.js')
+const { layout, eligible } = await import('../dist/pool.js')
+const { collectCallerMeta } = await import('../dist/caller.js')
+
+const fixturePath = resolve('tests/fixtures/gemini-run-mcp')
+const codexFixturePath = resolve('tests/fixtures/codex')
+const sharedScope = { accountScope: 'shared', path: '' }
+
+function sha256(content) {
+  return createHash('sha256').update(content).digest('hex')
+}
+
+function makeTempDir(t, prefix = 'sub-') {
+  const d = realpathSync(mkdtempSync(join(root, prefix)))
+  t.after(() => rmSync(d, { recursive: true, force: true }))
+  return d
+}
+
+function makeIsolatedBin(t, prefix = 'iso-bin-') {
+  const d = makeTempDir(t, prefix)
+  const flockBin = existsSync('/usr/bin/flock')
+    ? '/usr/bin/flock'
+    : existsSync('/bin/flock')
+      ? '/bin/flock'
+      : undefined
+  if (flockBin) symlinkSync(flockBin, join(d, 'flock'))
+  return d
+}
+
+function makeGeminiEndpoint(overrides = {}) {
+  return endpoint.parse({
+    engine: 'gemini',
+    provider: 'gemini',
+    model: 'neon',
+    pool: 'neon',
+    effort: 'high',
+    enabled: true,
+    tier: 3,
+    caps: ['read', 'plan', 'reason'],
+    groups: ['gemini'],
+    quota: 'passive',
+    ...overrides,
+  })
+}
+
+function makeCodexEndpoint(overrides = {}) {
+  return endpoint.parse({
+    engine: 'codex',
+    provider: 'codex',
+    model: 'gpt-5.4-astra',
+    pool: 'astra',
+    effort: 'high',
+    enabled: true,
+    tier: 4,
+    caps: ['read', 'code', 'plan', 'reason', 'audit'],
+    groups: ['codex'],
+    quota: 'passive',
+    ...overrides,
+  })
+}
+
+function makeGeminiJob(repoDir, overrides = {}) {
+  const ep = overrides.endpoint ?? makeGeminiEndpoint()
+  const repo = overrides.repo ?? {
+    path: repoDir,
+    write: false,
+    network: true,
+    web: false,
+    warmMs: 30000,
+    cacheVerification: false,
+    sources: '*',
+    accountScope: 'shared',
+    toolDirs: [],
+    deps: [],
+    verify: [],
+    egressHosts: [],
+  }
+  const workspace = overrides.workspace ?? {
+    kind: 'reader',
+    path: repoDir,
+    identity: 'id-' + repoDir,
+    writer: false,
+  }
+  return {
+    attempt: overrides.attempt ?? 'att-gemini-1',
+    task: overrides.task ?? 'task-gemini-1',
+    run: overrides.run ?? 'run-gemini-1',
+    epoch: 1,
+    source: overrides.source ?? 'gemini/neon',
+    endpoint: ep,
+    repo,
+    workspace,
+    goal: overrides.goal ?? 'hello',
+    role: overrides.role ?? 'scout',
+    context: overrides.context,
+    timeout: overrides.timeout ?? 15000,
+    generation: overrides.generation ?? 'gen-1',
+    width: overrides.width ?? 4,
+    memoryMiB: overrides.memoryMiB ?? 256,
+    repoKey: overrides.repoKey ?? 'online',
+    session: overrides.session,
+    resumeFrom: overrides.resumeFrom,
+    expectedWriter: overrides.expectedWriter,
+  }
+}
+
+function withEnv(patch, fn) {
+  const prev = new Map()
+  for (const [k, v] of Object.entries(patch)) {
+    prev.set(k, process.env[k])
+    if (v === undefined) delete process.env[k]
+    else process.env[k] = v
+  }
+  const restore = () => {
+    for (const [k, v] of prev.entries()) {
+      if (v === undefined) delete process.env[k]
+      else process.env[k] = v
+    }
+  }
+  try {
+    const out = fn()
+    if (out && typeof out.then === 'function') {
+      return out.finally(restore)
+    }
+    restore()
+    return out
+  } catch (e) {
+    restore()
+    throw e
+  }
+}
+
+function spawnFixtureHost(t, dataDir, maxConcurrent = 4) {
+  const child = spawn(process.execPath, [fixturePath], {
+    env: {
+      ...process.env,
+      GEMINI_MCP_DATA_DIR: dataDir,
+      GEMINI_MCP_CONFIG: JSON.stringify({
+        maxConcurrent,
+        dataDir,
+        maxInlineOutputChars: 120,
+      }),
+    },
+    stdio: ['pipe', 'pipe', 'pipe'],
+  })
+  t.after(() => {
+    if (child.exitCode === null && child.signalCode === null) {
+      child.kill('SIGKILL')
+    }
+  })
+  return child
+}
+
+test('registry: classifyForEngine maps Gemini models and mode categories accurately', () => {
+  assert.deepEqual(classifyForEngine('gemini', 'carbon'), ['carbon', 4])
+  assert.deepEqual(classifyForEngine('gemini', 'carbon-high'), ['carbon', 4])
+  assert.deepEqual(classifyForEngine('gemini', 'MODE_CATEGORY_ULTRA'), ['carbon', 4])
+
+  assert.deepEqual(classifyForEngine('gemini', 'neon'), ['neon', 3])
+  assert.deepEqual(classifyForEngine('gemini', 'neon-high'), ['neon', 3])
+  assert.deepEqual(classifyForEngine('gemini', 'MODE_CATEGORY_PRO'), ['neon', 3])
+  assert.deepEqual(classifyForEngine('gemini', 'MODE_CATEGORY_THINKING'), ['neon', 3])
+
+  assert.deepEqual(classifyForEngine('gemini', 'helium'), ['helium', 2])
+  assert.deepEqual(classifyForEngine('gemini', 'helium-low'), ['helium', 2])
+  assert.deepEqual(classifyForEngine('gemini', 'MODE_CATEGORY_FAST'), ['helium', 2])
+
+  assert.deepEqual(classifyForEngine('gemini', 'auto'), ['gemini-auto', 1])
+  assert.deepEqual(classifyForEngine('gemini', 'MODE_CATEGORY_AUTO'), ['gemini-auto', 1])
+  assert.deepEqual(classifyForEngine('gemini', 'MODE_CATEGORY_FLASH_LITE'), ['gemini-auto', 1])
+
+  assert.deepEqual(classifyForEngine('gemini', 'mystery-model'), ['unclassified', 0])
+
+  assert.deepEqual(classifyForEngine('codex', 'gpt-5.4-astra'), ['astra', 4])
+  assert.deepEqual(classifyForEngine('agy', 'gemini-3.5-carbon-high'), ['carbon', 2])
+})
+
+test('registry: validate() rejects gemini with code cap or native quota', () => {
+  const base = initial()
+  base.sources['gemini/carbon'] = makeGeminiEndpoint({
+    model: 'carbon',
+    pool: 'carbon',
+    tier: 4,
+    caps: ['read', 'plan', 'reason', 'audit'],
+    quota: 'passive',
+  })
+  assert.doesNotThrow(() => validate(config.parse(base)))
+
+  const withManual = structuredClone(base)
+  withManual.sources['gemini/carbon'].quota = 'manual'
+  assert.doesNotThrow(() => validate(config.parse(withManual)))
+
+  const withCode = structuredClone(base)
+  withCode.sources['gemini/carbon'].caps = ['read', 'code', 'audit']
+  assert.throws(
+    () => validate(config.parse(withCode)),
+    /Gemini engine is read-only and cannot have "code" capability/,
+  )
+
+  const withNativeQuota = structuredClone(base)
+  withNativeQuota.sources['gemini/carbon'].quota = 'native'
+  assert.throws(
+    () => validate(config.parse(withNativeQuota)),
+    /OpenCode and Gemini quota use passive or manual snapshots/,
+  )
+})
+
+test('registry: Router.candidates() enforces read-only, role caps, and network across model, pools, overrides, profiles, and fallback chains', (t) => {
+  const onlineDir = makeTempDir(t, 'repo-online-')
+  const offlineDir = makeTempDir(t, 'repo-offline-')
+
+  const c = initial()
+  c.sources['gemini/carbon'] = makeGeminiEndpoint({
+    model: 'carbon',
+    pool: 'carbon',
+    tier: 4,
+    caps: ['read', 'plan', 'reason', 'audit'],
+  })
+  c.sources['gemini/neon'] = makeGeminiEndpoint({
+    model: 'neon',
+    pool: 'neon',
+    tier: 3,
+    caps: ['read', 'plan', 'reason'],
+  })
+  c.sources['gemini/helium'] = makeGeminiEndpoint({
+    model: 'helium',
+    pool: 'helium',
+    tier: 2,
+    caps: ['read'],
+  })
+  c.sources['codex/astra'] = makeCodexEndpoint()
+  c.roles.strict_auditor.chain = ['carbon', 'astra']
+  c.roles.core_coder.chain = ['carbon', 'astra']
+  c.roles.scout.chain = ['helium', 'neon', 'carbon', 'astra']
+  c.profiles = {
+    gem_only: {
+      strict_auditor: ['carbon'],
+      core_coder: ['carbon'],
+      scout: ['helium'],
+    },
+  }
+  c.repos.online = { path: onlineDir, write: true, network: true, sources: '*' }
+  c.repos.offline = { path: offlineDir, write: true, network: false, sources: '*' }
+  const cfg = validate(config.parse(c))
+  const router = new Router(cfg)
+
+  const runSpec = (overrides) =>
+    requests.run.parse({ key: 'k', repo: 'online', goal: 'inspect', ...overrides })
+
+  assert.deepEqual(router.candidates(runSpec({ model: 'gemini/carbon' }), 'strict_auditor', 0, 0), ['gemini/carbon'])
+  assert.deepEqual(router.candidates(runSpec({ model: 'carbon' }), 'strict_auditor', 0, 0), ['gemini/carbon'])
+  assert.deepEqual(router.candidates(runSpec({ overrides: { strict_auditor: ['carbon'] } }), 'strict_auditor', 0, 0), ['gemini/carbon'])
+  assert.deepEqual(router.candidates(runSpec({ profile: 'gem_only' }), 'strict_auditor', 0, 0), ['gemini/carbon'])
+  assert.deepEqual(router.candidates(runSpec({}), 'strict_auditor', 0, 0), ['gemini/carbon', 'codex/astra'])
+
+  assert.deepEqual(router.candidates(runSpec({ model: 'gemini/carbon', access: 'rw' }), 'strict_auditor', 0, 0), [])
+  assert.deepEqual(router.candidates(runSpec({ model: 'carbon', access: 'rw' }), 'strict_auditor', 0, 0), [])
+  assert.deepEqual(router.candidates(runSpec({ access: 'rw', overrides: { strict_auditor: ['carbon'] } }), 'strict_auditor', 0, 0), [])
+  assert.deepEqual(router.candidates(runSpec({ access: 'rw', profile: 'gem_only' }), 'strict_auditor', 0, 0), [])
+  assert.deepEqual(router.candidates(runSpec({ access: 'rw' }), 'strict_auditor', 0, 0), ['codex/astra'])
+
+  assert.deepEqual(router.candidates(runSpec({ model: 'gemini/carbon' }), 'core_coder', 0, 0), [])
+  assert.deepEqual(router.candidates(runSpec({ model: 'carbon' }), 'core_coder', 0, 0), [])
+  assert.deepEqual(router.candidates(runSpec({ overrides: { core_coder: ['carbon'] } }), 'core_coder', 0, 0), [])
+  assert.deepEqual(router.candidates(runSpec({ profile: 'gem_only' }), 'core_coder', 0, 0), [])
+  assert.deepEqual(router.candidates(runSpec({}), 'core_coder', 0, 0), ['codex/astra'])
+
+  assert.deepEqual(router.candidates(runSpec({ repo: 'offline', model: 'gemini/carbon' }), 'strict_auditor', 0, 0), [])
+  assert.deepEqual(router.candidates(runSpec({ repo: 'offline', model: 'carbon' }), 'strict_auditor', 0, 0), [])
+  assert.deepEqual(router.candidates(runSpec({ repo: 'offline', overrides: { strict_auditor: ['carbon'] } }), 'strict_auditor', 0, 0), [])
+  assert.deepEqual(router.candidates(runSpec({ repo: 'offline', profile: 'gem_only' }), 'strict_auditor', 0, 0), [])
+  assert.deepEqual(router.candidates(runSpec({ repo: 'offline' }), 'strict_auditor', 0, 0), ['codex/astra'])
+
+  assert.match(explainIncompatibility(cfg, runSpec({ model: 'gemini/carbon', access: 'rw' }), 'strict_auditor', 'gemini/carbon', 'rw') ?? '', /read-only.*access="rw"/)
+  assert.match(explainIncompatibility(cfg, runSpec({ model: 'gemini/carbon', access: 'ro' }), 'core_coder', 'gemini/carbon', 'ro') ?? '', /incompatible with role "core_coder".*code/)
+  assert.match(explainIncompatibility(cfg, runSpec({ repo: 'offline', model: 'gemini/carbon', access: 'ro' }), 'strict_auditor', 'gemini/carbon', 'ro') ?? '', /requires network access.*omen repo offline --network/)
+  assert.equal(explainIncompatibility(cfg, runSpec({ model: 'gemini/carbon', access: 'ro' }), 'strict_auditor', 'gemini/carbon', 'ro'), undefined)
+})
+
+test('registry: discover() handles missing auth.json, expired auth, empty models, and populated models without fabricating entries', async (t) => {
+  const emptyBin = makeIsolatedBin(t, 'empty-bin-')
+  const fakeHome = makeTempDir(t, 'disc-home-')
+  const missingCodexHome = join(root, 'no-codex-home')
+
+  const missingDir = join(root, 'gem-disc-missing')
+  mkdirSync(missingDir, { recursive: true })
+  const resMissing = await withEnv(
+    { HOME: fakeHome, PATH: emptyBin, CODEX_HOME: missingCodexHome, GEMINI_MCP_DATA_DIR: missingDir },
+    () => discover(),
+  )
+  assert.deepEqual(Object.keys(resMissing.sources).filter((k) => k.startsWith('gemini/')), [])
+  assert.ok(resMissing.warnings.some((w) => /gemini discovery unavailable:.*not found/.test(w)))
+
+  const expiredDir = makeTempDir(t, 'gem-disc-expired-')
+  writeFileSync(
+    join(expiredDir, 'auth.json'),
+    JSON.stringify({
+      authStatus: 'expired',
+      cookie: 'sid=abc',
+      email: 'u@example.com',
+      models: [{ id: 'm1', displayName: 'Ultra', modeCategory: 'MODE_CATEGORY_ULTRA' }],
+    }),
+  )
+  const resExpired = await withEnv(
+    { HOME: fakeHome, PATH: emptyBin, CODEX_HOME: missingCodexHome, GEMINI_MCP_DATA_DIR: expiredDir },
+    () => discover(),
+  )
+  assert.deepEqual(Object.keys(resExpired.sources).filter((k) => k.startsWith('gemini/')), [])
+  assert.ok(resExpired.warnings.some((w) => /authStatus is "expired"/.test(w)))
+
+  const emptyModelsDir = makeTempDir(t, 'gem-disc-empty-models-')
+  writeFileSync(
+    join(emptyModelsDir, 'auth.json'),
+    JSON.stringify({ authStatus: 'ok', cookie: 'sid=abc', email: 'u@example.com', models: [] }),
+  )
+  const resEmpty = await withEnv(
+    { HOME: fakeHome, PATH: emptyBin, CODEX_HOME: missingCodexHome, GEMINI_MCP_DATA_DIR: emptyModelsDir },
+    () => discover(),
+  )
+  assert.deepEqual(Object.keys(resEmpty.sources).filter((k) => k.startsWith('gemini/')), [])
+  assert.ok(resEmpty.warnings.some((w) => /empty models\[\]/.test(w)))
+
+  const populatedDir = makeTempDir(t, 'gem-disc-populated-')
+  writeFileSync(
+    join(populatedDir, 'auth.json'),
+    JSON.stringify({
+      authStatus: 'ok',
+      cookie: 'sid=abc',
+      email: 'u@example.com',
+      models: [
+        { id: 'ultra-1', displayName: 'Carbon Ultra', modeCategory: 'MODE_CATEGORY_ULTRA' },
+        { id: 'pro-1', displayName: 'Neon Pro', modeCategory: 'MODE_CATEGORY_PRO' },
+        { id: 'fast-1', displayName: 'Helium Fast', modeCategory: 'MODE_CATEGORY_FAST' },
+        { id: 'custom-experimental', displayName: 'Custom Experimental', modeCategory: 'UNKNOWN' },
+      ],
+    }),
+  )
+  const resPop = await withEnv(
+    { HOME: fakeHome, PATH: emptyBin, CODEX_HOME: missingCodexHome, GEMINI_MCP_DATA_DIR: populatedDir },
+    () => discover(),
+  )
+  assert.deepEqual(
+    Object.keys(resPop.sources).filter((k) => k.startsWith('gemini/')).sort(),
+    ['gemini/carbon', 'gemini/custom-experimental', 'gemini/helium', 'gemini/neon'],
+  )
+  assert.equal('gemini/auto' in resPop.sources, false)
+
+  const carbon = resPop.sources['gemini/carbon']
+  assert.equal(carbon.tier, 4)
+  assert.equal(carbon.pool, 'carbon')
+  assert.equal(carbon.enabled, true)
+  assert.equal(carbon.quota, 'passive')
+  assert.equal(carbon.effort, 'high')
+  assert.deepEqual([...carbon.caps].sort(), ['audit', 'plan', 'read', 'reason'])
+  assert.equal(carbon.caps.includes('code'), false)
+
+  const neon = resPop.sources['gemini/neon']
+  assert.equal(neon.tier, 3)
+  assert.equal(neon.pool, 'neon')
+  assert.equal(neon.enabled, true)
+  assert.deepEqual([...neon.caps].sort(), ['plan', 'read', 'reason'])
+  assert.equal(neon.caps.includes('code'), false)
+
+  const helium = resPop.sources['gemini/helium']
+  assert.equal(helium.tier, 2)
+  assert.equal(helium.pool, 'helium')
+  assert.equal(helium.enabled, false)
+  assert.deepEqual(helium.caps, ['read'])
+
+  const unknown = resPop.sources['gemini/custom-experimental']
+  assert.equal(unknown.tier, 0)
+  assert.equal(unknown.pool, 'unclassified')
+  assert.equal(unknown.enabled, false)
+})
+
+test('egress-proxy & fingerprints: Gemini allows ONLY GEMINI_EGRESS_HOSTS + endpoint.egressHosts (never repo.egressHosts) and authorized() fails closed on writer/offline', (t) => {
+  const repoDir = makeTempDir(t, 'egress-repo-')
+  const repo = {
+    path: repoDir,
+    write: true,
+    network: true,
+    web: false,
+    warmMs: 30000,
+    cacheVerification: false,
+    sources: '*',
+    accountScope: 'shared',
+    toolDirs: [],
+    deps: [],
+    verify: [],
+    egressHosts: ['registry.npmjs.org', 'api.github.com'],
+  }
+  const ep = makeGeminiEndpoint({ egressHosts: ['custom-gemini.example.com'] })
+
+  const spec = inspectProviderEgress(repo, ep)
+  for (const host of GEMINI_EGRESS_HOSTS) {
+    assert.equal(allowHost(spec, host, 443), true, `expected ${host}:443 allowed`)
+    assert.equal(allowHost(spec, host, 80), false, `expected ${host}:80 denied`)
+  }
+  assert.equal(allowHost(spec, 'custom-gemini.example.com', 443), true)
+  assert.equal(allowHost(spec, 'registry.npmjs.org', 443), false)
+  assert.equal(allowHost(spec, 'api.github.com', 443), false)
+  assert.equal(allowHost(spec, 'api.openai.com', 443), false)
+  assert.equal(allowHost(spec, 'evil.google.com', 443), false)
+  assert.equal(allowHost(spec, 'example.com', 443), false)
+  assert.equal(allowHost(spec, '127.0.0.1', 443), false)
+
+  const fpA = securityFingerprint(repo, ep, false)
+  assert.equal(fpA, securityFingerprint({ ...repo, egressHosts: ['other.example.org'] }, ep, false))
+  assert.notEqual(fpA, securityFingerprint(repo, { ...ep, egressHosts: ['other-gemini.example.com'] }, false))
+
+  const c = initial()
+  c.sources['gemini/neon'] = ep
+  c.repos.online = repo
+  c.repos.offline = { ...repo, network: false }
+  const cfg = validate(config.parse(c))
+
+  const validJob = makeGeminiJob(repoDir, {
+    repo,
+    endpoint: ep,
+    repoKey: 'online',
+    workspace: { kind: 'reader', path: repoDir, identity: 'id', writer: false },
+  })
+  assert.equal(authorized(cfg, validJob), true)
+  assert.equal(
+    authorized(cfg, {
+      ...validJob,
+      workspace: { kind: 'copy', path: repoDir, identity: 'id', writer: true, origin: repoDir, originIdentity: 'o', baseline: 'b' },
+    }),
+    false,
+  )
+  assert.equal(authorized(cfg, { ...validJob, repo: { ...repo, network: false }, repoKey: 'offline' }), false)
+  const revokedCfg = structuredClone(cfg)
+  revokedCfg.repos.online.network = false
+  assert.equal(authorized(revokedCfg, validJob), false)
+})
+
+test('sandbox & sandbox-darwin: binary naming, global proxy detection, Node 24+ resolution, bwrap mounts, inspectGeminiRuntime, and fail-closed guards', async (t) => {
+  assert.equal(engineBinaryName('gemini'), 'gemini-run-mcp')
+  assert.equal(engineBinaryName('codex'), 'codex')
+  assert.equal(engineBinaryName('opencode'), 'opencode')
+  assert.equal(engineBinaryName('agy'), 'agy')
+
+  const binDir = makeTempDir(t, 'sandbox-bin-')
+  const fakeNode24 = join(binDir, 'node24-fake')
+  const fakeNode22 = join(binDir, 'node22-fake')
+  writeFileSync(fakeNode24, '#!/bin/sh\nexit 0\n', { mode: 0o755 })
+  writeFileSync(fakeNode22, '#!/bin/sh\nexit 1\n', { mode: 0o755 })
+
+  assert.equal(nodeSupportsGlobalProxy(fakeNode24), true)
+  assert.equal(nodeSupportsGlobalProxy(fakeNode22), false)
+  assert.equal(nodeSupportsGlobalProxy(join(binDir, 'does-not-exist')), false)
+  const currentHasGlobalProxy = typeof http.setGlobalProxyFromEnv === 'function'
+  assert.equal(nodeSupportsGlobalProxy(process.execPath), currentHasGlobalProxy)
+
+  const strictPkgDir = makeTempDir(t, 'gemini-strict-pkg-')
+  const strictEntry = join(strictPkgDir, 'gemini-run-mcp')
+  writeFileSync(strictEntry, '#!/usr/bin/env node\nconsole.log("ok")\n', { mode: 0o755 })
+  writeFileSync(
+    join(strictPkgDir, 'transport.mjs'),
+    "import { setGlobalProxyFromEnv } from 'node:http'\nexport const ready = Boolean(setGlobalProxyFromEnv)\n",
+  )
+
+  assert.equal(packageRequiresGlobalProxy(strictEntry), true)
+  assert.equal(packageRequiresGlobalProxy(fixturePath), false)
+
+  const lightBinDir = makeTempDir(t, 'light-bin-')
+  symlinkSync(fixturePath, join(lightBinDir, 'gemini-run-mcp'))
+  symlinkSync(codexFixturePath, join(lightBinDir, 'codex'))
+  symlinkSync(codexFixturePath, join(lightBinDir, 'opencode'))
+  symlinkSync(codexFixturePath, join(lightBinDir, 'agy'))
+
+  withEnv({ PATH: lightBinDir, OMEN_GEMINI_NODE: undefined }, () => {
+    assert.equal(resolveGeminiNode(fixturePath), realpathSync(process.execPath))
+    const runtime = inspectGeminiRuntime()
+    assert.equal(runtime.available, true)
+    assert.equal(runtime.binary, realpathSync(fixturePath))
+    assert.equal(runtime.node, realpathSync(process.execPath))
+    assert.equal(runtime.requiresGlobalProxy, false)
+
+    for (const eng of ['codex', 'opencode', 'agy']) {
+      const spec = resolveEngineLaunch(eng)
+      assert.equal(spec.engine, eng)
+      assert.equal(spec.entryPath, realpathSync(codexFixturePath))
+      assert.equal(spec.runtimeNode, undefined)
+    }
+  })
+
+  const strictBinDir = makeTempDir(t, 'strict-bin-')
+  symlinkSync(strictEntry, join(strictBinDir, 'gemini-run-mcp'))
+  symlinkSync(fakeNode22, join(strictBinDir, 'node'))
+
+  withEnv({ PATH: strictBinDir, OMEN_GEMINI_NODE: undefined }, () => {
+    if (!currentHasGlobalProxy) {
+      assert.throws(() => resolveGeminiNode(strictEntry), /setGlobalProxyFromEnv.*OMEN_GEMINI_NODE/)
+      const runtime = inspectGeminiRuntime()
+      assert.equal(runtime.available, false)
+      assert.equal(runtime.binary, realpathSync(strictEntry))
+      assert.equal(runtime.requiresGlobalProxy, true)
+      assert.match(runtime.reason ?? '', /setGlobalProxyFromEnv/)
+    }
+  })
+
+  withEnv({ PATH: strictBinDir, OMEN_GEMINI_NODE: fakeNode24 }, () => {
+    assert.equal(resolveGeminiNode(strictEntry), realpathSync(fakeNode24))
+    const runtime = inspectGeminiRuntime()
+    assert.equal(runtime.available, true)
+    assert.equal(runtime.binary, realpathSync(strictEntry))
+    assert.equal(runtime.node, realpathSync(fakeNode24))
+    assert.equal(runtime.requiresGlobalProxy, true)
+  })
+
+  const emptyBin = makeTempDir(t, 'missing-gem-bin-')
+  withEnv({ PATH: emptyBin, OMEN_GEMINI_NODE: undefined }, () => {
+    const runtime = inspectGeminiRuntime()
+    assert.equal(runtime.available, false)
+    assert.match(runtime.reason ?? '', /Engine missing: gemini-run-mcp/)
+  })
+
+  const repoDir = makeTempDir(t, 'sandbox-repo-')
+  writeFileSync(join(repoDir, 'index.ts'), 'export const ok = true\n')
+
+  await withEnv({ PATH: lightBinDir, OMEN_GEMINI_NODE: undefined }, async () => {
+    const job = makeGeminiJob(repoDir, { attempt: 'sandbox-gem-1' })
+    privateDir(dir(job.attempt))
+    const fakeSock = join(root, 'egress-test.sock')
+    const argv = sandbox(job, false, undefined, { egressSocket: fakeSock, localPorts: [] })
+
+    assert.ok(argv.includes('--unshare-all'))
+    assert.ok(argv.includes('--clearenv'))
+    assert.ok(argv.includes('/opt/gemini-run-mcp'))
+    assert.ok(argv.includes('/opt/omen-bin/gemini-node'))
+    assert.ok(argv.includes('/run/omen/egress.sock'))
+    assert.equal(argv.at(-1), '/opt/omen/engine.js')
+
+    const roBindIdx = argv.indexOf('/opt/gemini-run-mcp')
+    assert.equal(argv[roBindIdx - 2], '--ro-bind')
+    assert.equal(argv[roBindIdx - 1], dirname(realpathSync(fixturePath)))
+
+    const nodeBindIdx = argv.indexOf('/opt/omen-bin/gemini-node')
+    assert.equal(argv[nodeBindIdx - 2], '--ro-bind')
+    assert.equal(argv[nodeBindIdx - 1], realpathSync(process.execPath))
+
+    const sockIdx = argv.indexOf('/run/omen/egress.sock')
+    assert.equal(argv[sockIdx - 2], '--bind')
+    assert.equal(argv[sockIdx - 1], fakeSock)
+
+    assert.throws(
+      () => sandbox({ ...job, workspace: { kind: 'copy', path: repoDir, identity: 'w', writer: true } }),
+      /Gemini engine is read-only and requires network authorization/,
+    )
+    assert.throws(
+      () => sandbox({ ...job, repo: { ...job.repo, network: false } }),
+      /Gemini engine is read-only and requires network authorization/,
+    )
+    await assert.rejects(
+      () =>
+        startDarwinBox(
+          { ...job, workspace: { kind: 'copy', path: repoDir, identity: 'w', writer: true } },
+          false,
+          new AbortController().signal,
+        ),
+      /Gemini engine is read-only and requires network authorization/,
+    )
+    await assert.rejects(
+      () =>
+        startDarwinBox(
+          { ...job, repo: { ...job.repo, network: false } },
+          false,
+          new AbortController().signal,
+        ),
+      /Gemini engine is read-only and requires network authorization/,
+    )
+
+    for (const eng of ['codex', 'opencode', 'agy']) {
+      const otherJob = { ...job, attempt: 'sandbox-other-' + eng, endpoint: makeCodexEndpoint({ engine: eng }) }
+      privateDir(dir(otherJob.attempt))
+      const otherArgv = sandbox(otherJob)
+      assert.ok(otherArgv.includes('/opt/engine'))
+      assert.ok(!otherArgv.includes('/opt/gemini-run-mcp'))
+      assert.ok(!otherArgv.includes('/opt/omen-bin/gemini-node'))
+    }
+  })
+})
+
+test('profiles, auth-import, and auth: strict allowlist, sanitizeGeminiAuth, multi-source import isolation, and offline status without cookie leaks', async (t) => {
+  assert.deepEqual(allowedProfileFiles('gemini'), ['.local/state/gemini-run-mcp/auth.json'])
+
+  const rawValid =
+    '{"authStatus":"ok","cookie":"__Secure-1PSID=secret-cookie-value","email":"dev@example.com","authuser":"0","extraSecret":"MUST_BE_STRIPPED","cdpProfile":"/tmp/cdp","__proto__":{"polluted":true},"constructor":{"bad":1},"models":[{"id":"ultra","displayName":"Ultra","modeCategory":"MODE_CATEGORY_ULTRA","__proto__":{"x":1}}]}'
+  const sanitizedBuf = sanitizeGeminiAuth(Buffer.from(rawValid, 'utf8'), 'auth.json')
+  const sanitized = JSON.parse(sanitizedBuf.toString('utf8'))
+  assert.equal(sanitized.authStatus, 'ok')
+  assert.equal(sanitized.cookie, '__Secure-1PSID=secret-cookie-value')
+  assert.equal(sanitized.email, 'dev@example.com')
+  assert.equal('extraSecret' in sanitized, false)
+  assert.equal('cdpProfile' in sanitized, false)
+  assert.equal(Object.hasOwn(sanitized, '__proto__'), false)
+  assert.equal(Object.hasOwn(sanitized, 'constructor'), false)
+  assert.equal(({}).polluted, undefined)
+  assert.equal(sanitized.models.length, 1)
+  assert.equal(sanitized.models[0].id, 'ultra')
+  assert.equal(Object.hasOwn(sanitized.models[0], '__proto__'), false)
+
+  assert.throws(
+    () => sanitizeGeminiAuth(Buffer.from(JSON.stringify({ authStatus: 'expired', cookie: 'sid=1', email: 'a@b.com' })), 'auth.json'),
+    /not authenticated/,
+  )
+  assert.throws(
+    () => sanitizeGeminiAuth(Buffer.from(JSON.stringify({ authStatus: 'ok', cookie: '   ', email: 'a@b.com' })), 'auth.json'),
+    /missing non-empty cookie/,
+  )
+  assert.throws(
+    () => sanitizeGeminiAuth(Buffer.from(JSON.stringify({ authStatus: 'ok', cookie: 'sid=1' })), 'auth.json'),
+    /missing account identity/,
+  )
+  assert.throws(() => sanitizeGeminiAuth(Buffer.from('{broken json'), 'auth.json'), /Malformed JSON/)
+  assert.throws(
+    () => sanitizeGeminiAuth(Buffer.from(JSON.stringify({ authStatus: 'ok', cookie: 'sid=1', email: 'a@b.com', models: 'nope' })), 'auth.json'),
+    /models must be an array/,
+  )
+
+  const writeGeminiSource = (dirPath, cookieVal) => {
+    mkdirSync(join(dirPath, 'cdp-profile'), { recursive: true })
+    mkdirSync(join(dirPath, 'sessions'), { recursive: true })
+    mkdirSync(join(dirPath, 'outputs'), { recursive: true })
+    writeFileSync(join(dirPath, 'cdp-profile', 'Cookies'), 'CHROME_CDP_SECRET')
+    writeFileSync(join(dirPath, 'sessions', 'g_0123456789abcdef.json'), '{"sessionId":"g_0123456789abcdef"}')
+    writeFileSync(join(dirPath, 'outputs', 'run_1.md'), 'PRIVATE_OUTPUT')
+    writeFileSync(
+      join(dirPath, 'auth.json'),
+      JSON.stringify({
+        authStatus: 'ok',
+        cookie: cookieVal,
+        email: 'dev@example.com',
+        extraField: 'should-be-stripped',
+        models: [{ id: 'neon', displayName: 'Neon', modeCategory: 'MODE_CATEGORY_PRO' }],
+      }),
+    )
+  }
+
+  const fakeHome = makeTempDir(t, 'gem-import-home-')
+  const envDataDir = makeTempDir(t, 'gem-src-env-')
+  writeGeminiSource(envDataDir, 'cookie-from-data-dir')
+  const envId = { engine: 'gemini', account: 'imp-data-dir' }
+  const genBefore = generation(sharedScope, envId)
+  const resEnv = await withEnv({ HOME: fakeHome, GEMINI_MCP_DATA_DIR: envDataDir }, () =>
+    importProfile(sharedScope, envId),
+  )
+  assert.notEqual(generation(sharedScope, envId), genBefore)
+  assert.deepEqual(resEnv.importedFiles, ['.local/state/gemini-run-mcp/auth.json'])
+  const destEnv = profileHome(sharedScope, envId)
+  const envAuthPath = join(destEnv, '.local/state/gemini-run-mcp/auth.json')
+  assert.equal(lstatSync(envAuthPath).mode & 0o777, 0o600)
+  const importedEnvJson = JSON.parse(readFileSync(envAuthPath, 'utf8'))
+  assert.equal(importedEnvJson.cookie, 'cookie-from-data-dir')
+  assert.equal('extraField' in importedEnvJson, false)
+  assert.equal(existsSync(join(destEnv, '.local/state/gemini-run-mcp/cdp-profile')), false)
+  assert.equal(existsSync(join(destEnv, '.local/state/gemini-run-mcp/sessions')), false)
+  assert.equal(existsSync(join(destEnv, '.local/state/gemini-run-mcp/outputs')), false)
+
+  const xdgStateDir = makeTempDir(t, 'gem-src-xdg-')
+  const xdgGemDir = join(xdgStateDir, 'gemini-run-mcp')
+  writeGeminiSource(xdgGemDir, 'cookie-from-xdg')
+  const xdgId = { engine: 'gemini', account: 'imp-xdg' }
+  const resXdg = await withEnv(
+    { HOME: fakeHome, GEMINI_MCP_DATA_DIR: undefined, XDG_STATE_HOME: xdgStateDir },
+    () => importProfile(sharedScope, xdgId),
+  )
+  assert.deepEqual(resXdg.importedFiles, ['.local/state/gemini-run-mcp/auth.json'])
+  const destXdg = profileHome(sharedScope, xdgId)
+  assert.equal(JSON.parse(readFileSync(join(destXdg, '.local/state/gemini-run-mcp/auth.json'), 'utf8')).cookie, 'cookie-from-xdg')
+  assert.equal(existsSync(join(destXdg, '.local/state/gemini-run-mcp/cdp-profile')), false)
+  assert.equal(existsSync(join(destXdg, '.local/state/gemini-run-mcp/sessions')), false)
+  assert.equal(existsSync(join(destXdg, '.local/state/gemini-run-mcp/outputs')), false)
+
+  const fromHome = makeTempDir(t, 'gem-src-from-')
+  const fromGemDir = join(fromHome, '.local/state/gemini-run-mcp')
+  writeGeminiSource(fromGemDir, 'cookie-from-explicit-flag')
+  const fromId = { engine: 'gemini', account: 'imp-from' }
+  const resFrom = await importProfile(sharedScope, fromId, { from: fromHome })
+  assert.deepEqual(resFrom.importedFiles, ['.local/state/gemini-run-mcp/auth.json'])
+  const destFrom = profileHome(sharedScope, fromId)
+  assert.equal(JSON.parse(readFileSync(join(destFrom, '.local/state/gemini-run-mcp/auth.json'), 'utf8')).cookie, 'cookie-from-explicit-flag')
+  assert.equal(existsSync(join(destFrom, '.local/state/gemini-run-mcp/cdp-profile')), false)
+  assert.equal(existsSync(join(destFrom, '.local/state/gemini-run-mcp/sessions')), false)
+  assert.equal(existsSync(join(destFrom, '.local/state/gemini-run-mcp/outputs')), false)
+
+  const emptyBin = makeIsolatedBin(t, 'auth-empty-bin-')
+  const gemBin = makeIsolatedBin(t, 'auth-gem-bin-')
+  writeFileSync(join(gemBin, 'gemini-run-mcp'), '#!/bin/sh\necho MUST_NOT_RUN >&2\nexit 99\n', { mode: 0o600 })
+
+  const stMissing = await withEnv({ PATH: emptyBin }, () => authStatus(sharedScope, fromId))
+  assert.equal(stMissing.state, 'missing')
+
+  const freshId = { engine: 'gemini', account: 'status-fresh' }
+  const stSignedOut = await withEnv({ PATH: gemBin }, () => authStatus(sharedScope, freshId))
+  assert.equal(stSignedOut.state, 'signed_out')
+
+  const stSignedIn = await withEnv({ PATH: gemBin }, () => authStatus(sharedScope, fromId, undefined, { offline: true }))
+  assert.equal(stSignedIn.state, 'signed_in')
+  assert.equal(JSON.stringify(stSignedIn).includes('cookie-from-explicit-flag'), false)
+
+  const expiredId = { engine: 'gemini', account: 'status-expired' }
+  const expiredHome = profileHome(sharedScope, expiredId)
+  mkdirSync(join(expiredHome, '.local/state/gemini-run-mcp'), { recursive: true, mode: 0o700 })
+  writeFileSync(
+    join(expiredHome, '.local/state/gemini-run-mcp/auth.json'),
+    JSON.stringify({ authStatus: 'expired', cookie: 'secret-expired', email: 'dev@example.com' }),
+    { mode: 0o600 },
+  )
+  const stExpired = await withEnv({ PATH: gemBin }, () => authStatus(sharedScope, expiredId))
+  assert.equal(stExpired.state, 'signed_out')
+  assert.equal(JSON.stringify(stExpired).includes('secret-expired'), false)
+})
+
+test('gemini-mux: 4-lane concurrent multiplexing with confirmed and unconfirmed single-lane cancellation leaving sibling lanes unaffected', async (t) => {
+  const workDir = makeTempDir(t, 'mux-work-')
+  const dataDir = makeTempDir(t, 'mux-data-')
+  const child = spawnFixtureHost(t, dataDir, 4)
+  const mux = new GeminiMux(child, workDir, dataDir)
+
+  let resolveRouted1, resolveRouted2
+  const routed1 = new Promise((r) => (resolveRouted1 = r))
+  const routed2 = new Promise((r) => (resolveRouted2 = r))
+
+  const events = [[], [], [], []]
+  const p0 = mux.run(makeGeminiJob(workDir, { attempt: 'lane-0', goal: '[SLOW_MS:200] sibling zero' }), (ev) => events[0].push(ev))
+  const p1 = mux.run(
+    makeGeminiJob(workDir, { attempt: 'lane-1', goal: '[SLOW_MS:5000] cancel confirmed' }),
+    (ev) => {
+      events[1].push(ev)
+      if (ev.type === 'gemini.routed') resolveRouted1()
+    },
+  )
+  const p2 = mux.run(
+    makeGeminiJob(workDir, { attempt: 'lane-2', goal: '[CANCEL_UNCONFIRMED] [SLOW_MS:5000] cancel unconfirmed' }),
+    (ev) => {
+      events[2].push(ev)
+      if (ev.type === 'gemini.routed') resolveRouted2()
+    },
+  )
+  const p3 = mux.run(makeGeminiJob(workDir, { attempt: 'lane-3', goal: '[SLOW_MS:200] sibling three' }), (ev) => events[3].push(ev))
+
+  await Promise.all([routed1, routed2])
+  mux.cancel('lane-1')
+  mux.cancel('lane-2')
+
+  const [r0, r1, r2, r3] = await Promise.all([p0, p1, p2, p3])
+  assert.equal(r0.fault, undefined)
+  assert.equal(r0.answer, 'done neon high')
+  assert.equal(r3.fault, undefined)
+  assert.equal(r3.answer, 'done neon high')
+  assert.equal(r1.fault, 'task')
+  assert.equal(r1.uncertain, false)
+  assert.equal(r2.fault, 'task')
+  assert.equal(r2.uncertain, true)
+  const routedIds = events.map((list) => list.find((e) => e.type === 'gemini.routed')?.sessionId)
+  assert.equal(new Set(routedIds).size, 4)
+
+  child.stdin.end()
+})
+
+test('gemini-mux: pre-submission cancel, context error, and post-submission crash semantics', async (t) => {
+  const workDir = makeTempDir(t, 'mux-crash-work-')
+  const dataDir = makeTempDir(t, 'mux-crash-data-')
+  const child = spawnFixtureHost(t, dataDir, 4)
+  const mux = new GeminiMux(child, workDir, dataDir)
+
+  const preAbort = new AbortController()
+  preAbort.abort()
+  let preStarted = false
+  const resPreCancel = await mux.run(
+    makeGeminiJob(workDir, { attempt: 'pre-cancel', goal: 'never runs' }),
+    () => {},
+    () => { preStarted = true },
+    preAbort.signal,
+  )
+  assert.equal(preStarted, false)
+  assert.equal(resPreCancel.prepareFailed, true)
+  assert.equal(resPreCancel.fault, 'prepare')
+
+  let ctxStarted = false
+  const resCtxErr = await mux.run(
+    makeGeminiJob(workDir, { attempt: 'ctx-err', goal: 'bad context', context: { files: ['../outside.txt'], includeWriterDiff: false } }),
+    () => {},
+    () => { ctxStarted = true },
+  )
+  assert.equal(ctxStarted, false)
+  assert.equal(resCtxErr.prepareFailed, true)
+  assert.equal(resCtxErr.fault, 'prepare')
+  assert.match(resCtxErr.reason ?? '', /PATH_TRAVERSAL/)
+
+  let crashStarted = false
+  let fatalMsg = ''
+  const crashChild = spawnFixtureHost(t, dataDir, 2)
+  const crashMux = new GeminiMux(crashChild, workDir, dataDir, (s) => { fatalMsg = s })
+  const resCrash = await crashMux.run(
+    makeGeminiJob(workDir, { attempt: 'crash-after', goal: '[CRASH_AFTER_SUBMIT] boom' }),
+    () => {},
+    () => { crashStarted = true },
+  )
+  assert.equal(crashStarted, true)
+  assert.equal(resCrash.fault, 'host_lost')
+  assert.equal(resCrash.uncertain, true)
+  assert.equal(Boolean(resCrash.prepareFailed), false)
+  assert.match(fatalMsg, /closed/i)
+
+  child.stdin.end()
+})
+
+test('gemini-mux: long CJK + Emoji [TRUNCATED:15000] recovery, [BAD_OUTPUT_PATH] rejection, and complete fault mapping', async (t) => {
+  const workDir = makeTempDir(t, 'mux-faults-work-')
+  const dataDir = makeTempDir(t, 'mux-faults-data-')
+  const child = spawnFixtureHost(t, dataDir, 4)
+  const mux = new GeminiMux(child, workDir, dataDir)
+
+  const trunc = await mux.run(makeGeminiJob(workDir, { attempt: 'trunc-15000', goal: '[TRUNCATED:15000]' }), () => {})
+  assert.equal(trunc.fault, undefined)
+  assert.equal(trunc.answer.length, 15000)
+  assert.ok(trunc.answer.includes('测试中文输出🚀✨Gemini输出内容'))
+  assert.equal(trunc.contextEvidence?.truncated, false)
+
+  const badPath = await mux.run(makeGeminiJob(workDir, { attempt: 'bad-output', goal: '[BAD_OUTPUT_PATH]' }), () => {})
+  assert.equal(badPath.fault, 'task')
+  assert.equal(badPath.answer, '')
+  assert.match(badPath.reason ?? '', /unreadable|ESCAPE/)
+
+  assert.equal((await mux.run(makeGeminiJob(workDir, { attempt: 'f-auth', goal: '[AUTH_EXPIRED]' }), () => {})).fault, 'auth')
+  const needsInput = await mux.run(makeGeminiJob(workDir, { attempt: 'f-input', goal: '[NEEDS_INPUT]' }), () => {})
+  assert.equal(needsInput.fault, 'input')
+  assert.match(needsInput.webUrl ?? '', /^https:\/\/gemini\.google\.com\/app\//)
+
+  const capFull = await mux.run(makeGeminiJob(workDir, { attempt: 'f-cap', goal: '[CAPACITY_FULL]' }), () => {})
+  assert.equal(capFull.fault, 'transport')
+  assert.equal(capFull.localBackpressure, true)
+  assert.equal(capFull.uncertain, false)
+
+  const sessBusy = await mux.run(makeGeminiJob(workDir, { attempt: 'f-busy', goal: '[SESSION_BUSY]' }), () => {})
+  assert.equal(sessBusy.fault, 'transport')
+  assert.equal(sessBusy.localBackpressure, true)
+  assert.equal(sessBusy.uncertain, false)
+
+  assert.equal((await mux.run(makeGeminiJob(workDir, { attempt: 'f-429', goal: '[RATE_LIMIT]' }), () => {})).fault, 'limit')
+  assert.equal((await mux.run(makeGeminiJob(workDir, { attempt: 'f-503', goal: '[OVERLOAD]' }), () => {})).fault, 'overload')
+  assert.equal((await mux.run(makeGeminiJob(workDir, { attempt: 'f-empty', goal: '[EMPTY]' }), () => {})).fault, 'task')
+
+  const downgraded = await mux.run(makeGeminiJob(workDir, { attempt: 'f-down', goal: '[DOWNGRADED]' }), () => {})
+  assert.equal(downgraded.fault, undefined)
+  assert.equal(downgraded.actual?.downgraded, true)
+  assert.equal(downgraded.actual?.thinkingLevel, 'low')
+
+  child.stdin.end()
+})
+
+test('engines.ts Connection & gemini-mux: [ECHO_ARGS] passes explicit context.files + gitDiff into contextEvidence, enforces anti-fake-review guard, and reuses warm host', async (t) => {
+  const repoDir = makeTempDir(t, 'conn-repo-')
+  execFileSync('git', ['init', '-q'], { cwd: repoDir })
+  execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repoDir })
+  execFileSync('git', ['config', 'user.name', 'Tester'], { cwd: repoDir })
+  mkdirSync(join(repoDir, 'src'), { recursive: true })
+  writeFileSync(join(repoDir, 'src/app.ts'), 'export const v = 1\n', 'utf8')
+  execFileSync('git', ['add', 'src/app.ts'], { cwd: repoDir })
+  execFileSync('git', ['commit', '-q', '-m', 'init'], { cwd: repoDir })
+  const modifiedContent = 'export const v = 2\n'
+  writeFileSync(join(repoDir, 'src/app.ts'), modifiedContent, 'utf8')
+
+  const connDataDir = makeTempDir(t, 'conn-data-')
+  const hostState = prepareGeminiHostState(4, 30000, connDataDir)
+  const writtenCfg = JSON.parse(readFileSync(hostState.configPath, 'utf8'))
+  assert.equal(writtenCfg.maxConcurrent, 4)
+  assert.equal(writtenCfg.autoRefresh, false)
+  assert.equal(writtenCfg.proxy, '')
+
+  await withEnv(
+    {
+      OMEN_ENGINE_BIN: fixturePath,
+      OMEN_WORK_DIR: repoDir,
+      OMEN_GEMINI_DATA_DIR: connDataDir,
+      OMEN_GEMINI_NODE: process.execPath,
+    },
+    async () => {
+      const conn = new Connection()
+      try {
+        const echoJob = makeGeminiJob(repoDir, {
+          attempt: 'echo-1',
+          role: 'strict_auditor',
+          goal: '[ECHO_ARGS]',
+          context: { files: ['src/app.ts'], gitDiff: 'working', includeWriterDiff: false },
+        })
+        const res1 = await conn.run(echoJob, () => {})
+        assert.equal(res1.fault, undefined)
+        assert.equal(res1.warm, false)
+        const echoed = JSON.parse(res1.answer)
+        assert.equal(echoed.model, 'neon')
+        assert.equal(echoed.reasoningEffort, 'high')
+        assert.equal(echoed.cwd, repoDir)
+        assert.deepEqual(echoed.files, ['src/app.ts'])
+        assert.equal(echoed.gitDiff, 'working')
+        assert.equal(res1.contextEvidence?.files.length, 1)
+        assert.deepEqual(res1.contextEvidence?.files[0], {
+          path: 'src/app.ts',
+          bytes: Buffer.byteLength(modifiedContent, 'utf8'),
+          sha256: sha256(modifiedContent),
+        })
+        assert.ok((res1.contextEvidence?.gitDiffBytes ?? 0) > 0)
+        assert.equal(res1.contextEvidence?.gitDiffSource, 'working')
+        assert.equal(res1.contextEvidence?.truncated, false)
+
+        let guardStarted = false
+        const resGuard = await conn.run(
+          makeGeminiJob(repoDir, { attempt: 'guard-empty', role: 'strict_auditor', goal: 'review without context' }),
+          () => {},
+          () => { guardStarted = true },
+        )
+        assert.equal(guardStarted, false)
+        assert.equal(resGuard.warm, true)
+        assert.equal(resGuard.prepareFailed, true)
+        assert.equal(resGuard.fault, 'prepare')
+        assert.match(resGuard.reason ?? '', /GEMINI_CONTEXT_REQUIRED/)
+      } finally {
+        await conn.close()
+      }
+    },
+  )
+})
+
+test('sessions.ts: snapshotSession and restoreSession archive ONLY sanitized continuity metadata, reject engine mismatch, and never fall through to Agy', async (t) => {
+  const repoDir = makeTempDir(t, 'sess-repo-')
+  const srcDataDir = makeTempDir(t, 'sess-src-data-')
+  const dstDataDir = makeTempDir(t, 'sess-dst-data-')
+
+  mkdirSync(join(srcDataDir, 'sessions'), { recursive: true, mode: 0o700 })
+  mkdirSync(join(srcDataDir, 'outputs'), { recursive: true, mode: 0o700 })
+  writeFileSync(join(srcDataDir, 'auth.json'), JSON.stringify({ authStatus: 'ok', cookie: 'TOP_SECRET_COOKIE_123', email: 'dev@example.com' }))
+  writeFileSync(join(srcDataDir, 'outputs', 'run_1.md'), 'TOP_SECRET_OUTPUT_BODY')
+
+  const sid = 'g_0123456789abcdef'
+  const cid = 'c_fixture_abcdef0123456789'
+  writeFileSync(
+    join(srcDataDir, 'sessions', `${sid}.json`),
+    JSON.stringify({
+      sessionId: sid,
+      runId: 'run_0123456789abcdef',
+      conversationId: cid,
+      requestId: 'r_req_001',
+      responseId: 'rc_resp_002',
+      cookie: 'INLINE_SECRET_COOKIE',
+      output: 'INLINE_SECRET_OUTPUT',
+      outputPath: join(srcDataDir, 'outputs', 'run_1.md'),
+      updatedAt: Date.now(),
+    }),
+  )
+
+  const gemJob = makeGeminiJob(repoDir, { attempt: 'sess-att-1' })
+  const archiveBuf = await withEnv({ OMEN_GEMINI_DATA_DIR: srcDataDir }, () => snapshotSession(gemJob, sid))
+  const archiveText = archiveBuf.toString('utf8')
+  assert.equal(archiveText.includes('TOP_SECRET_COOKIE_123'), false)
+  assert.equal(archiveText.includes('INLINE_SECRET_COOKIE'), false)
+  assert.equal(archiveText.includes('TOP_SECRET_OUTPUT_BODY'), false)
+  assert.equal(archiveText.includes('INLINE_SECRET_OUTPUT'), false)
+  assert.deepEqual(JSON.parse(archiveText), {
+    engine: 'gemini',
+    sid,
+    conversationId: cid,
+    parentRequestId: 'r_req_001',
+    parentResponseId: 'rc_resp_002',
+  })
+
+  writeFileSync(archivePath, archiveBuf, { mode: 0o600 })
+  withEnv({ OMEN_GEMINI_DATA_DIR: dstDataDir }, () => {
+    restoreSession({ ...gemJob, session: sid })
+  })
+  const restoredStubPath = join(dstDataDir, 'sessions', `${sid}.json`)
+  assert.equal(existsSync(restoredStubPath), true)
+  assert.equal(lstatSync(restoredStubPath).mode & 0o777, 0o600)
+  assert.deepEqual(JSON.parse(readFileSync(restoredStubPath, 'utf8')), {
+    sessionId: sid,
+    conversationId: cid,
+    requestId: 'r_req_001',
+    responseId: 'rc_resp_002',
+    status: 'completed',
+    resumable: true,
+  })
+  assert.equal(existsSync(join(dstDataDir, 'auth.json')), false)
+  assert.equal(existsSync(join(dstDataDir, 'outputs')), false)
+
+  writeFileSync(archivePath, JSON.stringify({ sid, files: [{ name: `.gemini/antigravity-cli/conversations/${sid}.pb`, body: 'QQ==' }] }))
+  withEnv({ OMEN_GEMINI_DATA_DIR: dstDataDir }, () => {
+    assert.throws(() => restoreSession({ ...gemJob, session: sid }), /Gemini archive mismatch/)
+  })
+
+  writeFileSync(archivePath, archiveBuf)
+  assert.throws(
+    () => restoreSession({ ...gemJob, endpoint: makeCodexEndpoint({ engine: 'agy', provider: 'agy' }), session: sid }),
+    /Session mismatch/,
+  )
+
+  await withEnv({ OMEN_GEMINI_DATA_DIR: dstDataDir }, async () => {
+    await assert.rejects(() => snapshotSession(gemJob, 'g_deadbeefdeadbeef'), /No supported session files/)
+    await assert.rejects(() => snapshotSession(gemJob, 'invalid-not-gemini-id'), /Invalid native session ID/)
+  })
+})
+
+test('pool.ts: layout() uses geminiSessionMiB and maxMux.gemini for eligible read-only hosts', (t) => {
+  const repoDir = makeTempDir(t, 'pool-repo-')
+  const defaults = initial().admission
+  assert.equal(defaults.geminiSessionMiB, 12)
+  assert.equal(defaults.maxMux.gemini, 8)
+
+  const gemJob = makeGeminiJob(repoDir)
+  assert.equal(eligible(gemJob), true)
+  const lDefault = layout(gemJob, defaults)
+  assert.equal(lDefault.width, 8)
+  assert.equal(lDefault.extra, 12)
+
+  const customLimits = { ...defaults, geminiSessionMiB: 28, maxMux: { ...defaults.maxMux, gemini: 4 } }
+  const lCustom = layout(gemJob, customLimits)
+  assert.equal(lCustom.width, 4)
+  assert.equal(lCustom.extra, 28)
+
+  const lResumed = layout({ ...gemJob, session: 'c_fixture_123456' }, customLimits)
+  assert.equal(lResumed.width, 1)
+  assert.equal(lResumed.extra, 0)
+})
+
+test('caller.ts: collectCallerMeta recognizes gemini-run-mcp without leaking to unrecognized or mismatched clients', () => {
+  const gemExplicit = collectCallerMeta({
+    via: 'mcp',
+    client: 'gemini-run-mcp',
+    env: { GEMINI_SESSION_ID: 'gem-sess-42', CODEX_THREAD_ID: 'codex-99' },
+  })
+  assert.equal(gemExplicit.client, 'gemini-run-mcp')
+  assert.equal(gemExplicit.conversationId, 'gem-sess-42')
+
+  const gemImplicit = collectCallerMeta({ via: 'cli', env: { GEMINI_CLI_SESSION_ID: 'gem-cli-77' } })
+  assert.equal(gemImplicit.client, 'gemini')
+  assert.equal(gemImplicit.conversationId, 'gem-cli-77')
+
+  const gemMarkerOnly = collectCallerMeta({ via: 'cli', env: { GEMINI_CLI: '1' } })
+  assert.equal(gemMarkerOnly.client, 'gemini')
+  assert.equal(gemMarkerOnly.conversationId, undefined)
+
+  const unknownClient = collectCallerMeta({
+    via: 'mcp',
+    client: 'third-party-ide',
+    env: { GEMINI_SESSION_ID: 'gem-sess-42', GEMINI_CLI_SESSION_ID: 'gem-cli-77' },
+  })
+  assert.equal(unknownClient.client, 'third-party-ide')
+  assert.equal(unknownClient.conversationId, undefined)
+
+  const codexClient = collectCallerMeta({
+    via: 'mcp',
+    client: 'codex-cli',
+    env: { GEMINI_SESSION_ID: 'gem-sess-42' },
+  })
+  assert.equal(codexClient.client, 'codex-cli')
+  assert.equal(codexClient.conversationId, undefined)
+})

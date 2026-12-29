@@ -2,7 +2,7 @@
 
 [中文](./README.md) · [Download v3.1.0](https://github.com/Zephyrion-Yuan/omen/releases/tag/v3.1.0) · [Operations guide in Chinese](./GUIDE.md) · [MIT](./LICENSE)
 
-**Run Codex, OpenCode and Antigravity (Agy) through one MCP server.** Omen queues work on Linux and macOS, chooses eligible models, isolates changes and keeps results available after the client disconnects.
+**Run Codex, OpenCode, Antigravity (Agy) and Gemini Web (`gemini-run-mcp`) through one MCP server.** Omen queues work on Linux and macOS, chooses eligible models, isolates changes and keeps results available after the client disconnects.
 
 Submit one `review4` request to review correctness, tests, concurrency and maintainability in parallel. The four readers can share environment discovery. When a local build puts memory under pressure, Omen reduces cold starts and defers new work until capacity returns.
 
@@ -10,7 +10,8 @@ Submit one `review4` request to review correctness, tests, concurrency and maint
 
 - **Adaptive memory budgeting.** Allow for OS headroom, applicable cgroup limits, pending commitments and recent peaks. Green admits work within budget. Amber reduces cold starts and pauses new writers. Red pauses new reader and writer admissions.
 - **Less repeated I/O.** Readers share a repository signature check within a scheduling pass. Compatible requests share in-flight view preparation. Host events reach SQLite in bounded batches.
-- **Fair access to capacity.** Long-waiting writers can accumulate headroom. Reserve slots and memory for readers and verification. Compatible read-only Codex and OpenCode sessions share a Host, with 8 lanes by default and up to 64.
+- **Fair access to capacity.** Long-waiting writers can accumulate headroom. Reserve slots and memory for readers and verification. Compatible read-only Codex, OpenCode and Gemini Web (`gemini-run-mcp`) sessions share a Host, with 8 lanes by default and up to 64.
+- **Gemini Web Swarm support.** Route read-only cloud reasoning, planning and code review to `gemini-run-mcp` under the same `bwrap`/Seatbelt kernel sandbox with a strict 4-host Google egress allowlist, explicit `context` (`files`, `gitDiff`, `includeWriterDiff`) delivery, and sanitized credential import via `omen auth import gemini`.
 - **Actionable role errors.** Single tasks can omit `role`. A rejected role comes back with the configured names. Use `omen_roster` with `{"op":"list"}` to inspect them.
 
 **The main branch defaults to an adaptive budget capped at 12 GiB across workers**, with 4 GiB reserved for the host. Available memory and cgroup limits can reduce admission further. Explicit numeric budgets and custom ceilings are preserved.
@@ -40,13 +41,13 @@ Reproduce from source with `npm ci --ignore-scripts`, `npm run build` and `node 
 
 ## First review
 
-Install Node.js 22.13+ on 22.x or 23.5+, Git and a supported engine CLI. Linux uses bubblewrap and systemd by default. macOS uses Seatbelt and launchd. Download the tarball and checksum from [Releases](https://github.com/Zephyrion-Yuan/omen/releases/tag/v3.1.0).
+Install Node.js 22.13+ on 22.x or 23.5+, Git and a supported engine CLI (Gemini Web via `gemini-run-mcp` additionally requires Node.js >=24.14.0 or >=25.4.0 via `OMEN_GEMINI_NODE` or `PATH`; existing engines continue working on Node 22). Linux uses bubblewrap and systemd by default. macOS uses Seatbelt and launchd. Download the tarball and checksum from [Releases](https://github.com/Zephyrion-Yuan/omen/releases/tag/v3.1.0).
 
 ```bash
 shasum -a 256 -c SHA256SUMS.txt
 npm install -g ./omen-mcp-3.1.0.tgz
 omen init
-omen auth import codex
+omen auth import codex    # or: omen auth import gemini / omen auth import all
 omen models table
 omen doctor
 ```
@@ -74,10 +75,10 @@ Once the required model pools are enabled, call `omen_run` with the following re
 
 ## Beyond reviews
 
-Route by role or select a model pool. Omen can retry recoverable failures on eligible sources. Use `plan` for a dependency graph or `implement-audit` for one writer followed by two reviewers. Explicitly authorized Git writers work in separate worktrees. `omen integrate <RUN>` checks conflicts and verifies the combined tree on a dedicated branch.
+Route by role or select a model pool. Omen can retry recoverable failures on eligible sources. Use `plan` for a dependency graph or `implement-audit` for one writer followed by two reviewers. Explicitly authorized Git writers work in separate worktrees. `omen integrate <RUN>` checks conflicts and verifies the combined tree on a dedicated branch. Gemini Web (`gemini-run-mcp`) is strictly read-only (no local writes or worktrees) and receives verified `context` bundles (`files`, `gitDiff`, `includeWriterDiff`) for cloud reasoning, planning and post-writer audits.
 
 Use `omen_wait` with the original key after a disconnect, `omen_read` for evidence and `omen_control` for lifecycle operations. Inspect uncertain side effects before reconciling.
 
 Networked tasks can transmit data to authorized providers. OAuth engines may require read-only credential projections. Separate accounts across trust domains. Forward only `omend.sock` over SSH. Keep `admin.sock` local.
 
-Inspired by [WncFht/codex-run-mcp](https://github.com/WncFht/codex-run-mcp).
+Inspired by [WncFht/codex-run-mcp](https://github.com/WncFht/codex-run-mcp); Gemini Web execution powered by [WncFht/gemini-run-mcp](https://github.com/WncFht/gemini-run-mcp).

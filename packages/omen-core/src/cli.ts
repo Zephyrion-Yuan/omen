@@ -24,7 +24,7 @@ import { Client } from './ipc.js'
 import { init, discover, save, load, change, namedSources, mergeDiscovered } from './registry.js'
 import { privateDir, atomic, configPath, check, err, conf, state } from './paths.js'
 import { gcOptions, requests, name, endpoint, sourceId, engine } from './types.js'
-import { accountArgs } from './sandbox.js'
+import { accountArgs, inspectGeminiRuntime } from './sandbox.js'
 import { darwinAccountSync } from './sandbox-darwin.js'
 import { VERSION } from './version.js'
 process.umask(0o077)
@@ -199,6 +199,7 @@ async function main() {
         process.env.OMEN_SUPERVISION ||
         (process.platform === 'darwin' ? 'launchd' : 'systemd'),
       commands: Object.fromEntries(checkedBins.map((k) => [k, bin(k)])),
+      geminiRuntime: inspectGeminiRuntime(),
     })
   }
   if (op === 'init') {

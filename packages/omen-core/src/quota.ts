@@ -24,12 +24,16 @@ export function quotaKey(repo: Repo, e: Endpoint) {
 }
 export async function probeProfile(repo: Repo, endpoints: Endpoint[]): Promise<Quota[]> {
   const e = endpoints[0]
+  check(e, 'Mismatched quota profile')
   check(
-    e &&
-      endpoints.every(
-        (item) =>
-          item.enabled && item.quota === 'native' && profileKey(repo, item) === profileKey(repo, e),
-      ),
+    e.engine !== 'gemini' && e.engine !== 'opencode',
+    'Native quota probe is not supported for ' + e.engine,
+  )
+  check(
+    endpoints.every(
+      (item) =>
+        item.enabled && item.quota === 'native' && profileKey(repo, item) === profileKey(repo, e),
+    ),
     'Mismatched quota profile',
   )
   check(e.quota === 'native' && repo.network && e.enabled, 'Native quota query not authorized')

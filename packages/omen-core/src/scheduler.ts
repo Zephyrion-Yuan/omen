@@ -116,6 +116,7 @@ import {
   type RecoveredAllocation,
 } from './work.js'
 import {
+  ENGINE_CAPABILITIES,
   callerMeta,
   gcOptions,
   requests,
@@ -237,6 +238,7 @@ async function reserveVerifyMemory(
   }
 }
 function allowed(j: Job) {
+  if (j.workspace.writer && !ENGINE_CAPABILITIES[j.endpoint.engine].writable) return false
   return authorized(current.cfg, j)
 }
 const probing = new Map<string, number>()
@@ -246,7 +248,8 @@ function monitorQuotas(force = false) {
     if (!repo.network) continue
     for (const source of resolvedRepoSources(current.cfg, repo)) {
       const e = current.cfg.sources[source]
-      if (!e?.enabled || e.quota !== 'native') continue
+      if (!e?.enabled || e.quota !== 'native' || e.engine === 'gemini' || e.engine === 'opencode')
+        continue
       const k = profileKey(repo, e)
       const group = groups.get(k) ?? { repo, endpoints: new Map<string, Endpoint>() }
       group.endpoints.set(quotaKey(repo, e), e)
@@ -2210,7 +2213,13 @@ function tick() {
           if (r.hadTransientError) rwCandidateTransientTasks.add(it.task.id)
           if (!r.keys.length)
             return { ok: false, minNeed: Infinity, fitsNow: false, openKeys: [] }
-          const openKeys = r.keys.filter((k) => db.hasOpenBudgetedRoute(it.task, router, [k]))
+          const openKeys = r.keys.filter((k) => {
+            const ep = current.cfg.sources[k]
+            return (
+              Boolean(ep && ENGINE_CAPABILITIES[ep.engine].writable) &&
+              db.hasOpenBudgetedRoute(it.task, router, [k])
+            )
+          })
           if (!openKeys.length)
             return { ok: false, minNeed: Infinity, fitsNow: false, openKeys: [] }
           let affordablePrefKey: string | undefined
@@ -2455,7 +2464,8 @@ function tick() {
             const wRepo = current.cfg.repos[prioRw.loc.item.task.spec.repo]
             const roTask = prioRo.loc.item.task
             const roRepo = current.cfg.repos[roTask.spec.repo]
-            if (!wKey || !wEp || !wRepo || !roRepo) return 'mem'
+            if (!wKey || !wEp || !ENGINE_CAPABILITIES[wEp.engine].writable || !wRepo || !roRepo)
+              return 'mem'
             const probeBothGate = new Admission(current.cfg.admission, allCharges, mem.availableMiB, {
               pressure: mem.pressure,
               rawPressure: mem.rawPressure,
@@ -2608,8 +2618,15 @@ function tick() {
                 if (t.phase !== 'waiting') db.markPendingWaiting(t, 'Capacity cooldown')
                 return 'skip'
               }
-              if (r.keys.length > 0) {
-                if (!db.hasOpenBudgetedRoute(t, router, r.keys)) return 'skip'
+              const eligibleKeys =
+                t.node.access === 'rw'
+                  ? r.keys.filter((k) => {
+                      const ep = current.cfg.sources[k]
+                      return Boolean(ep && ENGINE_CAPABILITIES[ep.engine].writable)
+                    })
+                  : r.keys
+              if (eligibleKeys.length > 0) {
+                if (!db.hasOpenBudgetedRoute(t, router, eligibleKeys)) return 'skip'
                 let affordable = false
                 if (t.node.access === 'ro') {
                   let placement: ReaderPlacementAssessment | undefined
@@ -2625,7 +2642,7 @@ function tick() {
                         placement = db.assessReaderPlacement(
                           t,
                           repo,
-                          r.keys,
+                          eligibleKeys,
                           router,
                           gate,
                           unverifiable,
@@ -2658,7 +2675,7 @@ function tick() {
                       affordable = checkReaderAffordableNow(
                         t,
                         repo,
-                        r.keys,
+                        eligibleKeys,
                         gate,
                         undefined,
                         admitGateDomainCache,
@@ -2673,7 +2690,7 @@ function tick() {
                   }
                 } else {
                   try {
-                    affordable = db.hasAffordableRoute(t, router, gate, r.keys, t.work)
+                    affordable = db.hasAffordableRoute(t, router, gate, eligibleKeys, t.work)
                   } catch (e) {
                     if (isTransientFsError(e)) {
                       noteTaskBackoff(250)
@@ -2711,7 +2728,7 @@ function tick() {
                   // smaller tasks admit around them in this tick, they immediately enter
                   // `backfillQueue` and qualify for a memory-accumulation hold!
                   if (memorySkipped.length < 8 && !memorySkippedIds.has(t.id)) {
-                    const minNeed = db.minOpenBudgetedMemoryMiB(t, router, r.keys)
+                    const minNeed = db.minOpenBudgetedMemoryMiB(t, router, eligibleKeys)
                     const cls: AccessClass = t.node.access === 'rw' ? 'rw' : 'ro'
                     const maxAch =
                       cls === 'rw'
@@ -2733,6 +2750,8 @@ function tick() {
                   }
                   return 'skip'
                 }
+              } else if (t.node.access === 'rw' && r.keys.length > 0) {
+                return 'skip'
               }
             }
             return 'ok'

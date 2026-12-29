@@ -1,0 +1,352 @@
+import { test, after } from 'node:test'
+import assert from 'node:assert/strict'
+import { mkdtempSync, realpathSync, rmSync, mkdirSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { tmpdir } from 'node:os'
+
+const root = realpathSync(mkdtempSync(join(tmpdir(), 'omen-gemini-store-')))
+after(() => rmSync(root, { recursive: true, force: true }))
+process.env.XDG_STATE_HOME = join(root, 'state')
+process.env.XDG_CONFIG_HOME = join(root, 'cfg')
+
+const { Store } = await import('../dist/storage/store.js')
+const { initial, Router } = await import('../dist/registry.js')
+const { config, endpoint, requests } = await import('../dist/types.js')
+const { Admission } = await import('../dist/admission.js')
+const { probeProfile, accountKey } = await import('../dist/quota.js')
+const { inspect } = await import('../dist/work.js')
+const { state, privateDir } = await import('../dist/paths.js')
+
+privateDir(state)
+const repoPath = join(root, 'repo')
+mkdirSync(repoPath)
+writeFileSync(join(repoPath, 'README.md'), 'hello gemini\n')
+const roLease = inspect({ path: repoPath }, repoPath, false)
+
+function makeEnv(t, overrides = {}) {
+  const c = initial()
+  c.sources['gemini/carbon'] = endpoint.parse({
+    engine: 'gemini',
+    provider: 'gemini',
+    model: 'carbon',
+    pool: 'carbon',
+    tier: 4,
+    caps: ['read', 'plan', 'reason', 'audit'],
+    groups: ['gemini'],
+    quota: 'passive',
+    priority: 1,
+    limit: 128,
+    enabled: true,
+  })
+  c.sources['gemini/neon'] = endpoint.parse({
+    engine: 'gemini',
+    provider: 'gemini',
+    model: 'neon',
+    pool: 'neon',
+    tier: 3,
+    caps: ['read', 'plan', 'reason'],
+    groups: ['gemini'],
+    quota: 'passive',
+    priority: 1,
+    limit: 128,
+    enabled: true,
+  })
+  c.sources['codex/gpt-5.3-codex'] = endpoint.parse({
+    engine: 'codex',
+    provider: 'codex',
+    model: 'gpt-5.3-codex',
+    pool: 'sol',
+    tier: 3,
+    caps: ['read', 'code', 'plan', 'reason'],
+    groups: ['codex'],
+    quota: 'passive',
+    priority: 5,
+    limit: 128,
+    enabled: true,
+  })
+  c.sources['codex/gpt-5.4-astra'] = endpoint.parse({
+    engine: 'codex',
+    provider: 'codex',
+    model: 'gpt-5.4-astra',
+    pool: 'astra',
+    tier: 4,
+    caps: ['read', 'code', 'plan', 'reason', 'audit'],
+    groups: ['codex'],
+    quota: 'passive',
+    priority: 10,
+    limit: 128,
+    enabled: true,
+  })
+  c.roles.strict_auditor.chain = ['carbon', 'astra', 'opus']
+  c.roles.core_coder.chain = ['sol', 'carbon', 'astra']
+  c.repos.online = { path: repoPath, network: true, write: true, sources: '*', verify: ['true'], warmMs: 30000 }
+  c.repos.offline = { path: repoPath, network: false, write: true, sources: '*', verify: ['true'], warmMs: 30000 }
+  if (overrides.mutate) overrides.mutate(c)
+  const cfg = config.parse(c)
+  const router = new Router(cfg)
+  const db = new Store(':memory:')
+  t.after(() => {
+    if (db.db.isOpen) db.db.close()
+  })
+  let seq = 0
+  const makeSpec = (opts = {}) =>
+    requests.run.parse({ key: 'req-' + ++seq, repo: 'online', goal: 'inspect repo', ...opts })
+  return { cfg, router, db, makeSpec }
+}
+
+test('P0-01: submit, candidates, writer failover, and coordinator plan enforce gemini read-only & network invariants while allowing ro nodes inside rw DAGs', (t) => {
+  const { cfg, router, db, makeSpec } = makeEnv(t)
+
+  assert.throws(
+    () => db.submit(makeSpec({ role: 'scout', model: 'gemini/carbon', access: 'rw' }), router),
+    /read-only and cannot run with access="rw"/i,
+  )
+  assert.throws(
+    () => db.submit(makeSpec({ role: 'core_coder', model: 'gemini/carbon', access: 'ro' }), router),
+    /incompatible with role "core_coder"/i,
+  )
+  assert.throws(
+    () => db.submit(makeSpec({ role: 'quick_runner', model: 'gemini/neon', access: 'ro' }), router),
+    /incompatible with role "quick_runner"/i,
+  )
+  assert.throws(
+    () => db.submit(makeSpec({ repo: 'offline', role: 'scout', model: 'gemini/carbon', access: 'ro' }), router),
+    /requires network access/i,
+  )
+
+  const writerSub = db.submit(makeSpec({ role: 'core_coder', access: 'rw' }), router)
+  const writerTask = db.task(writerSub.task)
+  db.exec('INSERT OR REPLACE INTO health VALUES(?,?,?)', 'e:codex/gpt-5.3-codex', Date.now() + 60000, 'transport')
+  const failover = db.candidates(writerTask, router)
+  assert.equal(failover.keys.includes('gemini/carbon'), false)
+  assert.equal(failover.keys.includes('gemini/neon'), false)
+  assert.deepEqual(failover.keys, ['codex/gpt-5.4-astra'])
+
+  db.exec("DELETE FROM health WHERE k='e:codex/gpt-5.3-codex'")
+  cfg.roles.rw_reader = { tier: 1, caps: ['read'], chain: ['carbon', 'sol'], context: 0 }
+  const router2 = new Router(cfg)
+  const rwCustom = db.submit(makeSpec({ role: 'rw_reader', access: 'rw' }), router2)
+  const rwCustomCands = db.candidates(db.task(rwCustom.task), router2)
+  assert.equal(rwCustomCands.keys.includes('gemini/carbon'), false)
+  assert.deepEqual(rwCustomCands.keys, ['codex/gpt-5.3-codex'])
+
+  const planSub = db.submit(makeSpec({ workflow: 'plan', access: 'rw', model: 'gemini/carbon', goal: 'plan mutation' }), router)
+  const [plannerJob] = db.admit([{ task: planSub.task, work: roLease }], router)
+  assert.ok(plannerJob)
+  assert.equal(plannerJob.source, 'gemini/carbon')
+  assert.equal(plannerJob.role, 'coordinator')
+  db.finish(
+    plannerJob,
+    { answer: JSON.stringify({ nodes: [{ id: 'mutate', role: 'scout', access: 'rw', goal: 'write file', deps: [] }] }), verified: true },
+    cfg,
+  )
+  const finishedPlanner = db.task(planSub.task)
+  assert.equal(finishedPlanner.phase, 'blocked')
+  assert.equal(finishedPlanner.reason, 'Invalid or unauthorized delegation')
+  assert.equal(db.all(planSub.run).length, 1)
+
+  const dagSub = db.submit(
+    makeSpec({
+      access: 'rw',
+      nodes: [
+        { id: 'impl', role: 'core_coder', access: 'rw', model: 'codex/gpt-5.4-astra', goal: 'edit' },
+        { id: 'audit', role: 'strict_auditor', access: 'ro', model: 'gemini/carbon', deps: ['impl'], goal: 'audit edit' },
+        { id: 'scout', role: 'scout', access: 'ro', model: 'gemini/neon', goal: 'scout repo' },
+        { id: 'coord', role: 'coordinator', access: 'ro', model: 'gemini/carbon', goal: 'coordinate' },
+      ],
+    }),
+    router,
+  )
+  const dagTasks = Object.fromEntries(db.all(dagSub.run).map((tk) => [tk.node.id, tk]))
+  assert.deepEqual(db.candidates(dagTasks.impl, router).keys, ['codex/gpt-5.4-astra'])
+  assert.deepEqual(db.candidates(dagTasks.audit, router).keys, ['gemini/carbon'])
+  assert.deepEqual(db.candidates(dagTasks.scout, router).keys, ['gemini/neon'])
+  assert.deepEqual(db.candidates(dagTasks.coord, router).keys, ['gemini/carbon'])
+
+  const iaSub = db.submit(makeSpec({ workflow: 'implement-audit', access: 'rw', goal: 'add feature' }), router)
+  const iaTasks = Object.fromEntries(db.all(iaSub.run).map((tk) => [tk.node.id, tk]))
+  assert.equal(db.candidates(iaTasks.implement, router).keys.includes('gemini/carbon'), false)
+  assert.equal(db.candidates(iaTasks.audit, router).keys[0], 'gemini/carbon')
+})
+
+test('Store constructs Job with role and explicit context (files, gitDiff, includeWriterDiff) and preserves plan child context', (t) => {
+  const { cfg, router, db, makeSpec } = makeEnv(t)
+  const explicitContext = { files: ['README.md', 'src/index.ts'], gitDiff: { mode: 'ref', ref: 'HEAD~1' }, includeWriterDiff: true }
+  const sub = db.submit(makeSpec({ role: 'strict_auditor', model: 'gemini/carbon', access: 'ro', context: explicitContext }), router)
+  const [job] = db.admit([{ task: sub.task, work: roLease }], router)
+  assert.ok(job)
+  assert.equal(job.role, 'strict_auditor')
+  assert.deepEqual(job.context, explicitContext)
+
+  const planSub = db.submit(makeSpec({ workflow: 'plan', access: 'ro', model: 'gemini/carbon', goal: 'plan read-only review' }), router)
+  const [plannerJob] = db.admit([{ task: planSub.task, work: roLease }], router)
+  assert.ok(plannerJob)
+  const childContext = { files: ['README.md'], gitDiff: 'working', includeWriterDiff: false }
+  db.finish(
+    plannerJob,
+    { answer: JSON.stringify({ nodes: [{ id: 'deep_read', role: 'scout', access: 'ro', goal: 'read readme', deps: [], context: childContext }] }), verified: true },
+    cfg,
+  )
+  assert.equal(db.task(planSub.task).phase, 'succeeded')
+  const childTask = db.all(planSub.run).find((tk) => tk.node.id === 'deep_read')
+  assert.ok(childTask)
+  assert.deepEqual(childTask.node.context, childContext)
+  const [childJob] = db.admit([{ task: childTask.id, work: roLease }], router)
+  assert.ok(childJob)
+  assert.equal(childJob.role, 'scout')
+  assert.deepEqual(childJob.context, childContext)
+})
+
+test('Store.admit defense-in-depth rejects read-only engine for writer workspace and offline repo', (t) => {
+  const { cfg, router, db, makeSpec } = makeEnv(t)
+  const rwSub = db.submit(makeSpec({ role: 'core_coder', access: 'rw' }), router)
+  const rogueRouter = { cfg, candidates: () => ['gemini/carbon'] }
+  assert.throws(
+    () => db.admit([{ task: rwSub.task, work: { ...roLease, kind: 'preparing', writer: true } }], rogueRouter),
+    /Engine gemini does not support access rw/,
+  )
+  const offSub = db.submit(makeSpec({ repo: 'offline', role: 'scout', access: 'ro' }), router)
+  assert.throws(
+    () => db.admit([{ task: offSub.task, work: roLease }], rogueRouter),
+    /Engine gemini requires network authorization/,
+  )
+})
+
+test('P1-05: localBackpressure does not shrink provider AIMD window or poison health, while confirmed limit does shrink AIMD window', (t) => {
+  const { cfg, router, db, makeSpec } = makeEnv(t, { mutate: (c) => { c.admission.initialWindow = 8 } })
+  const ep = cfg.sources['gemini/carbon']
+  const repo = cfg.repos.online
+  const acc = accountKey(repo, ep)
+  const srcKey = acc + '/gemini/carbon'
+
+  const sub = db.submit(makeSpec({ role: 'scout', model: 'gemini/carbon', access: 'ro' }), router)
+  const [job1] = db.admit([{ task: sub.task, work: roLease }], router)
+  assert.ok(job1)
+  assert.equal(db.row('SELECT width FROM provider_windows WHERE k=?', acc).width, 8)
+  assert.equal(db.row('SELECT width FROM provider_windows WHERE k=?', srcKey).width, 8)
+
+  db.finish(job1, { answer: '', fault: 'transport', localBackpressure: true, reason: 'capacity-full' }, cfg)
+  assert.equal(db.row('SELECT width FROM provider_windows WHERE k=?', acc).width, 8)
+  assert.equal(db.row('SELECT width FROM provider_windows WHERE k=?', srcKey).width, 8)
+  assert.deepEqual(db.health(), [])
+  assert.equal(db.task(sub.task).phase, 'queued')
+
+  const cancelSub = db.submit(makeSpec({ role: 'scout', model: 'gemini/carbon', access: 'ro' }), router)
+  const [cancelJob] = db.admit([{ task: cancelSub.task, work: roLease }], router)
+  assert.ok(cancelJob)
+  db.exec("UPDATE tasks SET phase='cancelled', data=json_set(data,'$.phase','cancelled') WHERE id=?", cancelSub.task)
+  assert.equal(db.settleInactiveAttempt(cancelJob, { answer: '', fault: 'transport', localBackpressure: true, reason: 'session-busy' }, cfg), true)
+  assert.equal(db.row('SELECT width FROM provider_windows WHERE k=?', acc).width, 8)
+  assert.deepEqual(db.health(), [])
+
+  const [job2] = db.admit([{ task: sub.task, work: roLease }], router)
+  assert.ok(job2)
+  db.finish(job2, { answer: '', fault: 'limit', reason: '429 Too Many Requests' }, cfg)
+  assert.equal(db.row('SELECT width FROM provider_windows WHERE k=?', acc).width, 4)
+  assert.equal(db.row('SELECT width FROM provider_windows WHERE k=?', srcKey).width, 4)
+})
+
+test('P1-03: 100-way gemini reader scheduling packs across 13 hosts and releases 100% of reservations, and assessReaderPlacement uses geminiSessionMiB', (t) => {
+  const { cfg, router, db, makeSpec } = makeEnv(t, {
+    mutate: (c) => {
+      c.capacity = 128
+      c.perRun = 512
+      c.daily = 1000
+      c.admission.maxMux.gemini = 8
+      c.admission.geminiMiB = 256
+      c.admission.geminiSessionMiB = 12
+      c.admission.maxColdStarts = 4
+      c.admission.initialWindow = 128
+      c.admission.workerBudgetMiB = 8192
+      c.admission.workerMaxMiB = undefined
+    },
+  })
+
+  const tasks = Array.from({ length: 100 }, (_, i) =>
+    db.submit(makeSpec({ goal: 'read slice ' + i, role: 'scout', model: 'gemini/carbon', access: 'ro' }), router).task,
+  )
+  const pendingBatch = tasks.map((task) => ({ task, work: roLease }))
+  const admitted = []
+
+  let guard = 0
+  while (admitted.length < 100 && guard++ < 10) {
+    const charges = db.hosts().map((h) => ({
+      id: h.id,
+      kind: 'reader',
+      reserved: h.base + Math.max(0, h.used - 1) * h.extra,
+      measured: h.base + Math.max(0, h.used - 1) * h.extra,
+      measurementValid: true,
+      settled: false,
+      hardLimit: h.base + (h.width - 1) * h.extra,
+      writer: false,
+      starting: false,
+    }))
+    const gate = new Admission(cfg.admission, charges, 32768)
+    const remaining = pendingBatch.filter((item) => db.task(item.task).phase === 'queued')
+    const wave = db.admit(remaining, router, gate, 128)
+    assert.ok(wave.length > 0)
+    admitted.push(...wave)
+  }
+
+  assert.equal(admitted.length, 100)
+  const hosts = db.hosts()
+  assert.equal(hosts.length, 13)
+  assert.deepEqual(hosts.map((h) => h.used).sort((a, b) => b - a), [8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 4])
+  for (const h of hosts) {
+    assert.equal(h.base, 256)
+    assert.equal(h.extra, 12)
+    assert.equal(h.width, 8)
+  }
+  assert.equal(db.row("SELECT used FROM slot_counts WHERE bucket='slot:'").used, 100)
+
+  for (const j of admitted) db.finish(j, { answer: 'ok', verified: true }, cfg)
+  assert.equal(db.row('SELECT coalesce(sum(used), 0) AS n FROM slot_counts').n, 0)
+  assert.equal(db.row('SELECT count(*) AS n FROM leases').n, 0)
+  assert.equal(db.row('SELECT coalesce(sum(held), 0) AS n FROM funds').n, 0)
+  assert.equal(db.hosts().every((h) => h.used === 0), true)
+
+  const env2 = makeEnv(t, {
+    mutate: (c) => {
+      c.admission.maxMux.gemini = 8
+      c.admission.geminiMiB = 256
+      c.admission.geminiSessionMiB = 8
+      c.admission.opencodeSessionMiB = 128
+      c.admission.workerBudgetMiB = 264
+      c.admission.workerMaxMiB = undefined
+      c.admission.initialWindow = 8
+    },
+  })
+  const t1 = env2.db.submit(env2.makeSpec({ role: 'scout', model: 'gemini/carbon', access: 'ro' }), env2.router).task
+  const t2 = env2.db.submit(env2.makeSpec({ role: 'scout', model: 'gemini/carbon', access: 'ro' }), env2.router).task
+  const [j1] = env2.db.admit([{ task: t1, work: roLease }], env2.router, new Admission(env2.cfg.admission, [], 32768))
+  assert.ok(j1)
+  const h1 = env2.db.hosts()[0]
+  assert.equal(h1.extra, 8)
+  const tightGate = new Admission(
+    env2.cfg.admission,
+    [{ id: h1.id, kind: 'reader', reserved: 256, measured: 256, measurementValid: true, settled: false, hardLimit: 256 + 7 * 8, writer: false, starting: false }],
+    32768,
+  )
+  assert.equal(env2.db.assessReaderPlacement(env2.db.task(t2), env2.cfg.repos.online, ['gemini/carbon'], env2.router, tightGate, false).feasible, true)
+})
+
+test('probeProfile rejects gemini and opencode fail-closed', async (t) => {
+  const { cfg } = makeEnv(t)
+  const repo = cfg.repos.online
+  const geminiPassive = cfg.sources['gemini/carbon']
+  const geminiNative = endpoint.parse({ ...geminiPassive, quota: 'native' })
+  const opencodeNative = endpoint.parse({
+    engine: 'opencode',
+    provider: 'demo',
+    model: 'fast',
+    pool: 'flash',
+    tier: 1,
+    caps: ['read'],
+    groups: ['demo'],
+    quota: 'native',
+    enabled: true,
+  })
+  await assert.rejects(() => probeProfile(repo, [geminiPassive]), /Native quota probe is not supported for gemini/)
+  await assert.rejects(() => probeProfile(repo, [geminiNative]), /Native quota probe is not supported for gemini/)
+  await assert.rejects(() => probeProfile(repo, [opencodeNative]), /Native quota probe is not supported for opencode/)
+})

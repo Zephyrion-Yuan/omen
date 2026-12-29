@@ -2,9 +2,9 @@
 
 # ⚡ Omen
 
-### 让 Codex、OpenCode、Antigravity 互相调用，组建你的跨模型 AI Agent 军团。
+### 让 Codex、OpenCode、Antigravity 与 Gemini Web 协同工作，组建你的跨模型 AI Agent 军团。
 
-**一个 MCP，打通三大 AI 编程工具。谁都可以当指挥官，谁都可以当执行者。**
+**一个 MCP，打通四大 AI 引擎。常用工具当指挥官，多模型并行协作执行。**
 
 [![Release](https://img.shields.io/github/v/release/Zephyrion-Yuan/omen?label=Release&color=5865F2)](https://github.com/Zephyrion-Yuan/omen/releases/latest)
 ![Platform](https://img.shields.io/badge/Linux%20%7C%20macOS-24292f)
@@ -53,7 +53,7 @@ flowchart TB
 
 <a id="compatibility"></a>
 
-## 🔥 一个 MCP，三大引擎，任意组合
+## 🔥 一个 MCP，四大引擎，任意组合
 
 你喜欢在哪个工具里工作，就让哪个工具担任指挥官。
 
@@ -61,37 +61,39 @@ flowchart TB
 
 **左边是你正在使用的主客户端，顶部是 Omen 在后台启动的执行引擎。**
 
-| 主客户端 ↓ / 执行引擎 → | Codex CLI | OpenCode | Antigravity CLI | Claude Code CLI |
-| --- | :---: | :---: | :---: | :---: |
-| **Codex CLI** | ✅ | ✅ | ✅ | ❌ |
-| **OpenCode** | ✅ | ✅ | ✅ | ❌ |
-| **Antigravity CLI** | ✅ | ✅ | ✅ | ❌ |
-| **Claude Code** | 🟡 | 🟡 | 🟡 | ❌ |
-| **其他支持 MCP stdio 的客户端** | 🟡 | 🟡 | 🟡 | ❌ |
+| 主客户端 ↓ / 执行引擎 → | Codex CLI | OpenCode | Antigravity CLI | Gemini Web (`gemini-run-mcp`) | Claude Code CLI |
+| --- | :---: | :---: | :---: | :---: | :---: |
+| **Codex CLI** | ✅ | ✅ | ✅ | ✅ | ❌ |
+| **OpenCode** | ✅ | ✅ | ✅ | ✅ | ❌ |
+| **Antigravity CLI** | ✅ | ✅ | ✅ | ✅ | ❌ |
+| **Claude Code** | 🟡 | 🟡 | 🟡 | 🟡 | ❌ |
+| **其他支持 MCP stdio 的客户端** | 🟡 | 🟡 | 🟡 | 🟡 | ❌ |
 
 ✅ 已实现对应调用路径　·　🟡 可通过标准 MCP 接入，尚未逐项实测　·　❌ 尚无原生执行引擎
 
-**对角线上的 ✅ 也很重要。** Codex 可以摇来更多 Codex，OpenCode 和 Antigravity 同样可以组建自己的并行团队。只装了一种引擎，也能用上 Swarm。
+**对角线上的 ✅ 也很重要。** Codex 可以摇来更多 Codex，OpenCode 和 Antigravity 同样可以组建自己的并行团队，也都能随时调用 Gemini Web 参与并行推理、方案规划与独立审查。只装了一种引擎，也能用上 Swarm。
 
 > **想请 Claude 审查代码？** 只要 Antigravity 或 OpenCode 已配置可用的 Claude 模型，就能把任务交给它。右侧一列的 ❌ 表示 Omen 目前还不能直接启动 Claude Code CLI。
 
 ### 各执行引擎支持哪些能力？
 
-| 功能 | Codex CLI | OpenCode | Antigravity CLI | Claude Code CLI |
-| --- | :---: | :---: | :---: | :---: |
-| 原生无头执行 | ✅ | ✅ | ✅ | ❌ |
-| 多 Agent 并行 | ✅ | ✅ | ✅ | ❌ |
-| 跨引擎协作 | ✅ | ✅ | ✅ | ❌ |
-| 独立会话上下文 | ✅ | ✅ | ✅ | ❌ |
-| 动态内存预算 | ✅ | ✅ | ✅ | ❌ |
-| 智能路由与故障换源 | ✅ | ✅ | ✅ | ❌ |
-| 原生账号导入 | ✅ | ✅ | ✅ | ❌ |
-| 内核级沙箱隔离 | ✅ | ✅ | ✅ | ❌ |
-| 独立 Git Worktree | ✅ | ✅ | ✅ | ❌ |
-| 单进程多会话复用 | ✅ | ✅ | ❌ | ❌ |
-| 单个 Host 最大会话数 | 64 | 64 | 1 | — |
+| 功能 | Codex CLI | OpenCode | Antigravity CLI | Gemini Web (`gemini-run-mcp`) | Claude Code CLI |
+| --- | :---: | :---: | :---: | :---: | :---: |
+| 原生无头执行 | ✅ | ✅ | ✅ | ✅ | ❌ |
+| 多 Agent 并行 | ✅ | ✅ | ✅ | ✅ | ❌ |
+| 跨引擎协作 | ✅ | ✅ | ✅ | ✅ | ❌ |
+| 独立会话上下文 | ✅ | ✅ | ✅ | ✅ | ❌ |
+| 动态内存预算 | ✅ | ✅ | ✅ | ✅ | ❌ |
+| 智能路由与故障换源 | ✅ | ✅ | ✅ | ✅ | ❌ |
+| 原生账号导入 | ✅ | ✅ | ✅ | ✅ | ❌ |
+| 内核级沙箱隔离 | ✅ | ✅ | ✅ | ✅ | ❌ |
+| 独立 Git Worktree / 本地写入 | ✅ | ✅ | ✅ | ❌ | ❌ |
+| 单进程多会话复用 | ✅ | ✅ | ❌ | ✅ | ❌ |
+| 单个 Host 最大会话数 | 64 | 64 | 1 | 64 | — |
 
-一个 Host 是 Omen 管理的一个引擎宿主进程。兼容的 Codex 和 OpenCode 只读会话默认每个 Host 最多 8 路，可调至 64 路。Antigravity 每个会话独占一个 Host，**仍然可以启动多个 Host 并行工作**。写任务也使用独立 Host。
+一个 Host 是 Omen 管理的一个引擎宿主进程。兼容的 Codex、OpenCode 和 Gemini Web 只读会话默认每个 Host 最多 8 路，可调至 64 路。Antigravity 每个会话独占一个 Host，**仍然可以启动多个 Host 并行工作**。写任务也使用独立 Host。
+
+> **关于 Gemini Web（`gemini-run-mcp`）**：定位为**纯只读云端推理 / 审查 / 规划引擎**，不支持本地写文件或独立 Git Worktree，而是通过显式 `context`（`files`、`gitDiff`、`includeWriterDiff`）投递经校验的代码与差异证据。运行于 `bwrap`/`Seatbelt` 内核沙箱与 **4 域名 Google 严格出口白名单**内，并通过 `omen auth import gemini` 仅导入脱敏后的 `auth.json`。
 
 ---
 
@@ -244,7 +246,7 @@ omen auth import all
 omen models table
 ```
 
-只想导入一个引擎时，可以改用 `omen auth import codex` 等[按引擎导入命令](./GUIDE.md#3-认证管理账号隔离与代理配置)。
+只想导入一个引擎时，可以改用 `omen auth import codex`、`omen auth import gemini` 等[按引擎导入命令](./GUIDE.md#3-认证管理账号隔离与代理配置)。
 
 ### 3. 授权项目
 
@@ -315,7 +317,7 @@ omen wait '{"key":"map-001"}'
 
 ## 致谢
 
-Omen 的最初灵感来自 [WncFht/codex-run-mcp](https://github.com/WncFht/codex-run-mcp)。
+Omen 的最初灵感来自 [WncFht/codex-run-mcp](https://github.com/WncFht/codex-run-mcp)，Gemini Web 无头执行能力依托 [WncFht/gemini-run-mcp](https://github.com/WncFht/gemini-run-mcp)。
 
 感谢所有让 AI 编程工具变得更加开放、更加自由的开发者。
 

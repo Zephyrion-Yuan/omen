@@ -16,18 +16,19 @@ const workflows = byName.omen_run.inputSchema.properties.workflow.enum.join(', '
 const files = {
   'squad-omen/SKILL.md': `---
 name: squad-omen
-description: Coordinate a bounded Omen Core task graph for one engineering goal. Use for authorized parallel work, independent review, and verification across Codex, OpenCode and Agy.
+description: Coordinate a bounded Omen Core task graph for one engineering goal. Use for authorized parallel work, independent review, and verification across Codex, OpenCode, Agy, and Gemini Web (gemini-run-mcp).
 ---
 # Squad Omen (Omen Core ${version})
 
-Always route multi-model delegation through the five Omen MCP tools (\`omen_run\`, \`omen_wait\`, \`omen_read\`, \`omen_control\`, \`omen_roster\`) — or \`omen run|wait|read|control|roster '<JSON>'\` when MCP is unavailable. Never bypass Omen by shelling out directly to \`opencode run\`, \`codex exec\`, or \`agy\`.
+Always route multi-model delegation through the five Omen MCP tools (\`omen_run\`, \`omen_wait\`, \`omen_read\`, \`omen_control\`, \`omen_roster\`) — or \`omen run|wait|read|control|roster '<JSON>'\` when MCP is unavailable. Never bypass Omen by shelling out directly to \`opencode run\`, \`codex exec\`, \`agy\`, or \`gemini-run-mcp\`.
 
 ## Dispatch & Routing
 - \`omen_run\` fields: ${props('omen_run')}.
 - Pass a stable \`key\` per request and prefer an absolute \`repo\` path (or registered ID). Check \`omen_wait\` by \`key\` before retrying.
-- \`model\` accepts either a logical pool name (e.g. \`flash\`, \`neon\`, \`astra\`, \`opus\`) or an exact source ID (e.g. \`provider-a/deepseek-v4.1-flash\`). Per-node \`nodes[i].model\` overrides run-level \`model\`.
-- Supported workflows: ${workflows}. For explicit DAGs, each node needs \`id\`, \`role\`, \`goal\`, and optional \`model\`, \`deps\`, \`access\`, \`verify\` (strictly narrows the repo's resolved verification command).
+- \`model\` accepts either a logical pool name (e.g. \`flash\`, \`neon\`, \`astra\`, \`opus\`, \`carbon\`, \`helium\`) or an exact source ID (e.g. \`provider-a/deepseek-v4.1-flash\`, \`gemini/carbon\`). Per-node \`nodes[i].model\` overrides run-level \`model\`.
+- Supported workflows: ${workflows}. For explicit DAGs, each node needs \`id\`, \`role\`, \`goal\`, and optional \`model\`, \`deps\`, \`access\`, \`verify\` (strictly narrows the repo's resolved verification command), and \`context\`.
 - Default \`access\` is \`ro\`. For authorized Writers, set \`access: "rw"\` on both the run and writing nodes. Environment facts (\`deps\`, \`toolDirs\`, \`verify\`) are resolved fresh per attempt; Writers run in kernel-isolated \`--unshare-net\` sandboxes with provider-only egress proxies.
+- For read-only cloud engines like \`gemini\` (Gemini Web via \`gemini-run-mcp\`), pass explicit \`context\` (\`files\`, \`gitDiff\`, \`includeWriterDiff\`) on \`omen_run\` or \`nodes[i].context\` so verified code/diff evidence is delivered (required for review/audit roles and post-writer audits). \`gemini\` is strictly read-only — never assign \`access: "rw"\` to it.
 
 ## Waiting, Evidence & Integration
 - Track \`run\`, \`epoch\`, and \`seq\`. Call \`omen_wait\` (${props('omen_wait')}) using the returned \`next: { after, ms }\` while running.
@@ -42,10 +43,10 @@ description: Dispatch multiple independent top-level engineering goals through O
 ---
 # Swarm Omen (Omen Core ${version})
 
-Split work along independent deliverables and submit every top-level goal through \`omen_run\` (fields: ${props('omen_run')}) before waiting. Never shell out directly to \`opencode run\`, \`codex exec\`, or \`agy\` to bypass Omen's shared admission, kernel sandbox, and resource ledger.
+Split work along independent deliverables and submit every top-level goal through \`omen_run\` (fields: ${props('omen_run')}) before waiting. Never shell out directly to \`opencode run\`, \`codex exec\`, \`agy\`, or \`gemini-run-mcp\` to bypass Omen's shared admission, kernel sandbox, and resource ledger.
 
 - Give each independent goal a distinct stable \`key\`, canonical \`repo\` path, \`goal\`, \`workflow\` (\`plan\` for Coordinator-emitted DAGs, or ${workflows}), and granted \`access\` ceiling (\`ro\` or \`rw\`).
-- Specify \`model\` (pool or exact source ID) at run or per-node (\`nodes[i].model\`) granularity.
+- Specify \`model\` (pool or exact source ID) at run or per-node (\`nodes[i].model\`) granularity. For read-only cloud engines such as \`gemini\` (never \`access: "rw"\`), pass \`context\` (\`files\`, \`gitDiff\`, \`includeWriterDiff\`) at run or \`nodes[i].context\` level to deliver verified code/diff evidence.
 - Track \`run\`, \`epoch\`, and \`seq\` per goal. Poll with \`omen_wait\` (${props('omen_wait')}) following the returned \`next: { after, ms }\`, and inspect evidence via \`omen_read\` (parts: ${readParts}).
 - Use \`omen_control\` (ops: ${controlOps}) with the current \`epoch\`. Integrate succeeded multi-Writer runs sequentially via \`omen_control(op: "integrate")\` or \`omen integrate <RUN> [--merge]\` (which runs \`git merge-tree\` conflict detection + final repo verification into \`omen/run-<id>\`).
 - Reclaim expired worktrees, branches, and artifacts via \`omen gc\`. Never replay an uncertain side effect; escalate \`reconcile\` runs to the local operator.
@@ -61,8 +62,8 @@ Use \`omen_roster\` (ops: ${rosterOps}; fields: ${props('omen_roster')}) to insp
 
 - **Zero-friction grants**: Repositories and \`autoGrant\` default to \`sources: "*"\` (all currently enabled model sources). Enabling a new model with \`omen models enable <source>\` immediately makes it routable without editing individual repo grants.
 - **Session vs User scope**: \`scope: "session"\` supports \`bind\`/\`chain\` narrowing for a role (e.g. \`{"op":"chain","role":"core_coder","chain":["astra"],"scope":"session"}\`). Source priority and enablement use CLI \`omen models prefer|enable|disable|sync\` (or \`scope: "user"\` with current \`rev\` when \`manageFromMcp\` is enabled).
-- **Discovery & Defaults**: Run \`omen models sync\` to discover endpoints and refresh disabled legacy defaults while preserving enabled user edits. Run \`omen models table\` to inspect priorities, quotas, and EWMA latency routing stats.
-- **Boundaries**: Grant \`--network\` for provider API access (enforced via kernel \`--unshare-net\` + provider-only host egress proxy with proxy-side API-key injection for HTTP OpenCode providers). Add \`--web\` only when explicitly allowing cloud web search tools. Keep machine-specific config in \`~/.config/omen/models.jsonc\`.
+- **Discovery & Defaults**: Run \`omen models sync\` to discover Codex, OpenCode, Agy, and Gemini Web (\`gemini\`, after \`omen auth import gemini\`) endpoints and refresh disabled legacy defaults while preserving enabled user edits. \`gemini\` sources are read-only with \`passive\` quota. Run \`omen models table\` to inspect priorities, quotas, and EWMA latency routing stats.
+- **Boundaries**: Grant \`--network\` for provider API access (enforced via kernel \`--unshare-net\` + provider-only host egress proxy with proxy-side API-key injection for HTTP OpenCode providers, and a strict 4-host Google egress allowlist for \`gemini\`). Add \`--web\` only when explicitly allowing cloud web search tools. Keep machine-specific config in \`~/.config/omen/models.jsonc\`.
 `,
 }
 

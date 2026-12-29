@@ -64,6 +64,8 @@ test(
     chmodSync(join(root, 'agy'), 0o700)
     copyFileSync('tests/fixtures/codex', join(root, 'codex'))
     chmodSync(join(root, 'codex'), 0o700)
+    copyFileSync('tests/fixtures/gemini-run-mcp', join(root, 'gemini-run-mcp'))
+    chmodSync(join(root, 'gemini-run-mcp'), 0o700)
     writeFileSync(
       join(root, 'opencode'),
       `#!/usr/bin/env node
@@ -288,6 +290,7 @@ test(
         codex: 'signed_in',
         opencode: 'configured',
         agy: offline ? 'unverified' : 'signed_in',
+        gemini: 'signed_out',
       })
     }
     assert.equal(readFileSync(primary, 'utf8'), before, 'status must not modify the login template')

@@ -26,6 +26,7 @@ const fixture = join(tmp, 'cli')
 mkdirSync(fixture)
 for (const name of ['codex', 'opencode', 'agy'])
   symlinkSync(resolve('tests/fixtures/codex'), join(fixture, name))
+symlinkSync(resolve('tests/fixtures/gemini-run-mcp'), join(fixture, 'gemini-run-mcp'))
 process.env.PATH = fixture + ':' + process.env.PATH
 function setup() {
   const c = initial()
@@ -215,6 +216,34 @@ test('native launch argv differ only in the dedicated account mount', () => {
     assert.ok(!second.includes(profileHome(scoped, e)))
     assert.ok(!first.includes(process.env.HOME))
     assert.ok(!sandbox({ ...job, repo: { ...a, network: false } }).includes(profileHome(a, e)))
+    assert.ok(
+      !sandbox({ ...job, repo: { ...a, verify: ['true'] } }, true).includes(profileHome(a, e)),
+    )
+  }
+  {
+    const e = { ...s, engine: 'gemini' }
+    const job = {
+      workspace: { kind: 'reader', path: a.path, identity: 'a', writer: false },
+      repo: a,
+      attempt: 'native-gemini',
+      endpoint: e,
+    }
+    privateDir(dir(job.attempt))
+    const scoped = { ...a, accountScope: 'isolated' }
+    const first = sandbox(job),
+      second = sandbox({ ...job, repo: scoped })
+    assert.deepEqual(first, second)
+    assert.equal(first.at(-1), '/opt/omen/engine.js')
+    assert.ok(first.includes('/opt/gemini-run-mcp'))
+    assert.ok(first.includes('/opt/omen-bin/gemini-node'))
+    assert.ok(!first.includes(profileHome(a, e)))
+    assert.ok(!second.includes(profileHome(scoped, e)))
+    assert.ok(!first.includes(process.env.HOME))
+    assert.throws(
+      () => sandbox({ ...job, workspace: { kind: 'copy', path: a.path, writer: true } }),
+      /read-only/,
+    )
+    assert.throws(() => sandbox({ ...job, repo: { ...a, network: false } }), /read-only|network/)
     assert.ok(
       !sandbox({ ...job, repo: { ...a, verify: ['true'] } }, true).includes(profileHome(a, e)),
     )
