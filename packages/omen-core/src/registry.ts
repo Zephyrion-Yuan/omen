@@ -14,6 +14,10 @@ import {
   endpoint,
   name,
   sourceId,
+  engineSupportsAccess,
+  engineSupportsRole,
+  engineAllowsNetwork,
+  ENGINE_CAPABILITIES,
   type Config,
   type Engine,
   type Roster,
@@ -51,6 +55,26 @@ export function classify(model: string) {
   if (/^claude-opus-[\d-]+(?:-(?:low|medium|high|xhigh))?$/.test(m)) return ['opus', 4] as const
   if (/^deepseek-v[\d.]+-flash$/.test(m)) return ['flash', 1] as const
   if (/^deepseek-v[\d.]+-pro$/.test(m)) return ['pro', 2] as const
+  return ['unclassified', 0] as const
+}
+export function classifyForEngine(eng: Engine, model: string): readonly [string, number] {
+  if (eng !== 'gemini') return classify(model)
+  const raw = model.trim()
+  const lower = raw.toLowerCase()
+  const upper = raw.toUpperCase()
+  if (lower === 'carbon' || lower.startsWith('carbon-') || upper === 'MODE_CATEGORY_ULTRA')
+    return ['carbon', 4] as const
+  if (
+    lower === 'neon' ||
+    lower.startsWith('neon-') ||
+    upper === 'MODE_CATEGORY_PRO' ||
+    upper === 'MODE_CATEGORY_THINKING'
+  )
+    return ['neon', 3] as const
+  if (lower === 'helium' || lower.startsWith('helium-') || upper === 'MODE_CATEGORY_FAST')
+    return ['helium', 2] as const
+  if (lower === 'auto' || upper === 'MODE_CATEGORY_AUTO' || upper === 'MODE_CATEGORY_FLASH_LITE')
+    return ['gemini-auto', 1] as const
   return ['unclassified', 0] as const
 }
 export async function codexCatalog() {
@@ -123,14 +147,14 @@ export function namedSources(c: Config) {
     }
     check(!Object.hasOwn(sources, target), 'Duplicate source: ' + target)
     if (e.tier === 0 && e.pool === 'unclassified') {
-      const [pool, tier] = classify(e.model)
+      const [pool, tier] = classifyForEngine(e.engine, e.model)
       if (tier) {
         e.pool = pool
         e.tier = tier
         e.caps = [
           ...new Set([
             ...e.caps,
-            'code',
+            ...(ENGINE_CAPABILITIES[e.engine].allowedCaps.includes('code') ? ['code'] : []),
             'read',
             ...(tier >= 3 ? ['plan', 'reason'] : []),
             ...(tier === 4 ? ['audit'] : []),
@@ -190,20 +214,35 @@ export async function discover() {
   const sources: Config['sources'] = {},
     warnings: string[] = []
   const add = (eng: Engine, provider: string, model: string, efforts: string[] = []) => {
-    const [pool, tier] = classify(model)
+    const [pool, tier] = classifyForEngine(eng, model)
     const key = sourceName(eng, provider, model)
     const effort =
-      efforts.includes('xhigh') && tier === 4
-        ? 'xhigh'
-        : efforts.includes('high')
+      eng === 'gemini'
+        ? pool === 'carbon' || pool === 'neon'
           ? 'high'
-          : undefined
-    const caps = [
-      'read',
-      ...(tier >= 2 ? ['code'] : []),
-      ...(tier >= 3 ? ['plan', 'reason'] : []),
-      ...(tier === 4 ? ['audit'] : []),
-    ]
+          : pool === 'helium'
+            ? 'low'
+            : pool === 'gemini-auto'
+              ? 'auto'
+              : undefined
+        : efforts.includes('xhigh') && tier === 4
+          ? 'xhigh'
+          : efforts.includes('high')
+            ? 'high'
+            : undefined
+    const caps =
+      eng === 'gemini'
+        ? [
+            'read',
+            ...(tier >= 3 ? ['plan', 'reason'] : []),
+            ...(tier === 4 ? ['audit'] : []),
+          ]
+        : [
+            'read',
+            ...(tier >= 2 ? ['code'] : []),
+            ...(tier >= 3 ? ['plan', 'reason'] : []),
+            ...(tier === 4 ? ['audit'] : []),
+          ]
     const ep = endpoint.safeParse({
       engine: eng,
       provider,
@@ -212,6 +251,7 @@ export async function discover() {
       tier,
       caps,
       effort,
+      ...(eng === 'gemini' ? { quota: 'passive' as const } : {}),
       groups: [provider],
     })
     if (sourceId.safeParse(key).success && ep.success) {
@@ -223,13 +263,48 @@ export async function discover() {
         ) &&
         ((eng === 'codex' && ['sol', 'astra', 'terra'].includes(pool)) ||
           (eng === 'agy' && model.endsWith('-high') && pool === 'neon') ||
-          (eng === 'opencode' && model.endsWith('-free') && pool === 'flash'))
+          (eng === 'opencode' && model.endsWith('-free') && pool === 'flash') ||
+          (eng === 'gemini' && tier >= 3 && ['carbon', 'neon'].includes(pool)))
       )
         ep.data.enabled = true
       sources[key] = ep.data
       return true
     }
     return false
+  }
+  const canonicalGeminiModel = (entry: any): string | undefined => {
+    const modeCategory =
+      typeof entry === 'object' && entry && typeof entry.modeCategory === 'string'
+        ? entry.modeCategory.trim()
+        : ''
+    const displayName =
+      typeof entry === 'string'
+        ? entry.trim()
+        : typeof entry === 'object' && entry && typeof entry.displayName === 'string'
+          ? entry.displayName.trim()
+          : ''
+    const rawId =
+      typeof entry === 'object' && entry && typeof entry.id === 'string'
+        ? entry.id.trim()
+        : ''
+    for (const candidate of [modeCategory, rawId, displayName]) {
+      if (!candidate) continue
+      const [pool, tier] = classifyForEngine('gemini', candidate)
+      if (tier > 0) {
+        if (pool === 'carbon') return 'carbon'
+        if (pool === 'neon') return 'neon'
+        if (pool === 'helium') return 'helium'
+        if (pool === 'gemini-auto') return 'auto'
+      }
+    }
+    const basis = displayName || rawId
+    if (!basis) return undefined
+    const slug = basis
+      .toLowerCase()
+      .replace(/[^a-z0-9._-]+/g, '-')
+      .replace(/^[^a-z0-9]+|[-._]+$/g, '')
+      .slice(0, 80)
+    return slug || undefined
   }
   const headlessEnv: NodeJS.ProcessEnv = { ...process.env, BROWSER: '' }
   delete headlessEnv.DISPLAY
@@ -378,11 +453,86 @@ export async function discover() {
         }
         check(discovered > 0, 'No agy models discovered')
       },
+      async () => {
+        const { projectProfile } = await import('./profiles.js')
+        const scope = { accountScope: 'shared' as const, path: '' }
+        const ident = { engine: 'gemini' as const, account: 'default' }
+        const seed = await projectProfile(scope, ident, AbortSignal.timeout(5000))
+        let raw: string | undefined
+        let useHostFallback = false
+        try {
+          if (seed.files.length > 0) {
+            const entry = seed.files.find(
+              (f) => f.relative === '.local/state/gemini-run-mcp/auth.json',
+            )
+            if (!entry) throw Error('projected auth.json missing')
+            try {
+              raw = readFileSync(entry.fd, 'utf8')
+            } catch (e) {
+              throw Error('projected auth.json unreadable: ' + err(e))
+            }
+          } else {
+            useHostFallback = true
+          }
+        } finally {
+          seed.close()
+        }
+        if (useHostFallback) {
+          const dataDir =
+            process.env.GEMINI_MCP_DATA_DIR?.trim() ||
+            (process.env.XDG_STATE_HOME?.trim()
+              ? join(process.env.XDG_STATE_HOME.trim(), 'gemini-run-mcp')
+              : join(homedir(), '.local', 'state', 'gemini-run-mcp'))
+          const authPath = join(dataDir, 'auth.json')
+          if (!existsSync(authPath)) throw Error('auth.json not found at ' + authPath)
+          try {
+            raw = readFileSync(authPath, 'utf8')
+          } catch (e) {
+            throw Error('auth.json unreadable: ' + err(e))
+          }
+        }
+        let parsed: any
+        try {
+          parsed = JSON.parse(raw!)
+        } catch {
+          throw Error('auth.json contains invalid JSON')
+        }
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          throw Error('auth.json must contain a JSON object')
+        }
+        if (parsed.authStatus !== 'ok') {
+          const status =
+            typeof parsed.authStatus === 'string' && parsed.authStatus.trim()
+              ? parsed.authStatus.trim()
+              : 'missing'
+          throw Error(`authStatus is "${status}" (expected "ok")`)
+        }
+        if (!Array.isArray(parsed.models) || parsed.models.length === 0) {
+          throw Error('auth.json has empty models[]')
+        }
+        const seen = new Set<string>()
+        let discovered = 0
+        for (const m of parsed.models) {
+          const canonical = canonicalGeminiModel(m)
+          if (!canonical || seen.has(canonical)) continue
+          seen.add(canonical)
+          if (add('gemini', 'gemini', canonical)) discovered++
+        }
+        if (discovered === 0) {
+          throw Error('no valid gemini models in auth.json')
+        }
+      },
     ].map(async (f, i) => {
       try {
         await f()
-      } catch {
-        warnings.push(['codex cache', 'opencode', 'agy'][i] + ' discovery unavailable')
+      } catch (e) {
+        const label = ['codex cache', 'opencode', 'agy', 'gemini'][i]
+        const detail = e instanceof Error && e.message ? e.message : ''
+        warnings.push(
+          label === 'gemini' && detail
+            ? `${label} discovery unavailable: ${detail}`
+            : label + ' discovery unavailable',
+        )
       }
     }),
   )
@@ -417,12 +567,16 @@ export function validate(c: Config) {
   for (const e of Object.values(c.sources)) {
     check(!e.enabled || e.tier > 0, 'Classify source before enabling')
     check(
+      !(e.engine === 'gemini' && e.caps.includes('code')),
+      'Gemini engine is read-only and cannot have "code" capability',
+    )
+    check(
       !e.enabled || !e.pricing || c.money,
       'Configure global monetary budgets before enabling a priced endpoint',
     )
     check(
-      e.quota !== 'native' || e.engine !== 'opencode',
-      'OpenCode quota uses provider snapshots or passive errors',
+      e.quota !== 'native' || (e.engine !== 'opencode' && e.engine !== 'gemini'),
+      'OpenCode and Gemini quota use passive or manual snapshots',
     )
   }
   return c
@@ -553,6 +707,46 @@ export function subscribe(refresh: () => void) {
     clearTimeout(timer)
   }
 }
+export function explainIncompatibility(
+  cfg: Config,
+  spec: Submit,
+  role: string,
+  model: string | undefined,
+  nodeAccess: 'ro' | 'rw',
+): string | undefined {
+  if (!model || !Object.hasOwn(cfg.roles, role) || !Object.hasOwn(cfg.repos, spec.repo))
+    return undefined
+  const r = cfg.roles[role]
+  const repo = cfg.repos[spec.repo]
+  const rawTargets: [string, Config['sources'][string]][] = Object.hasOwn(cfg.sources, model)
+    ? [[model, cfg.sources[model]]]
+    : Object.entries(cfg.sources).filter(([, e]) => e.enabled && e.pool === model)
+  const targets = rawTargets.filter(([k, e]) => e.enabled && repoAllowsSource(cfg, repo, k))
+  if (!targets.length) return undefined
+  if (
+    targets.some(
+      ([, e]) =>
+        engineSupportsAccess(e.engine, nodeAccess) &&
+        engineSupportsRole(e.engine, r.caps, nodeAccess) &&
+        engineAllowsNetwork(e.engine, repo),
+    )
+  )
+    return undefined
+  const [, sample] = targets[0]
+  if (!engineSupportsAccess(sample.engine, nodeAccess)) {
+    return `Model "${model}" (${sample.engine}) is read-only and cannot run with access="${nodeAccess}". Use access="ro" or choose a writable engine (codex, opencode, agy).`
+  }
+  if (!engineSupportsRole(sample.engine, r.caps, nodeAccess)) {
+    const unsupported = r.caps.filter(
+      (cap) => !ENGINE_CAPABILITIES[sample.engine].allowedCaps.includes(cap),
+    )
+    return `Model "${model}" (${sample.engine}) is read-only and incompatible with role "${role}" (requires unsupported capabilities: ${unsupported.join(', ')}). Use a read-only role or choose a writable engine.`
+  }
+  if (!engineAllowsNetwork(sample.engine, repo)) {
+    return `Model "${model}" (${sample.engine}) requires network access, but repository "${spec.repo}" is offline. Re-authorize with \`omen repo ${spec.repo} --network\` or choose an offline-capable engine.`
+  }
+  return undefined
+}
 export type Score = { remaining: number | null; success: number; ewmaMs?: number | null }
 export class Router {
   readonly index = new Map<string, string[]>()
@@ -572,6 +766,7 @@ export class Router {
     score?: (key: string) => Score,
     model = spec.model,
     pinned = !!model && Object.hasOwn(this.cfg.sources, model),
+    nodeAccess: 'ro' | 'rw' = spec.access,
   ) {
     const c = this.cfg,
       r = c.roles[role],
@@ -593,6 +788,9 @@ export class Router {
             Object.hasOwn(c.sources, k) &&
             e.enabled &&
             repoAllowsSource(c, repo, k) &&
+            engineSupportsAccess(e.engine, nodeAccess) &&
+            engineSupportsRole(e.engine, r.caps, nodeAccess) &&
+            engineAllowsNetwork(e.engine, repo) &&
             (pinned || e.pool === p) &&
             (model ||
               (e.tier >= Math.max(r.tier, floor) &&

@@ -35,7 +35,16 @@ export function compile(a: Submit, maxNodes = 128) {
     goal: string,
     access = 'ro',
     deps: string[] = [],
-  ): NodeSpec => nodeSpec.parse({ id, role, goal, access, deps })
+    context?: Submit['context'],
+  ): NodeSpec =>
+    nodeSpec.parse({
+      id,
+      role,
+      goal,
+      access,
+      deps,
+      ...(context !== undefined ? { context } : {}),
+    })
   check(!a.nodes || a.workflow === 'single', 'Conflicting workflows')
   if (a.nodes) return validateGraph(a.nodes, a.access, maxNodes)
   switch (a.workflow) {
@@ -74,6 +83,8 @@ export function compile(a: Submit, maxNodes = 128) {
           a.role || (a.model && a.access === 'rw' ? 'core_coder' : 'scout'),
           a.goal,
           a.access,
+          [],
+          a.context,
         ),
       ]
   }

@@ -257,16 +257,29 @@ export class SharedBox {
               if (firstTextAt === undefined && isModelTextEvent(x.event)) firstTextAt = now
               const ev = x.event,
                 d = ev.data ?? ev.properties ?? {},
-                sid =
-                  ev.params?.threadId ??
-                  d.sessionID ??
-                  d.session?.id ??
-                  ev.sessionID ??
-                  ev.durable?.aggregateID
-              const tid = ev.params?.turnId ?? ev.params?.turn?.id
-              if (typeof sid === 'string' && (!session || (!turn && typeof tid === 'string'))) {
+                isGeminiRouted = ev.type === 'gemini.routed',
+                sid = isGeminiRouted
+                  ? ev.conversationId || ev.sessionId
+                  : (ev.params?.threadId ??
+                    d.sessionID ??
+                    d.session?.id ??
+                    ev.sessionID ??
+                    ev.durable?.aggregateID)
+              const tid = isGeminiRouted
+                ? ev.runId
+                : (ev.params?.turnId ?? ev.params?.turn?.id)
+              const upgradedGeminiCid =
+                isGeminiRouted &&
+                typeof ev.conversationId === 'string' &&
+                ev.conversationId.length > 0 &&
+                session !== ev.conversationId
+              if (
+                typeof sid === 'string' &&
+                sid.length > 0 &&
+                (!session || (!turn && typeof tid === 'string') || upgradedGeminiCid)
+              ) {
                 session = sid
-                if (typeof tid === 'string') turn = tid
+                if (typeof tid === 'string' && tid.length > 0) turn = tid
                 try {
                   bound(session, turn)
                 } catch {}

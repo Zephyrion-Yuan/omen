@@ -34,8 +34,36 @@ import { authorized } from './fingerprints.js'
 import { kernelLock, resources, statStamp, verifyWorkspace } from './work.js'
 import { tryPermit } from './resources.js'
 import { execute } from './sandbox.js'
+import { isCodeReviewRole } from './gemini-context.js'
 import { SharedBox } from './shared-box.js'
 import type { Job, Outcome } from './types.js'
+
+function enforceGeminiContextEvidence(j: Job, out: Outcome): Outcome {
+  if (
+    j.workspace.writer ||
+    j.endpoint.engine !== 'gemini' ||
+    out.fault ||
+    !(isCodeReviewRole(j.role) || Boolean(j.expectedWriter))
+  ) {
+    return out
+  }
+  const ev = out.contextEvidence
+  const valid =
+    Boolean(ev) &&
+    Array.isArray(ev?.files) &&
+    (ev.files.length > 0 || (typeof ev.gitDiffBytes === 'number' && ev.gitDiffBytes > 0)) &&
+    !ev.truncated
+  if (!valid) {
+    return {
+      ...out,
+      fault: 'task',
+      verified: false,
+      verifiedDigest: undefined,
+      reason: 'GEMINI_CONTEXT_EVIDENCE_MISSING: review completed without verified context delivery',
+    }
+  }
+  return out
+}
 
 // Keep Reader cold-start graph lean: lazily load Writer verification (`supervisor.js`)
 // only when a Writer attempt actually needs post-turn verification.
@@ -54,21 +82,24 @@ async function finalizeOutcome(j: Job, result: Outcome, ctrl: AbortController): 
     if (!out.fault) {
       if (!out.answer.trim()) out = { ...out, fault: 'task', reason: 'Empty result' }
       else {
-        if (j.expectedWriter) {
-          try {
-            check(Boolean(j.readerView), 'Missing frozen reader view')
-            verifyWorkspace(j)
-          } catch (e) {
-            return {
-              ...out,
-              verified: false,
-              verifiedDigest: undefined,
-              reason:
-                'WRITER_CHECKPOINT_MISMATCH: ' + (e instanceof Error ? e.message : String(e)),
+        out = enforceGeminiContextEvidence(j, out)
+        if (!out.fault) {
+          if (j.expectedWriter) {
+            try {
+              check(Boolean(j.readerView), 'Missing frozen reader view')
+              verifyWorkspace(j)
+            } catch (e) {
+              return {
+                ...out,
+                verified: false,
+                verifiedDigest: undefined,
+                reason:
+                  'WRITER_CHECKPOINT_MISMATCH: ' + (e instanceof Error ? e.message : String(e)),
+              }
             }
           }
+          out = { ...out, verified: (out.deniedOps ?? 0) === 0 }
         }
-        out = { ...out, verified: (out.deniedOps ?? 0) === 0 }
       }
     }
     return out
@@ -378,6 +409,11 @@ async function accept(a: string) {
       atomicFast(join(folder, 'cgroup'), group)
       writeFileSync(join(folder, 'operations'), '', { flag: 'wx' })
       check(!draining && active.size <= width && authorized(loadCached().cfg, j), 'Revoked or full host')
+      if (j.endpoint.engine === 'gemini')
+        check(
+          !j.workspace.writer && j.repo.network,
+          'Gemini engine is read-only and requires network authorization',
+        )
       check(!j.repo.network || j.generation === generation(j.repo, j.endpoint), 'Stale generation')
       for (const key of resources(j.workspace)) kernelLock(join(state, 'lock-' + hash(key)))
       if (!j.workspace.writer && j.expectedWriter) {
@@ -434,6 +470,7 @@ async function accept(a: string) {
                       : !earlyOutcome.fault
                         ? { ...earlyOutcome, verified: true }
                         : earlyOutcome
+                checked = enforceGeminiContextEvidence(j, checked)
                 if (!checked.fault && checked.verified && j.expectedWriter) {
                   try {
                     check(Boolean(j.readerView), 'Missing frozen reader view')

@@ -56,7 +56,13 @@ import {
 import { computeEnvFingerprint, resolveFacts } from './facts.js'
 import { toolRoot, inside } from './project.js'
 import { resolveProjectTools } from './toolchain.js'
-import { binary, planDepMounts, type PlannedDepMount, type StartedBox } from './sandbox.js'
+import {
+  binary,
+  planDepMounts,
+  resolveEngineLaunch,
+  type PlannedDepMount,
+  type StartedBox,
+} from './sandbox.js'
 import type { Endpoint, Job } from './types.js'
 
 const dist = realpathSync(dirname(fileURLToPath(import.meta.url)))
@@ -787,6 +793,12 @@ export async function startDarwinBox(
   const online = job.repo.network && !test
   const w = job.workspace
   const e = job.endpoint
+  if (!test && e.engine === 'gemini') {
+    check(
+      !w.writer && job.repo.network,
+      'Gemini engine is read-only and requires network authorization',
+    )
+  }
   const facts = job.facts ?? resolveFacts(job.repo, w.writer)
   const effectiveDeps = facts.deps
   const effectiveToolDirs = facts.toolDirs
@@ -1050,11 +1062,19 @@ export async function startDarwinBox(
     }
 
     let engineBin = ''
+    let geminiNode = ''
     if (!test) {
-      engineBin = binary(e.engine)
-      readRoots.push(...engineReadRoots(engineBin))
-      if (e.engine === 'codex') {
-        mkdirSync(join(dirs.homeDir, '.codex/shell_snapshots'), { recursive: true, mode: 0o700 })
+      if (e.engine === 'gemini') {
+        const launch = resolveEngineLaunch('gemini')
+        engineBin = launch.entryPath
+        geminiNode = launch.runtimeNode
+        readRoots.push(launch.packageDir, dirname(launch.runtimeNode))
+      } else {
+        engineBin = binary(e.engine)
+        readRoots.push(...engineReadRoots(engineBin))
+        if (e.engine === 'codex') {
+          mkdirSync(join(dirs.homeDir, '.codex/shell_snapshots'), { recursive: true, mode: 0o700 })
+        }
       }
     }
 
@@ -1133,6 +1153,7 @@ export async function startDarwinBox(
         ? { SSH_CONNECTION: '127.0.0.1 0 127.0.0.1 0', BROWSER: '' }
         : {}),
       ...(engineBin ? { OMEN_ENGINE_BIN: engineBin } : {}),
+      ...(geminiNode ? { OMEN_GEMINI_NODE: geminiNode } : {}),
       ...(openCodePort ? { OMEN_OPENCODE_PORT: String(openCodePort) } : {}),
       ...(stagedArchivePath ? { OMEN_ARCHIVE_PATH: stagedArchivePath } : {}),
       ...(online && e.engine === 'opencode' && e.provider === 'ollama'

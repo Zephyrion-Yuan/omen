@@ -1,11 +1,15 @@
 import { securityFingerprint } from '../fingerprints.js'
 import type { Endpoint, Job, Outcome, Fault } from '../types.js'
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
+import { chmodSync, copyFileSync, existsSync, mkdirSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { homedir } from 'node:os'
 import { once } from 'node:events'
 import { createInterface } from 'node:readline'
 import { randomUUID } from 'node:crypto'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { CodexMux } from './codex-mux.js'
+import { GeminiMux } from './gemini-mux.js'
 import { OpenCodeMux } from './opencode-mux.js'
 import { nativeRules, directoryScopes, agyPolicy } from '../policy.js'
 import { check, prepareFailure } from '../paths.js'
@@ -432,10 +436,45 @@ export function agyArgs(e: Endpoint, write: boolean, session?: string, web = fal
     JSON.stringify(agyPolicy(write, web)),
   ]
 }
+export function prepareGeminiHostState(
+  width: number,
+  timeoutMs: number,
+  baseDir = '/tmp/omen-gemini-state',
+) {
+  mkdirSync(baseDir, { recursive: true, mode: 0o700 })
+  for (const sub of ['sessions', 'outputs', 'slots']) {
+    mkdirSync(join(baseDir, sub), { recursive: true, mode: 0o700 })
+  }
+  const srcAuth = join(homedir(), '.local/state/gemini-run-mcp/auth.json')
+  const dstAuth = join(baseDir, 'auth.json')
+  if (srcAuth !== dstAuth && existsSync(srcAuth)) {
+    copyFileSync(srcAuth, dstAuth)
+    chmodSync(dstAuth, 0o600)
+  }
+  const configPath = join(baseDir, 'config.json')
+  const safeTimeout = Number.isFinite(timeoutMs) ? timeoutMs : 60000
+  writeFileSync(
+    configPath,
+    JSON.stringify({
+      dataDir: baseDir,
+      proxy: '',
+      maxConcurrent: Math.max(1, width),
+      autoRefresh: false,
+      defaultWaitMs: 30000,
+      maxWaitMs: 120000,
+      timeoutMs: Math.max(60000, safeTimeout),
+      maxTimeoutMs: Math.max(1800000, safeTimeout),
+    }),
+    { mode: 0o600 },
+  )
+  return { dataDir: baseDir, configPath }
+}
 export class Connection {
   private child?: ChildProcessWithoutNullStreams
   private codex?: CodexMux
   private open?: OpenCodeMux
+  private gemini?: GeminiMux
+  private geminiDataDir?: string
   private base?: string
   private password = ''
   private contract = ''
@@ -447,6 +486,8 @@ export class Connection {
     const p = this.child
     this.child = undefined
     this.base = undefined
+    this.gemini = undefined
+    this.geminiDataDir = undefined
     this.open?.close()
     if (!p) return
     p.stdin.end()
@@ -465,6 +506,36 @@ export class Connection {
   }
   private async start(j: Job) {
     const engine = j.endpoint.engine
+    if (engine === 'gemini') {
+      const { dataDir, configPath } = prepareGeminiHostState(
+        j.width ?? 1,
+        j.timeout,
+        process.env.OMEN_GEMINI_DATA_DIR || '/tmp/omen-gemini-state',
+      )
+      this.geminiDataDir = dataDir
+      const p = (this.child = spawn(process.env.OMEN_GEMINI_NODE || process.execPath, [this.exe], {
+        cwd: this.cwd,
+        stdio: 'pipe',
+        env: {
+          ...process.env,
+          GEMINI_MCP_DATA_DIR: dataDir,
+          GEMINI_MCP_CONFIG: configPath,
+        },
+      }))
+      p.on('error', () => {})
+      p.stderr.on('data', (b) => {
+        process.stderr.write(b)
+      })
+      p.stdin.on('error', () => {})
+      try {
+        await once(p, 'spawn')
+      } catch (e) {
+        this.child = undefined
+        throw e
+      }
+      this.gemini = new GeminiMux(p, this.cwd, this.geminiDataDir, this.fatal)
+      return
+    }
     const args =
       engine === 'codex'
         ? ['app-server', '--stdio', '-c', 'features.shell_snapshot=false']
@@ -583,15 +654,20 @@ export class Connection {
       return prepareFailure(signal?.aborted ? 'Cancelled before start' : e)
     }
     if (signal?.aborted) return prepareFailure('Cancelled before start')
-    const cancel = () => this.codex?.cancel(j.attempt)
+    const cancel = () => {
+      this.codex?.cancel(j.attempt)
+      this.gemini?.cancel(j.attempt)
+    }
     signal?.addEventListener('abort', cancel, { once: true })
     try {
-      if (!this.codex && !this.open) started?.()
+      if (!this.codex && !this.open && !this.gemini) started?.()
       const out = this.codex
         ? await this.codex.run(j, emit, started)
         : this.open
           ? await openCode(j, emit, this.base!, this.password, this.cwd, this.open, signal, started)
-          : await agy(this.child!, j, emit)
+          : this.gemini
+            ? await this.gemini.run(j, emit, started, signal)
+            : await agy(this.child!, j, emit)
       return { ...out, warm }
     } finally {
       signal?.removeEventListener('abort', cancel)

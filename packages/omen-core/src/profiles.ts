@@ -100,18 +100,20 @@ export function allowedProfileFiles(eng: Identity['engine']): readonly string[] 
           '.config/opencode/opencode.json',
           '.config/opencode/opencode.jsonc',
         ]
-      : [
-          '.gemini/oauth_creds.json',
-          '.gemini/google_accounts.json',
-          '.gemini/config/config.json',
-          '.config/antigravity/credential-user-scope',
-          '.gemini/antigravity-cli/antigravity-oauth-token-unified',
-          '.gemini/antigravity-cli/antigravity-oauth-token-unified-session',
-          '.gemini/antigravity-cli/settings.json',
-          '.gemini/antigravity-cli/auth.json',
-          '.gemini/antigravity-cli/oauth_creds.json',
-          '.gemini/antigravity-cli/credentials.json',
-        ]
+      : eng === 'gemini'
+        ? ['.local/state/gemini-run-mcp/auth.json']
+        : [
+            '.gemini/oauth_creds.json',
+            '.gemini/google_accounts.json',
+            '.gemini/config/config.json',
+            '.config/antigravity/credential-user-scope',
+            '.gemini/antigravity-cli/antigravity-oauth-token-unified',
+            '.gemini/antigravity-cli/antigravity-oauth-token-unified-session',
+            '.gemini/antigravity-cli/settings.json',
+            '.gemini/antigravity-cli/auth.json',
+            '.gemini/antigravity-cli/oauth_creds.json',
+            '.gemini/antigravity-cli/credentials.json',
+          ]
 }
 export const IMPORT_STAGE_PREFIX = '.omen-import-stage-'
 export function findStrandedImports(root: string): string[] {

@@ -1,6 +1,7 @@
 import { createInterface } from 'node:readline'
 import { createServer as createTcpServer, createConnection, type Server as TcpServer } from 'node:net'
 import { createServer as createHttpServer, request as httpRequest, type Server as HttpServer } from 'node:http'
+import { join } from 'node:path'
 import { Connection } from './adapters/engines.js'
 import { Worker } from 'node:worker_threads'
 import { restoreSession } from './sessions.js'
@@ -9,6 +10,10 @@ import { setImmediate as yieldLoop } from 'node:timers/promises'
 import { err, prepareFailure } from './paths.js'
 import { MAX_MUX_WIDTH } from './limits-const.js'
 import type { Job, Outcome } from './types.js'
+process.env.OMEN_GEMINI_DATA_DIR ||=
+  process.platform === 'darwin'
+    ? join(process.env.TMPDIR || '/tmp', 'omen-gemini-state')
+    : '/tmp/omen-gemini-state'
 const out = (frame: unknown) => process.stdout.write(JSON.stringify(frame) + '\n')
 const active = new Map<string, AbortController>()
 const pending = new Set<Promise<void>>()

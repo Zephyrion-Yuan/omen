@@ -7,13 +7,14 @@ import {
   openSync,
   realpathSync,
   lstatSync,
+  readFileSync,
   readlinkSync,
   createWriteStream,
   appendFileSync,
   type WriteStream,
 } from 'node:fs'
 import { rename, unlink } from 'node:fs/promises'
-import { dirname, join, resolve, sep } from 'node:path'
+import { basename, dirname, join, resolve, sep } from 'node:path'
 import { createRequire } from 'node:module'
 import { fileURLToPath } from 'node:url'
 import { spawn, spawnSync } from 'node:child_process'
@@ -87,17 +88,169 @@ export function resolveCodexNativeBinary(
   return candidates.find(existsSync)
 }
 
+export function engineBinaryName(eng: Engine): string {
+  return eng === 'gemini' ? 'gemini-run-mcp' : eng
+}
+
 export function binary(engine: Engine) {
+  const name = engineBinaryName(engine)
   const found = process.env.PATH?.split(':')
     .filter((x) => x.startsWith('/'))
-    .map((x) => join(x, engine))
+    .map((x) => join(x, name))
     .find(existsSync)
-  check(found, 'Engine missing: ' + engine)
+  check(found, 'Engine missing: ' + name)
   const path = realpathSync(found)
   if (engine !== 'codex' || !path.endsWith('.js')) return path
   const native = resolveCodexNativeBinary(path)
   check(native, 'Native codex binary unavailable')
   return native
+}
+
+const globalProxySupportCache = new Map<string, boolean>()
+
+export function nodeSupportsGlobalProxy(nodeBin: string): boolean {
+  let key: string
+  try {
+    key = realpathSync(nodeBin)
+    const st = lstatSync(key)
+    if (!st.isFile()) return false
+    accessSync(key, constants.X_OK)
+  } catch {
+    return false
+  }
+  const cached = globalProxySupportCache.get(key)
+  if (cached !== undefined) return cached
+  const res = spawnSync(
+    key,
+    [
+      '-e',
+      "const h=require('node:http');process.exit(typeof h.setGlobalProxyFromEnv==='function'?0:1)",
+    ],
+    { timeout: 5000, stdio: 'ignore' },
+  )
+  const ok = !res.error && res.status === 0
+  if (!res.error || (res.error as NodeJS.ErrnoException).code !== 'ETIMEDOUT') {
+    globalProxySupportCache.set(key, ok)
+  }
+  return ok
+}
+
+export function packageRequiresGlobalProxy(entryPath: string): boolean {
+  try {
+    let resolvedEntry = entryPath
+    try {
+      resolvedEntry = realpathSync(entryPath)
+    } catch {}
+    const transportPath = join(dirname(resolvedEntry), 'transport.mjs')
+    const st = lstatSync(transportPath, { throwIfNoEntry: false })
+    if (!st || !st.isFile()) return false
+    return readFileSync(transportPath, 'utf8').includes('setGlobalProxyFromEnv')
+  } catch {
+    return false
+  }
+}
+
+export function resolveGeminiNode(entryPath: string): string {
+  if (!packageRequiresGlobalProxy(entryPath)) return realpathSync(process.execPath)
+  const rawCandidates: string[] = []
+  const envNode = process.env.OMEN_GEMINI_NODE?.trim()
+  if (envNode) rawCandidates.push(envNode)
+  rawCandidates.push(process.execPath)
+  for (const dirEntry of process.env.PATH?.split(':') ?? []) {
+    if (dirEntry.startsWith('/')) rawCandidates.push(join(dirEntry, 'node'))
+  }
+  const seen = new Set<string>()
+  for (const raw of rawCandidates) {
+    let cand: string
+    try {
+      cand = realpathSync(raw)
+      const st = lstatSync(cand)
+      if (!st.isFile()) continue
+      accessSync(cand, constants.X_OK)
+    } catch {
+      continue
+    }
+    if (seen.has(cand)) continue
+    seen.add(cand)
+    if (nodeSupportsGlobalProxy(cand)) return cand
+  }
+  throw Error(
+    'Gemini engine requires Node.js with http.setGlobalProxyFromEnv (Node >=24.14.0 or >=25.4.0); set OMEN_GEMINI_NODE or install Node 24.14+ on PATH',
+  )
+}
+
+export function inspectGeminiRuntime(): {
+  available: boolean
+  binary?: string
+  node?: string
+  requiresGlobalProxy?: boolean
+  reason?: string
+} {
+  let entryPath: string | undefined
+  let requiresGlobalProxy: boolean | undefined
+  try {
+    entryPath = binary('gemini')
+    const packageDir = dirname(entryPath)
+    const st = lstatSync(packageDir, { throwIfNoEntry: false })
+    check(
+      Boolean(
+        st &&
+          st.isDirectory() &&
+          !st.isSymbolicLink() &&
+          realpathSync(packageDir) === packageDir,
+      ),
+      'Gemini package directory is not a real directory: ' + packageDir,
+    )
+    requiresGlobalProxy = packageRequiresGlobalProxy(entryPath)
+    const node = resolveGeminiNode(entryPath)
+    return { available: true, binary: entryPath, node, requiresGlobalProxy }
+  } catch (e) {
+    return {
+      available: false,
+      ...(entryPath ? { binary: entryPath } : {}),
+      ...(requiresGlobalProxy !== undefined ? { requiresGlobalProxy } : {}),
+      reason: err(e),
+    }
+  }
+}
+
+export type GeminiEngineLaunchSpec = {
+  engine: 'gemini'
+  entryPath: string
+  packageDir: string
+  runtimeNode: string
+}
+
+export type StandardEngineLaunchSpec = {
+  engine: Exclude<Engine, 'gemini'>
+  entryPath: string
+  packageDir?: undefined
+  runtimeNode?: undefined
+}
+
+export type EngineLaunchSpec = GeminiEngineLaunchSpec | StandardEngineLaunchSpec
+
+export function resolveEngineLaunch(engine: 'gemini'): GeminiEngineLaunchSpec
+export function resolveEngineLaunch(engine: Exclude<Engine, 'gemini'>): StandardEngineLaunchSpec
+export function resolveEngineLaunch(engine: Engine): EngineLaunchSpec
+export function resolveEngineLaunch(engine: Engine): EngineLaunchSpec {
+  const entryPath = binary(engine)
+  if (engine === 'gemini') {
+    const packageDir = dirname(entryPath)
+    const st = lstatSync(packageDir, { throwIfNoEntry: false })
+    check(
+      Boolean(
+        st &&
+          st.isDirectory() &&
+          !st.isSymbolicLink() &&
+          realpathSync(packageDir) === packageDir,
+      ),
+      'Gemini package directory is not a real directory: ' + packageDir,
+    )
+    const runtimeNode = resolveGeminiNode(entryPath)
+    return { engine, entryPath, packageDir, runtimeNode }
+  }
+  return { engine, entryPath }
 }
 // One base namespace for login, quota and task execution. No host HOME or environment.
 function namespace(keepEnv: boolean, interactive = false) {
@@ -168,6 +321,23 @@ function injectFiles(seed?: Projection) {
   return opts
 }
 function engineMounts(engine: Engine) {
+  if (engine === 'gemini') {
+    const launch = resolveEngineLaunch('gemini')
+    return [
+      '--ro-bind',
+      launch.packageDir,
+      '/opt/gemini-run-mcp',
+      '--setenv',
+      'OMEN_ENGINE_BIN',
+      '/opt/gemini-run-mcp/' + basename(launch.entryPath),
+      '--ro-bind',
+      launch.runtimeNode,
+      '/opt/omen-bin/gemini-node',
+      '--setenv',
+      'OMEN_GEMINI_NODE',
+      '/opt/omen-bin/gemini-node',
+    ]
+  }
   const bin = binary(engine)
   const mounts = ['--ro-bind', bin, '/opt/engine']
   if (engine === 'codex') {
@@ -1041,6 +1211,12 @@ export function planDepMounts(
 
 export function sandbox(job: Job, test = false, seed?: Projection, egress?: EgressMount) {
   const { workspace: w, endpoint: e } = job
+  if (!test && e.engine === 'gemini') {
+    check(
+      !w.writer && job.repo.network,
+      'Gemini engine is read-only and requires network authorization',
+    )
+  }
   const effectiveToolDirs =
     job.facts?.toolDirs ?? [...new Set([...(job.repo.toolDirs ?? []), ...detectToolDirs(job.repo.path)])]
   const effectiveDeps =

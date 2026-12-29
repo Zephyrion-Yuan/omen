@@ -33,12 +33,13 @@ export function sanitizePathText(raw: unknown, maxLen = 4096): string | undefine
   return sliceSafeLength(clean, maxLen) || undefined
 }
 
-type ClientFamily = 'agy' | 'codex' | 'claude' | 'opencode'
+type ClientFamily = 'agy' | 'codex' | 'claude' | 'opencode' | 'gemini'
 
 const AGY_FAMILY_RE = /(^|[^a-z0-9])(antigravity|agy)([^a-z0-9]|$)/
 const CODEX_FAMILY_RE = /(^|[^a-z0-9])codex([^a-z0-9]|$)/
 const CLAUDE_FAMILY_RE = /(^|[^a-z0-9])(claude|claudecode)([^a-z0-9]|$)/
 const OPENCODE_FAMILY_RE = /(^|[^a-z0-9])(opencode|open-code)([^a-z0-9]|$)/
+const GEMINI_FAMILY_RE = /\bgemini(?:-run-mcp|-cli)?\b/i
 
 function inferClientFamily(client: string | undefined): ClientFamily | undefined {
   if (!client) return undefined
@@ -47,6 +48,7 @@ function inferClientFamily(client: string | undefined): ClientFamily | undefined
   if (CODEX_FAMILY_RE.test(lower)) return 'codex'
   if (CLAUDE_FAMILY_RE.test(lower)) return 'claude'
   if (OPENCODE_FAMILY_RE.test(lower)) return 'opencode'
+  if (GEMINI_FAMILY_RE.test(lower)) return 'gemini'
   return undefined
 }
 
@@ -62,6 +64,7 @@ function resolveClientAndConversation(
     codex: sanitizeText(env.CODEX_THREAD_ID, 128),
     claude: sanitizeText(env.CLAUDE_SESSION_ID, 128),
     opencode: sanitizeText(env.OPENCODE_SESSION_ID, 128),
+    gemini: sanitizeText(env.GEMINI_SESSION_ID || env.GEMINI_CLI_SESSION_ID, 128),
   }
   const explicitFamily = inferClientFamily(explicitClient)
   if (explicitClient) {
@@ -73,7 +76,7 @@ function resolveClientAndConversation(
     return { client: explicitClient }
   }
   // 1. Prioritize explicit conversation/session IDs over generic runtime/config vars.
-  for (const fam of ['agy', 'codex', 'claude', 'opencode'] as const) {
+  for (const fam of ['agy', 'codex', 'claude', 'opencode', 'gemini'] as const) {
     if (familyConv[fam]) return { client: fam, conversationId: familyConv[fam] }
   }
   // 2. Fall back to runtime-only markers (never global config paths like CODEX_HOME).
@@ -81,6 +84,7 @@ function resolveClientAndConversation(
   if (env.CLAUDECODE) return { client: 'claude' }
   if (env.CODEX_SANDBOX) return { client: 'codex' }
   if (env.OPENCODE) return { client: 'opencode' }
+  if (env.GEMINI_CLI) return { client: 'gemini' }
   return { client: via === 'cli' ? 'omen-cli' : via === 'mcp' ? 'mcp' : 'unknown' }
 }
 

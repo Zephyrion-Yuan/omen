@@ -2,9 +2,29 @@ import { realpathSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { hash, stable } from './paths.js'
 import { gitProjectionIdentity } from './git-capability.js'
-import type { Job, Repo, Endpoint, Config } from './types.js'
+import type { Job, Repo, Endpoint, Config, Engine } from './types.js'
 
-// Keep zero external package dependencies: also imported inside isolated engine.js sandbox.
+// Keep zero external package dependencies: also imported inside isolated engine.js sandbox
+// (runtime imports from ./types.js pull in zod, which is not mounted under /opt/omen).
+const ENGINE_POLICY: Record<
+  Engine,
+  { readonly writable: boolean; readonly requiresNetwork: boolean }
+> = {
+  codex: { writable: true, requiresNetwork: false },
+  opencode: { writable: true, requiresNetwork: false },
+  agy: { writable: true, requiresNetwork: false },
+  gemini: { writable: false, requiresNetwork: true },
+}
+function engineSupportsAccess(eng: Engine, acc: 'ro' | 'rw'): boolean {
+  const policy = ENGINE_POLICY[eng]
+  if (!policy) return false
+  return acc === 'ro' || policy.writable
+}
+function engineAllowsNetwork(eng: Engine, repo: Pick<Repo, 'network'>): boolean {
+  const policy = ENGINE_POLICY[eng]
+  if (!policy) return false
+  return !policy.requiresNetwork || Boolean(repo.network)
+}
 function explicitVerify(verify?: string[]): string[] {
   if (!verify?.length) return []
   return verify.filter((v) => v !== '@integrity')
@@ -32,7 +52,7 @@ export function securityFingerprint(repo: Repo, e: Endpoint, writer: boolean) {
       explicitDeps: [...(repo.deps ?? [])].sort(),
       verify: writer && verify.length ? verify : undefined,
       cacheVerification: writer && repo.cacheVerification,
-      repoEgressHosts: [...(repo.egressHosts ?? [])].sort(),
+      repoEgressHosts: e.engine === 'gemini' ? [] : [...(repo.egressHosts ?? [])].sort(),
       endpointEgressHosts: [...(e.egressHosts ?? [])].sort(),
       engine: e.engine,
       provider: e.provider,
@@ -97,6 +117,11 @@ export function authorized(cfg: Config, j: Job) {
     repo.path !== old.path ||
     !allowsSource(cfg, repo, j.source) ||
     (j.workspace.writer && !repo.write)
+  )
+    return false
+  if (
+    !engineSupportsAccess(e.engine, j.workspace.writer ? 'rw' : 'ro') ||
+    !engineAllowsNetwork(e.engine, repo)
   )
     return false
   // A grant expansion cannot expand an already running sandbox; any narrowing revokes immediately.

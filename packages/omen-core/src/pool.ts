@@ -2,7 +2,7 @@ import { environmentFingerprint, securityFingerprint } from './fingerprints.js'
 import { hash, socketDir, stable } from './paths.js'
 import { join } from 'node:path'
 import { profileKey } from './profiles.js'
-import type { Job, Limits } from './types.js'
+import { engineSessionMiB, type Job, type Limits } from './types.js'
 export function domain(j: Job) {
   return hash(
     stable([
@@ -30,8 +30,7 @@ export function eligible(j: Job) {
 }
 export function layout(j: Job, l: Limits) {
   const width = eligible(j) ? l.maxMux[j.endpoint.engine] : 1
-  const extra =
-    width > 1 ? (j.endpoint.engine === 'codex' ? l.codexSessionMiB : l.opencodeSessionMiB) : 0
+  const extra = width > 1 ? engineSessionMiB(l, j.endpoint.engine) : 0
   const key = eligible(j) ? hash(stable([domain(j), width, extra])) : j.attempt
   return { width, extra, key }
 }

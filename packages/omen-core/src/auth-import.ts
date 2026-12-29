@@ -35,6 +35,29 @@ import {
 const MAX_FILE_BYTES = 8 * 1024 * 1024
 const SENTINEL = 'omen-proxy-injected'
 const RESERVED_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
+const GEMINI_AUTH_REL = '.local/state/gemini-run-mcp/auth.json'
+const GEMINI_AUTH_ALLOWED_KEYS = new Set([
+  'email',
+  'gaiaId',
+  'authuser',
+  'cookie',
+  'bl',
+  'apiKey',
+  'serverToken',
+  'fSid',
+  'snlm0e',
+  'rpcPrefix',
+  'uploadUrl',
+  'uploadFeed',
+  'uploadPctx',
+  'gqlSignature',
+  'graphqlXsrf',
+  'xsrfValid',
+  'locale',
+  'models',
+  'updatedAt',
+  'authStatus',
+])
 const OPENCODE_CONFIG_TOP_KEYS = new Set(['$schema', 'providers', 'provider', 'model', 'small_model'])
 const OPENCODE_KEEP_TABLES = new Set([
   'credential',
@@ -64,7 +87,7 @@ const CREDENTIAL_BEARING_FILES: Record<Identity['engine'], Set<string>> = {
     '.gemini/antigravity-cli/oauth_creds.json',
     '.gemini/antigravity-cli/credentials.json',
   ]),
-  gemini: new Set(['.local/state/gemini-run-mcp/auth.json']),
+  gemini: new Set([GEMINI_AUTH_REL]),
 }
 
 function quoteIdent(name: string) {
@@ -176,6 +199,10 @@ function sourceMapping(eng: Identity['engine'], from?: string) {
       ? resolveEnvDir('XDG_CONFIG_HOME')
       : undefined
   const xdgData = !explicit && eng === 'opencode' ? resolveEnvDir('XDG_DATA_HOME') : undefined
+  const geminiDataDir =
+    !explicit && eng === 'gemini' ? resolveEnvDir('GEMINI_MCP_DATA_DIR') : undefined
+  const xdgState =
+    !explicit && eng === 'gemini' && !geminiDataDir ? resolveEnvDir('XDG_STATE_HOME') : undefined
 
   return allowedProfileFiles(eng).map((rel) => {
     let root = baseRoot
@@ -192,6 +219,14 @@ function sourceMapping(eng: Identity['engine'], from?: string) {
     } else if (eng === 'agy' && xdgConfig && rel.startsWith('.config/antigravity/')) {
       root = xdgConfig
       full = join(xdgConfig, rel.slice('.config/'.length))
+    } else if (eng === 'gemini' && rel === GEMINI_AUTH_REL) {
+      if (geminiDataDir) {
+        root = geminiDataDir
+        full = join(geminiDataDir, 'auth.json')
+      } else if (xdgState) {
+        root = xdgState
+        full = join(xdgState, 'gemini-run-mcp', 'auth.json')
+      }
     }
     return { rel, root, full }
   })
@@ -812,6 +847,52 @@ function parseStrictJsonObject(buf: Buffer, label: string): Record<string, any> 
   return parsed as Record<string, any>
 }
 
+export function sanitizeGeminiAuth(buf: Buffer, label: string): Buffer {
+  const parsed = parseStrictJsonObject(buf, label)
+  check(
+    typeof parsed.cookie === 'string' && parsed.cookie.trim().length > 0,
+    'Gemini auth.json missing non-empty cookie',
+  )
+  check(
+    parsed.authStatus === 'ok',
+    'Gemini auth.json is not authenticated (authStatus !== "ok")',
+  )
+  check(
+    Boolean(
+      isNonEmptyString(parsed.email) ||
+        isNonEmptyString(parsed.gaiaId) ||
+        isNonEmptyString(parsed.snlm0e),
+    ),
+    'Gemini auth.json missing account identity (email, gaiaId, or snlm0e)',
+  )
+  const clean: Record<string, any> = Object.create(null)
+  for (const [k, v] of Object.entries(parsed)) {
+    if (!GEMINI_AUTH_ALLOWED_KEYS.has(k) || RESERVED_KEYS.has(k)) continue
+    if (k === 'models') {
+      check(Array.isArray(v), 'Gemini auth.json models must be an array')
+      clean.models = v.map((entry, idx) => {
+        check(
+          Boolean(entry && typeof entry === 'object' && !Array.isArray(entry)),
+          `Gemini auth.json models[${idx}] must be an object`,
+        )
+        const rec = entry as Record<string, unknown>
+        check(
+          typeof rec.id === 'string' && typeof rec.displayName === 'string',
+          `Gemini auth.json models[${idx}] must have string id and displayName`,
+        )
+        const cleanModel: Record<string, unknown> = Object.create(null)
+        for (const [mk, mv] of Object.entries(rec)) {
+          if (!RESERVED_KEYS.has(mk)) cleanModel[mk] = structuredClone(mv)
+        }
+        return cleanModel
+      })
+      continue
+    }
+    clean[k] = structuredClone(v)
+  }
+  return serializeBoundedJson(clean, label)
+}
+
 function unwrapGoKeyringPayload(text: string, label: string): Buffer {
   if (text.startsWith(GO_KEYRING_B64_PREFIX)) {
     const b64 = text.slice(GO_KEYRING_B64_PREFIX.length)
@@ -1164,6 +1245,12 @@ export async function importProfile(
           const buf = readSafeRegularFile(m.root, m.full, m.rel)
           if (!buf) {
             skippedMissing.push(m.rel)
+            continue
+          }
+          if (identity.engine === 'gemini' && m.rel === GEMINI_AUTH_REL) {
+            const sanitized = sanitizeGeminiAuth(buf, m.rel)
+            hasCredentialArtifact = true
+            plannedWrites.push({ rel: m.rel, data: sanitized })
             continue
           }
           if (identity.engine === 'agy' && m.rel === AGY_UNIFIED_TOKEN_REL) {

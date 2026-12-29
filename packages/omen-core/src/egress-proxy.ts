@@ -21,6 +21,13 @@ import type { Endpoint, Repo } from './types.js'
 
 export const PROXY_KEY_SENTINEL = 'omen-proxy-injected'
 
+export const GEMINI_EGRESS_HOSTS = [
+  'gemini.google.com',
+  'push.clients6.google.com',
+  'contribution-qw.usercontent.google.com',
+  'contribution-rt.usercontent.google.com',
+] as const
+
 export type HostPattern = {
   host: string
   wildcard: boolean
@@ -421,6 +428,8 @@ export function inspectProviderEgress(repo: Repo, endpoint: Endpoint): EgressSpe
   } else if (endpoint.engine === 'agy') {
     for (const h of ['*.googleapis.com', 'accounts.google.com', 'antigravity.google', '*.antigravity.google'])
       addPattern(patterns, h, 443)
+  } else if (endpoint.engine === 'gemini') {
+    for (const h of GEMINI_EGRESS_HOSTS) addPattern(patterns, h, 443)
   } else if (endpoint.engine === 'opencode') {
     for (const h of OPENCODE_PROVIDER_HOSTS[endpoint.provider] ?? []) addPattern(patterns, h, 443)
     const cfg = readOpenCodeConfig(home)
@@ -458,8 +467,11 @@ export function inspectProviderEgress(repo: Repo, endpoint: Endpoint): EgressSpe
     }
   }
 
-  for (const extra of [...(repo.egressHosts ?? []), ...(endpoint.egressHosts ?? [])])
-    addPattern(patterns, extra, 443)
+  const extraHosts =
+    endpoint.engine === 'gemini'
+      ? (endpoint.egressHosts ?? [])
+      : [...(repo.egressHosts ?? []), ...(endpoint.egressHosts ?? [])]
+  for (const extra of extraHosts) addPattern(patterns, extra, 443)
 
   const hostOverrides = Object.fromEntries(
     [...localPortHosts.entries()].filter(([, h]) => h === '::1'),

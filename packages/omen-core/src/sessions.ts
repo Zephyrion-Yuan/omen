@@ -1,22 +1,70 @@
 // Runs inside the sandbox. The host sees an opaque data stream, never a
 // sandbox-supplied file path. Login databases are not session archives.
-import { readFileSync, existsSync, mkdirSync, writeFileSync } from 'node:fs'
+import {
+  closeSync,
+  constants,
+  existsSync,
+  fchmodSync,
+  fstatSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  writeFileSync,
+} from 'node:fs'
 import { lstat, open, realpath, readdir } from 'node:fs/promises'
 import { dirname, join, relative, resolve, sep } from 'node:path'
 import { homedir } from 'node:os'
 import { execFileSync } from 'node:child_process'
 import { StringDecoder } from 'node:string_decoder'
 import { check } from './paths.js'
-import type { Job } from './types.js'
+import type { Engine, Job } from './types.js'
 
 export const SESSION_ARCHIVE_LIMIT = 64 * 1024 * 1024
 export const archivePath = process.env.OMEN_ARCHIVE_PATH || '/run/omen/resume.json'
-function roots(j: Job) {
-  return j.endpoint.engine === 'codex'
-    ? ['.codex/sessions']
-    : ['.gemini/antigravity-cli/conversations', '.gemini/antigravity-cli/brain']
+const GEMINI_SESSION_ID_RE = /^g_[0-9a-f]{16}$/
+const GEMINI_CONVERSATION_ID_RE = /^c_[A-Za-z0-9_-]{6,128}$/
+const GEMINI_ID_RE = /^(?:g_[0-9a-f]{16}|c_[A-Za-z0-9_-]{6,128})$/
+
+export function geminiDataDir() {
+  return process.env.OMEN_GEMINI_DATA_DIR || join(process.env.TMPDIR || '/tmp', 'omen-gemini-state')
 }
-function validId(s: string) {
+function sanitizeGeminiMetaId(v: unknown): string | undefined {
+  return typeof v === 'string' && v.length > 0 && v.length <= 256 && !/[\x00-\x1f\x7f]/.test(v)
+    ? v
+    : undefined
+}
+function writeSessionStubNoFollow(stubPath: string, content: string) {
+  if (existsSync(stubPath)) {
+    const existing = lstatSync(stubPath)
+    check(existing.isFile() && existing.nlink === 1, 'Unsafe Gemini session stub path')
+  }
+  const flags =
+    constants.O_WRONLY |
+    constants.O_CREAT |
+    constants.O_TRUNC |
+    (typeof constants.O_NOFOLLOW === 'number' ? constants.O_NOFOLLOW : 0)
+  const fd = openSync(stubPath, flags, 0o600)
+  try {
+    const st = fstatSync(fd)
+    check(st.isFile() && st.nlink === 1, 'Unsafe Gemini session stub path')
+    fchmodSync(fd, 0o600)
+    writeFileSync(fd, content, 'utf8')
+  } finally {
+    closeSync(fd)
+  }
+}
+function roots(j: Job) {
+  if (j.endpoint.engine === 'codex') return ['.codex/sessions']
+  if (j.endpoint.engine === 'agy')
+    return ['.gemini/antigravity-cli/conversations', '.gemini/antigravity-cli/brain']
+  return []
+}
+function validId(s: string, eng?: Engine) {
+  if (eng === 'gemini') {
+    check(GEMINI_ID_RE.test(s), 'Invalid native session ID')
+    return
+  }
   check(/^[\w-]{1,140}$/.test(s), 'Invalid native session ID')
 }
 function belongs(j: Job, name: string, sid: string) {
@@ -25,7 +73,9 @@ function belongs(j: Job, name: string, sid: string) {
   if (!roots(j).some((root) => name.startsWith(root + '/'))) return false
   if (j.endpoint.engine === 'codex')
     return name.endsWith('-' + sid + '.jsonl') || name.endsWith('/' + sid + '.jsonl')
-  return parts.includes(sid) || parts.at(-1)!.startsWith(sid + '.')
+  if (j.endpoint.engine === 'agy')
+    return parts.includes(sid) || parts.at(-1)!.startsWith(sid + '.')
+  return false
 }
 // Stream-read a single file directly into Base64 chunks (aligned to 3-byte boundaries via a
 // 0..2 byte carry) bounded by `remainingBytes`: uses only a 64 KiB raw scratch buffer so peak
@@ -73,7 +123,7 @@ export async function snapshotSession(
   maxBytes = SESSION_ARCHIVE_LIMIT,
   requestPromote?: () => Promise<number>,
 ) {
-  validId(sid)
+  validId(sid, j.endpoint.engine)
   let cap = maxBytes
   let promoted = false
   const ensureCapacity = async (needed: number) => {
@@ -138,6 +188,95 @@ export async function snapshotSession(
       clearTimeout(timer)
     }
   }
+  if (j.endpoint.engine === 'gemini') {
+    const sessionsDir = join(geminiDataDir(), 'sessions')
+    let matched:
+      | {
+          conversationId: string
+          parentRequestId?: string
+          parentResponseId?: string
+          exactSid: boolean
+          updatedAt: number
+        }
+      | undefined
+    if (existsSync(sessionsDir)) {
+      const dirStat = await lstat(sessionsDir)
+      if (dirStat.isDirectory()) {
+        const realSessionsDir = await realpath(sessionsDir)
+        for (const item of await readdir(sessionsDir, { withFileTypes: true })) {
+          if (!item.isFile() || !item.name.endsWith('.json') || item.name === 'auth.json') continue
+          const filePath = join(sessionsDir, item.name)
+          let st
+          try {
+            st = await lstat(filePath)
+          } catch {
+            continue
+          }
+          if (!st.isFile() || st.nlink !== 1 || st.size > 1024 * 1024) continue
+          let realFile: string
+          try {
+            realFile = await realpath(filePath)
+          } catch {
+            continue
+          }
+          if (!realFile.startsWith(realSessionsDir + sep)) continue
+          let raw: any
+          try {
+            raw = JSON.parse(readFileSync(realFile, 'utf8'))
+          } catch {
+            continue
+          }
+          if (!raw || typeof raw !== 'object') continue
+          const fileSid = typeof raw.sessionId === 'string' ? raw.sessionId : undefined
+          const fileCid = typeof raw.conversationId === 'string' ? raw.conversationId : undefined
+          if (fileSid !== sid && fileCid !== sid) continue
+          if (!fileCid || !GEMINI_CONVERSATION_ID_RE.test(fileCid)) continue
+          const exactSid = fileSid === sid
+          const updatedAt =
+            typeof raw.updatedAt === 'number' && Number.isFinite(raw.updatedAt)
+              ? raw.updatedAt
+              : st.mtimeMs
+          if (
+            !matched ||
+            (exactSid && !matched.exactSid) ||
+            (exactSid === matched.exactSid && updatedAt >= matched.updatedAt)
+          ) {
+            matched = {
+              conversationId: fileCid,
+              parentRequestId:
+                sanitizeGeminiMetaId(raw.parentRequestId) ?? sanitizeGeminiMetaId(raw.requestId),
+              parentResponseId:
+                sanitizeGeminiMetaId(raw.parentResponseId) ?? sanitizeGeminiMetaId(raw.responseId),
+              exactSid,
+              updatedAt,
+            }
+          }
+        }
+      }
+    }
+    let packet: Record<string, string> | undefined
+    if (matched) {
+      packet = {
+        engine: 'gemini',
+        sid,
+        conversationId: matched.conversationId,
+        ...(matched.parentRequestId ? { parentRequestId: matched.parentRequestId } : {}),
+        ...(matched.parentResponseId ? { parentResponseId: matched.parentResponseId } : {}),
+      }
+    } else if (sid.startsWith('c_') && GEMINI_CONVERSATION_ID_RE.test(sid)) {
+      packet = {
+        engine: 'gemini',
+        sid,
+        conversationId: sid,
+      }
+    }
+    check(packet, 'No supported session files')
+    const out = Buffer.from(JSON.stringify(packet))
+    await ensureCapacity(out.length)
+    check(out.length <= SESSION_ARCHIVE_LIMIT, 'ARCHIVE_EXCEEDS_BUDGET')
+    return out
+  }
+  check(j.endpoint.engine === 'codex' || j.endpoint.engine === 'agy', 'Unsupported session engine')
   const files: { name: string; body: string }[] = []
   let bytes = 0
   for (const root of roots(j)) {
@@ -177,7 +316,7 @@ export async function snapshotSession(
 export function restoreSession(j: Job) {
   const sid = j.session
   if (!sid) return
-  validId(sid)
+  validId(sid, j.endpoint.engine)
   const packet = JSON.parse(readFileSync(archivePath, 'utf8'))
   if (j.endpoint.engine === 'opencode') {
     check(packet.info?.id === sid, 'OpenCode archive mismatch')
@@ -195,6 +334,37 @@ export function restoreSession(j: Job) {
     )
     return
   }
+  if (j.endpoint.engine === 'gemini') {
+    check(
+      packet &&
+        typeof packet === 'object' &&
+        packet.engine === 'gemini' &&
+        typeof packet.conversationId === 'string' &&
+        GEMINI_CONVERSATION_ID_RE.test(packet.conversationId) &&
+        (packet.sid === undefined ||
+          (typeof packet.sid === 'string' && GEMINI_ID_RE.test(packet.sid))) &&
+        (packet.sid === sid || packet.conversationId === sid),
+      'Gemini archive mismatch',
+    )
+    const sessionsDir = join(geminiDataDir(), 'sessions')
+    mkdirSync(sessionsDir, { recursive: true, mode: 0o700 })
+    check(lstatSync(sessionsDir).isDirectory(), 'Unsafe Gemini sessions directory')
+    if (packet.sid?.startsWith('g_')) {
+      check(GEMINI_SESSION_ID_RE.test(packet.sid), 'Invalid Gemini session stub ID')
+      const stubPath = join(sessionsDir, `${packet.sid}.json`)
+      const stub = JSON.stringify({
+        sessionId: packet.sid,
+        conversationId: packet.conversationId,
+        requestId: sanitizeGeminiMetaId(packet.parentRequestId) || '',
+        responseId: sanitizeGeminiMetaId(packet.parentResponseId) || '',
+        status: 'completed',
+        resumable: true,
+      })
+      writeSessionStubNoFollow(stubPath, stub)
+    }
+    return
+  }
+  check(j.endpoint.engine === 'codex' || j.endpoint.engine === 'agy', 'Unsupported session engine')
   check(
     packet.sid === sid && Array.isArray(packet.files) && packet.files.length,
     'Session mismatch',

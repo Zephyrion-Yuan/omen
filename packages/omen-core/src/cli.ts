@@ -186,8 +186,8 @@ async function main() {
     } catch {}
     const checkedBins =
       process.platform === 'darwin'
-        ? ['sandbox-exec', 'python3', 'git', 'codex', 'opencode', 'agy']
-        : ['bwrap', 'flock', 'git', 'systemd-run', 'codex', 'opencode', 'agy']
+        ? ['sandbox-exec', 'python3', 'git', 'codex', 'opencode', 'agy', 'gemini-run-mcp']
+        : ['bwrap', 'flock', 'git', 'systemd-run', 'codex', 'opencode', 'agy', 'gemini-run-mcp']
     return print({
       version: VERSION,
       ...(daemonVersion ? { daemonVersion } : {}),
@@ -402,6 +402,10 @@ async function main() {
     const folder = profileHome(scope, identity)
     if (arg === 'path') return print({ scope: scope.accountScope, home: folder })
     if (arg === 'import') return print(await finalizeImport(scope, identity, provider))
+    check(
+      identity.engine !== 'gemini',
+      'Gemini Web auth requires interactive host Chromium CDP; run `gemini-run-mcp auth login` (or `gemini-run-mcp auth refresh`) on the host, then run `omen auth import gemini`.',
+    )
     const argv =
       identity.engine === 'opencode'
         ? ['auth', 'login', ...(provider ? [provider] : []), '--standalone']
