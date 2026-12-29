@@ -35,35 +35,9 @@ import { authorized } from './fingerprints.js'
 import { kernelLock, resources, statStamp, verifyWorkspace } from './work.js'
 import { tryPermit } from './resources.js'
 import { execute } from './sandbox.js'
-import { captureGeminiHostPatch, isCodeReviewRole } from './gemini-context.js'
+import { captureGeminiHostPatch, enforceGeminiContextEvidence } from './gemini-context.js'
 import { SharedBox } from './shared-box.js'
 import type { Job, Outcome } from './types.js'
-
-function enforceGeminiContextEvidence(j: Job, out: Outcome): Outcome {
-  const needsContext =
-    (isCodeReviewRole(j.role) && !j.session) ||
-    Boolean(j.requireContext) ||
-    Boolean(j.expectedWriter)
-  if (j.workspace.writer || j.endpoint.engine !== 'gemini' || out.fault || !needsContext) {
-    return out
-  }
-  const ev = out.contextEvidence
-  const valid =
-    Boolean(ev) &&
-    Array.isArray(ev?.files) &&
-    (ev.files.length > 0 || (typeof ev.gitDiffBytes === 'number' && ev.gitDiffBytes > 0)) &&
-    !ev.truncated
-  if (!valid) {
-    return {
-      ...out,
-      fault: 'task',
-      verified: false,
-      verifiedDigest: undefined,
-      reason: 'GEMINI_CONTEXT_EVIDENCE_MISSING: review completed without verified context delivery',
-    }
-  }
-  return out
-}
 
 // Keep Reader cold-start graph lean: lazily load Writer verification (`supervisor.js`)
 // only when a Writer attempt actually needs post-turn verification.

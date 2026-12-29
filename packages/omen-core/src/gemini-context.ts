@@ -20,7 +20,7 @@ import {
 } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, dirname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path'
-import type { ContextSpec, WorkspaceLease } from './types.js'
+import type { ContextEvidence, ContextSpec, Job, Outcome, WorkspaceLease } from './types.js'
 
 export type GeminiContextGitDiff =
   | 'working'
@@ -33,23 +33,8 @@ export interface GeminiContextInput {
   includeWriterDiff?: boolean
 }
 
-export interface GeminiContextFileEvidence {
-  path: string
-  bytes: number
-  sha256: string
-}
-
-export interface GeminiContextEvidence {
-  files: GeminiContextFileEvidence[]
-  totalBytes: number
-  gitDiffBytes: number
-  gitDiffSha256?: string
-  gitDiffSource?: string
-  frozenWriterDigest?: string
-  inlineEncodedBytes?: number
-  uploadedFiles?: number
-  truncated: boolean
-}
+export type GeminiContextFileEvidence = ContextEvidence['files'][number]
+export type GeminiContextEvidence = ContextEvidence
 
 export interface PreparedGeminiContext {
   files: string[]
@@ -69,6 +54,45 @@ const CODE_REVIEW_ROLES = new Set(['strict_auditor', 'sanitized_auditor'])
 
 export function isCodeReviewRole(role?: string): boolean {
   return typeof role === 'string' && CODE_REVIEW_ROLES.has(role)
+}
+
+function reportsZeroDelivery(ev: ContextEvidence): boolean {
+  // Older servers can omit telemetry. Only explicit zero pairs contradict delivery.
+  return (
+    (ev.inlineEncodedBytes === 0 && ev.uploadedFiles === 0) ||
+    (ev.filesDelivered === 0 && ev.bytesDelivered === 0)
+  )
+}
+
+export function hasVerifiedContextEvidence(ev?: ContextEvidence): boolean {
+  return (
+    !!ev &&
+    Array.isArray(ev.files) &&
+    (ev.files.length > 0 || ev.gitDiffBytes > 0) &&
+    ev.totalBytes + ev.gitDiffBytes > 0 &&
+    !ev.truncated &&
+    !reportsZeroDelivery(ev)
+  )
+}
+
+export function enforceGeminiContextEvidence(j: Job, out: Outcome): Outcome {
+  if (j.workspace.writer || j.endpoint.engine !== 'gemini' || out.fault) return out
+  const needsContext =
+    (isCodeReviewRole(j.role) && !j.session) ||
+    Boolean(j.requireContext) ||
+    Boolean(j.expectedWriter)
+  const ev = out.contextEvidence
+  const undelivered = ev && ev.totalBytes + ev.gitDiffBytes > 0 && reportsZeroDelivery(ev)
+  if (!undelivered && (!needsContext || hasVerifiedContextEvidence(ev))) return out
+  return {
+    ...out,
+    fault: 'task',
+    verified: false,
+    verifiedDigest: undefined,
+    reason: undelivered
+      ? 'GEMINI_CONTEXT_EVIDENCE_MISSING: Gemini reported zero context delivery for a non-empty bundle'
+      : 'GEMINI_CONTEXT_EVIDENCE_MISSING: review completed without verified context delivery',
+  }
 }
 
 function sha256Hex(data: Buffer | string): string {
@@ -1766,7 +1790,7 @@ export function prepareGeminiContext(opts: {
             localSections.push(copyDiff)
             localUsedBytes += Buffer.byteLength(copyDiff, 'utf8')
           }
-        } else if (resolvedFiles.length === 0 && localUsedBytes === 0) {
+        } else if (totalBytes + localUsedBytes === 0) {
           throw new Error(
             'GEMINI_CONTEXT_REQUIRED: Gemini Web review/audit tasks must declare context.files, context.gitDiff, or context.includeWriterDiff (with non-empty evidence) because Gemini Web cannot inspect local files autonomously.',
           )
@@ -1811,8 +1835,7 @@ export function prepareGeminiContext(opts: {
       ((isCodeReviewRole(opts.role) && !opts.resuming) ||
         Boolean(opts.requireContext) ||
         Boolean(opts.expectedWriter)) &&
-      resolvedFiles.length === 0 &&
-      gitDiffBytes === 0
+      totalBytes + gitDiffBytes === 0
     ) {
       throw new Error(
         'GEMINI_CONTEXT_REQUIRED: Gemini Web review/audit tasks must declare context.files, context.gitDiff, or context.includeWriterDiff (with non-empty evidence) because Gemini Web cannot inspect local files autonomously.',

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import { PassThrough } from 'node:stream'
 import { setImmediate as tick } from 'node:timers/promises'
 import { AgyMux } from '../dist/adapters/agy-mux.js'
+import { serializeEngineFrame } from '../dist/engine-frame.js'
 import { Router, initial } from '../dist/registry.js'
 import { Store } from '../dist/storage/store.js'
 import { config, endpoint, requests } from '../dist/types.js'
@@ -57,7 +58,7 @@ function fixture(t, { init = hello, create } = {}) {
   const mux = new AgyMux({ stdin, stdout }, '/work', (s) => drains.push(s))
   t.after(() => stdout.end())
   const frames = (method) => sent.filter((x) => x.method === method)
-  return { mux, send, reply, update, text, frames, sent, stdout, drains }
+  return { mux, send, reply, update, text, frames, sent, stdin, stdout, drains }
 }
 
 test('Agy uses the same admission domain and accounting rules as other multiplexed readers', () => {
@@ -250,26 +251,63 @@ test('a denied tool stays a policy failure even with a final answer', async (t) 
   assert.equal((await result).fault, 'policy')
 })
 
-test('R2-09: an oversized ACP answer fails only its own lane without terminating healthy sibling lanes', async (t) => {
+function overflow(f, sid) {
+  const chunk1M = 'A'.repeat(1024 * 1024)
+  for (let i = 0; i < 5; i++) f.text(sid, chunk1M)
+}
+
+test('R2-09 / R5-01: an oversized ACP answer times out without a cancel reply or impact on healthy siblings', { timeout: 10_000 }, async (t) => {
   const f = fixture(t)
   const laneA = f.mux.run({ ...job, attempt: 'oversize-a' }, () => {})
   const laneB = f.mux.run({ ...job, attempt: 'healthy-b' }, () => {})
   await tick()
   const prompts = f.frames('session/prompt')
   assert.equal(prompts.length, 2)
-  const chunk1M = 'A'.repeat(1024 * 1024)
-  for (let i = 0; i < 5; i++) f.text('session1', chunk1M)
+  overflow(f, 'session1')
   f.text('session2', 'healthy sibling answer')
   f.reply(prompts.find((p) => p.params.sessionId === 'session2'), { stopReason: 'end_turn' })
-  const [resA, resB] = await Promise.all([laneA, laneB])
-  assert.equal(resA.fault, 'task')
-  assert.match(resA.reason ?? '', /Oversized Agy answer/)
+  const resB = await laneB
   assert.equal(resB.fault, undefined)
   assert.equal(resB.answer, 'healthy sibling answer')
+  assert.deepEqual(f.frames('session/cancel').map((x) => x.params.sessionId), ['session1'])
+  assert.deepEqual(f.frames('session/close').map((x) => x.params.sessionId), ['session2'])
+  const resA = await laneA
+  assert.equal(resA.fault, 'task')
+  assert.match(resA.reason ?? '', /Oversized Agy answer/)
+  assert.equal(resA.usage, undefined)
+  assert.deepEqual(f.frames('session/close').map((x) => x.params.sessionId), ['session2', 'session1'])
   assert.equal(f.drains.length, 0, 'oversized lane must not drain shared ACP host')
 })
 
-test('R4-01: priced Agy ACP preserves usage on max_tokens and avoids cost_review', async (t) => {
+test('R5-01: a failed overflow cancel write leaves in-flight replies and siblings intact', async (t) => {
+  const f = fixture(t)
+  const first = f.mux.run(job, () => {})
+  const sibling = f.mux.run({ ...job, attempt: 'sibling' }, () => {})
+  await tick()
+  const [a, b] = f.frames('session/prompt')
+  const write = f.stdin.write.bind(f.stdin)
+  let failedWrites = 0
+  f.stdin.write = (data) => {
+    if (JSON.parse(data).method === 'session/cancel') {
+      failedWrites++
+      throw Error('cancel write failed')
+    }
+    return write(data)
+  }
+  overflow(f, a.params.sessionId)
+  f.reply(a, { stopReason: 'end_turn', usage: { inputTokens: 5000, outputTokens: 1000 } })
+  f.text(b.params.sessionId, 'still healthy')
+  f.reply(b, { stopReason: 'end_turn' })
+  const [oversized, healthy] = await Promise.all([first, sibling])
+  assert.equal(failedWrites, 1)
+  assert.equal(oversized.fault, 'task')
+  assert.deepEqual(oversized.usage, { input_tokens: 5000, output_tokens: 1000 })
+  assert.equal(healthy.answer, 'still healthy')
+  assert.equal(healthy.fault, undefined)
+  assert.deepEqual(f.drains, [])
+})
+
+async function checkPricedAgyFailure(t, sendAnswer, stopReason, expectedReason) {
   const cfg = initial()
   cfg.money = { daily: 1_000_000, perRun: 1_000_000, perTask: 1_000_000, maxUpgradeRatio: 2 }
   cfg.repos.demo = {
@@ -301,6 +339,7 @@ test('R4-01: priced Agy ACP preserves usage on max_tokens and avoids cost_review
     }),
   }
   const db = new Store(':memory:')
+  t.after(() => db.db.close())
   const router = new Router(cfg)
   const first = db.submit(requests.run.parse({ key: 'max-tok', repo: 'demo', goal: 'inspect' }), router)
   const admitted = db.admit(
@@ -312,15 +351,16 @@ test('R4-01: priced Agy ACP preserves usage on max_tokens and avoids cost_review
   const f = fixture(t)
   const runPromise = f.mux.run(admitted, () => {})
   await tick()
-  f.text('session1', 'partial output before token limit')
+  sendAnswer(f, 'session1')
   f.reply(f.frames('session/prompt')[0], {
-    stopReason: 'max_tokens',
+    stopReason,
     usage: { inputTokens: 5000, outputTokens: 1000 },
   })
   const outcome = await runPromise
 
   assert.equal(outcome.fault, 'task')
-  assert.match(outcome.reason ?? '', /max_tokens/)
+  assert.match(outcome.reason ?? '', expectedReason)
+  assert.equal(outcome.session, 'session1')
   assert.deepEqual(outcome.usage, { input_tokens: 5000, output_tokens: 1000 })
 
   assert.equal(db.finish(admitted, outcome, cfg), true)
@@ -332,7 +372,7 @@ test('R4-01: priced Agy ACP preserves usage on max_tokens and avoids cost_review
   assert.equal(
     db.health().some((h) => h.fault === 'cost_review'),
     false,
-    'metered max_tokens response must not freeze source in cost_review',
+    'metered response must not freeze source in cost_review',
   )
 
   const second = db.submit(
@@ -345,6 +385,91 @@ test('R4-01: priced Agy ACP preserves usage on max_tokens and avoids cost_review
   )[0]
   assert.ok(nextAdmitted, 'next task must still have an eligible Agy candidate')
   assert.equal(nextAdmitted.source, 'agy/m')
+  assert.deepEqual(f.drains, [])
+  return { f, outcome }
+}
+
+test('R4-01: priced Agy ACP preserves usage on max_tokens and avoids cost_review', async (t) => {
+  await checkPricedAgyFailure(
+    t,
+    (f, sid) => f.text(sid, 'partial output before token limit'),
+    'max_tokens',
+    /max_tokens/,
+  )
+})
+
+test('R5-01: oversized priced Agy answer settles the cancelled prompt at metered cost', async (t) => {
+  const { f, outcome } = await checkPricedAgyFailure(t, overflow, 'cancelled', /Oversized Agy answer/)
+  assert.equal(outcome.answer, '')
+  assert.deepEqual(f.frames('session/cancel').map((x) => x.params.sessionId), ['session1'])
+})
+
+test('R5-02: a 3,800,000-character final answer after narration survives ACP and engine framing', async (t) => {
+  const f = fixture(t)
+  const narration = 'Checking.'
+  const answer = 'x'.repeat(3_800_000)
+  const deltas = []
+  const result = f.mux.run(job, (event) => {
+    if (event.type === 'agy.text.delta') deltas.push(event.data.delta)
+  })
+  await tick()
+  f.text('session1', narration)
+  f.update('session1', { sessionUpdate: 'tool_call', toolCallId: 'read-1', kind: 'read' })
+  f.text('session1', answer)
+  f.reply(f.frames('session/prompt')[0], {
+    stopReason: 'end_turn',
+    usage: { inputTokens: 5000, outputTokens: 1000 },
+  })
+  const outcome = await result
+  assert.deepEqual(deltas, [narration, answer])
+  assert.equal(outcome.transcript, undefined)
+  // Exercise the transport retry independently of ACP's transcript budget.
+  for (const candidate of [outcome, { ...outcome, transcript: narration + answer }]) {
+    const line = serializeEngineFrame({ attempt: job.attempt, outcome: candidate })
+    assert.ok(line.length <= 7_500_000)
+    const frame = JSON.parse(line)
+    assert.equal(frame.attempt, job.attempt)
+    assert.equal(frame.outcome.fault, undefined)
+    assert.equal(frame.outcome.answer, answer)
+    assert.equal(frame.outcome.transcript, undefined)
+    assert.equal(frame.outcome.session, 'session1')
+    assert.deepEqual(frame.outcome.usage, { input_tokens: 5000, output_tokens: 1000 })
+  }
+})
+
+test('R5-02: an answer too large after JSON escaping retains billing and identity on failure', () => {
+  const metadata = {
+    session: 'session1',
+    model: 'm-high',
+    usage: { input_tokens: 5000, output_tokens: 1000 },
+    usageCumulative: { input_tokens: 6000, output_tokens: 2000 },
+    measuredMicroUsd: 7000,
+    deniedOps: 0,
+    uncertain: false,
+    webUrl: 'https://example.org/session1',
+    contextEvidence: { files: [], totalBytes: 0, gitDiffBytes: 42, truncated: false },
+  }
+  const line = serializeEngineFrame({
+    attempt: job.attempt,
+    outcome: { ...metadata, answer: '\n'.repeat(3_800_000) },
+  })
+  assert.ok(line.length <= 7_500_000)
+  const { answer, fault, reason, ...preserved } = JSON.parse(line).outcome
+  assert.equal(answer, '')
+  assert.equal(fault, 'task')
+  assert.match(reason, /OUTPUT_TOO_LARGE/)
+  assert.deepEqual(preserved, metadata)
+
+  const oversizedMetadata = serializeEngineFrame({
+    attempt: job.attempt,
+    outcome: { ...metadata, answer: 'done', webUrl: 'x'.repeat(7_500_000) },
+  })
+  assert.ok(oversizedMetadata.length <= 7_500_000)
+  const fallback = JSON.parse(oversizedMetadata).outcome
+  assert.equal(fallback.fault, 'task')
+  assert.equal(fallback.session, metadata.session)
+  assert.deepEqual(fallback.usage, metadata.usage)
+  assert.deepEqual(fallback.contextEvidence, metadata.contextEvidence)
 })
 
 test('R4-01: Agy ACP preserves usage on denied-tool, cancelled, and unsupported requests and ignores malformed usage', async (t) => {

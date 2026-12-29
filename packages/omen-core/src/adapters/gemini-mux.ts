@@ -6,6 +6,7 @@ import { check, err, prepareFailure } from '../paths.js'
 import { VERSION } from '../version.js'
 import {
   cleanupSealedBundleDir,
+  enforceGeminiContextEvidence,
   prepareGeminiContext,
   readBoundedGeminiOutput,
   type PreparedGeminiContext,
@@ -390,6 +391,23 @@ type Call = {
 }
 
 const bestSession = (c: Call) => c.conversationId || c.sessionId
+
+function recordContextDelivery(ev: ContextEvidence, response: Frame) {
+  const context = response.context ?? response.resolved?.context
+  const delivery =
+    response.contextDelivery ?? response.resolved?.contextDelivery ?? context?.contextDelivery
+  // The wait item's own 'truncated' flag describes output, not input context.
+  if (context?.truncated || delivery?.truncated) ev.truncated = true
+  for (const stats of [response, context, delivery]) {
+    if (!stats) continue
+    if (typeof stats.inlineEncodedBytes === 'number') ev.inlineEncodedBytes = stats.inlineEncodedBytes
+    if (typeof stats.uploadedFiles === 'number') ev.uploadedFiles = stats.uploadedFiles
+    const files = stats.filesDelivered ?? stats.delivered?.files
+    const bytes = stats.bytesDelivered ?? stats.delivered?.bytes
+    if (typeof files === 'number') ev.filesDelivered = files
+    if (typeof bytes === 'number') ev.bytesDelivered = bytes
+  }
+}
 
 export class GeminiMux {
   private sequence = 0
@@ -921,21 +939,7 @@ export class GeminiMux {
           c.conversationId = conversationId
           c.webUrl = webUrl
 
-          const resolvedCtx = payload.resolved?.context
-          if (typeof resolvedCtx?.inlineEncodedBytes === 'number') {
-            contextEvidence.inlineEncodedBytes = resolvedCtx.inlineEncodedBytes
-          }
-          if (typeof resolvedCtx?.uploadedFiles === 'number') {
-            contextEvidence.uploadedFiles = resolvedCtx.uploadedFiles
-          }
-          if (
-            resolvedCtx &&
-            typeof resolvedCtx === 'object' &&
-            (bundleFiles.length > 0 || resolvedCtx.truncated === true) &&
-            resolvedCtx.truncated === true
-          ) {
-            contextEvidence.truncated = true
-          }
+          recordContextDelivery(contextEvidence, payload)
 
           emit({
             type: 'gemini.routed',
@@ -1108,18 +1112,8 @@ export class GeminiMux {
                 fullText = typeof item.output === 'string' ? item.output : ''
               }
 
-              const itemCtx = item.context ?? item.resolved?.context
-              if (typeof itemCtx?.inlineEncodedBytes === 'number') {
-                contextEvidence.inlineEncodedBytes = itemCtx.inlineEncodedBytes
-              }
-              if (typeof itemCtx?.uploadedFiles === 'number') {
-                contextEvidence.uploadedFiles = itemCtx.uploadedFiles
-              }
-              contextEvidence.truncated = Boolean(
-                contextEvidence.truncated || resolvedCtx?.truncated || itemCtx?.truncated,
-              )
-
-              this.settle(c, {
+              recordContextDelivery(contextEvidence, item)
+              const outcome: Outcome = {
                 answer: fullText,
                 session: c.conversationId || item.conversationId || sessionId,
                 model: j.endpoint.model,
@@ -1127,7 +1121,8 @@ export class GeminiMux {
                 actual,
                 webUrl: itemWebUrl,
                 contextEvidence,
-              })
+              }
+              this.settle(c, enforceGeminiContextEvidence(j, outcome))
               return
             }
 

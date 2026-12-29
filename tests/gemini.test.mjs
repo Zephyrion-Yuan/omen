@@ -871,6 +871,55 @@ test('gemini-mux: pre-submission cancel, context error, and post-submission cras
   child.stdin.end()
 })
 
+test('R5-03: Gemini cannot verify empty input or an explicit report of zero context delivery', async (t) => {
+  const repoDir = makeTempDir(t, 'review-work-')
+  const dataDir = makeTempDir(t, 'review-data-')
+  const child = spawnFixtureHost(t, dataDir)
+  const mux = new GeminiMux(child, repoDir, dataDir)
+  const review = (goal, file) =>
+    makeGeminiJob(repoDir, {
+      attempt: goal,
+      goal,
+      role: 'strict_auditor',
+      context: { files: [file] },
+    })
+  writeFileSync(join(repoDir, 'empty.ts'), '')
+  const empty = await mux.run(
+    review('empty', 'empty.ts'),
+    () => {},
+    () => assert.fail('unexpected submission'),
+  )
+  assert.equal(empty.fault, 'prepare')
+  assert.equal(empty.prepareFailed, true)
+  assert.match(empty.reason, /GEMINI_CONTEXT_REQUIRED/)
+  assert.notEqual(empty.verified, true)
+  assert.equal(existsSync(join(dataDir, 'inputs', 'empty')), false)
+
+  const code = 'export const value = 1\n'
+  writeFileSync(join(repoDir, 'app.ts'), code)
+  for (const goal of ['[ZERO_RUN_CONTEXT]', '[ZERO_WAIT_CONTEXT]', '[ZERO_DELIVERED]']) {
+    const result = await mux.run(review(goal, 'app.ts'), () => {})
+    assert.equal(result.contextEvidence.totalBytes, Buffer.byteLength(code))
+    if (goal === '[ZERO_DELIVERED]') {
+      assert.equal(result.contextEvidence.filesDelivered, 0)
+      assert.equal(result.contextEvidence.bytesDelivered, 0)
+    } else {
+      assert.equal(result.contextEvidence.inlineEncodedBytes, 0)
+      assert.equal(result.contextEvidence.uploadedFiles, 0)
+    }
+    assert.equal(result.fault, 'task')
+    assert.equal(result.verified, false)
+    assert.match(result.reason, /GEMINI_CONTEXT_EVIDENCE_MISSING: .*zero context delivery/)
+    assert.match(result.session, /^c_fixture_/)
+  }
+
+  const legacy = await mux.run(review('[NO_CONTEXT_TELEMETRY]', 'app.ts'), () => {})
+  assert.equal(legacy.contextEvidence.inlineEncodedBytes, undefined)
+  assert.equal(legacy.contextEvidence.uploadedFiles, undefined)
+  assert.equal(legacy.fault, undefined)
+  child.stdin.end()
+})
+
 test('gemini-mux: long CJK + Emoji [TRUNCATED:15000] recovery, [BAD_OUTPUT_PATH] rejection, and complete fault mapping', async (t) => {
   const workDir = makeTempDir(t, 'mux-faults-work-')
   const dataDir = makeTempDir(t, 'mux-faults-data-')
@@ -970,6 +1019,10 @@ test('engines.ts Connection & gemini-mux: [ECHO_ARGS] passes explicit context.fi
           sha256: sha256(modifiedContent),
         })
         assert.ok((res1.contextEvidence?.gitDiffBytes ?? 0) > 0)
+        assert.equal(
+          res1.contextEvidence.inlineEncodedBytes,
+          res1.contextEvidence.totalBytes + res1.contextEvidence.gitDiffBytes,
+        )
         assert.match(res1.contextEvidence?.gitDiffSha256 ?? '', /^[0-9a-f]{64}$/)
         assert.equal(res1.contextEvidence?.gitDiffSource, 'working')
         assert.equal(res1.contextEvidence?.truncated, false)

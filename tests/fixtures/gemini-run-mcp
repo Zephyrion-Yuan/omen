@@ -243,6 +243,12 @@ function projectItem(run, includeOutput) {
   if (includeOutput && run.finishedAt) {
     item.output = run.inlineOutput ?? ''
     item.truncated = Boolean(run.truncated)
+    if (run.prompt.includes('[ZERO_WAIT_CONTEXT]')) {
+      item.context = { inlineEncodedBytes: 0, uploadedFiles: 0 }
+    }
+    if (run.prompt.includes('[ZERO_DELIVERED]')) {
+      item.contextDelivery = { delivered: { files: 0, bytes: 0 } }
+    }
   }
   return item
 }
@@ -470,6 +476,7 @@ function handleGeminiRunNow(id, args) {
   run.timer = setTimeout(() => completeRun(run), delayMs)
 
   const lateCid = prompt.includes('[LATE_CID]')
+  const files = Array.isArray(args.files) && !prompt.includes('[ZERO_RUN_CONTEXT]') ? args.files : []
   return toolReply(id, {
     ok: true,
     status: 'running',
@@ -481,9 +488,9 @@ function handleGeminiRunNow(id, args) {
       modeCategory: inferModeCategory(model),
       reasoningEffort: effort,
       timeoutMs: args.timeoutMs || 600000,
-      context: {
-        inlineEncodedBytes: 0,
-        inlinedFiles: Array.isArray(args.files) ? args.files.length : 0,
+      context: prompt.includes('[NO_CONTEXT_TELEMETRY]') ? undefined : {
+        inlineEncodedBytes: files.reduce((sum, file) => sum + fs.statSync(path.join(args.cwd, file)).size, 0),
+        inlinedFiles: files.length,
         uploadedFiles: 0,
       },
     },

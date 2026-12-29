@@ -57,10 +57,11 @@ function finalizeAnswer(lane: Lane): { answer: string; transcript?: string } {
   const raw = hasCurrent ? lane.answer : lane.lastAnswer || lane.answer
   const multiSegment = raw !== lane.transcript
   const answer = multiSegment && raw.trim().length > 0 ? raw.trim() : raw
-  return {
-    answer,
-    ...(answer !== lane.transcript && lane.transcript ? { transcript: lane.transcript } : {}),
-  }
+  // Text deltas already carry the narration. Keep a full transcript artifact only
+  // when the answer and its duplicate together fit the ACP text budget.
+  if (answer !== lane.transcript && answer.length + lane.transcript.length <= MAX_RECORD)
+    return { answer, transcript: lane.transcript }
+  return { answer }
 }
 class RpcError extends Error {
   constructor(readonly detail: Frame) {
@@ -209,30 +210,17 @@ export class AgyMux {
     )
       return
     const u = x.params.update
-    if (!u) return
+    if (!u || lane.oversized) return
     if (u.sessionUpdate === 'agent_message_chunk' && u.content?.type === 'text') {
       check(typeof u.content.text === 'string', 'Invalid Agy response chunk')
-      if (lane.oversized) return
       if (lane.transcript.length + u.content.text.length > MAX_RECORD) {
         lane.oversized = true
         lane.oversizeError = 'Oversized Agy answer'
         lane.transcript = ''
         lane.answer = ''
         lane.lastAnswer = ''
-        if (!lane.cancelTimer) {
-          try {
-            this.send({ method: 'session/cancel', params: { sessionId: sid } })
-          } catch {}
-        }
-        const id = lane.promptId
-        const p = id ? this.pending.get(id) : undefined
-        if (id && p) {
-          this.pending.delete(id)
-          clearTimeout(p.timer)
-          clearTimeout(lane.cancelTimer)
-          lane.cancelTimer = undefined
-          p.reject(Error(lane.oversizeError))
-        }
+        // The prompt reply acknowledges cancellation and can still carry billable usage.
+        this.cancel(sid, lane)
         return
       }
       lane.transcript += u.content.text
@@ -277,14 +265,14 @@ export class AgyMux {
     try {
       this.send({ method: 'session/cancel', params: { sessionId: sid } })
     } catch (e) {
-      this.fail(Error(err(e)))
-      return
+      // Overflow cancellation is best effort. A prompt reply can already be in flight.
+      if (!lane.oversized) return this.fail(Error(err(e)))
     }
     lane.cancelTimer = setTimeout(() => {
       const p = this.pending.get(id)
       if (!p) return
       this.pending.delete(id)
-      this.drain('Agy cancellation unacknowledged')
+      if (!lane.oversized) this.drain('Agy cancellation unacknowledged')
       p.reject(Error('Agy cancellation unacknowledged'))
     }, 2500)
   }

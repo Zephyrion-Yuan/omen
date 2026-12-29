@@ -661,6 +661,8 @@ export type ContextEvidence = {
   frozenWriterDigest?: string
   inlineEncodedBytes?: number
   uploadedFiles?: number
+  filesDelivered?: number
+  bytesDelivered?: number
   truncated: boolean
 }
 export type Outcome = {

@@ -18,6 +18,8 @@ import { createInterface } from 'node:readline'
 import {
   captureGeminiHostPatch,
   cleanupSealedBundleDir,
+  enforceGeminiContextEvidence,
+  hasVerifiedContextEvidence,
   isCodeReviewRole,
   MAX_DIFF_BYTES,
   MAX_GEMINI_OUTPUT_BYTES,
@@ -277,6 +279,58 @@ test('prepareGeminiContext anti-fake-review guard enforces evidence for review r
     assert.deepEqual(res.files, [])
     assert.equal(res.evidence.totalBytes, 0)
     assert.equal(res.evidence.gitDiffBytes, 0)
+  }
+})
+
+test('R5-03: required Gemini context needs source bytes, including when a file is declared', (t) => {
+  const cwd = makeTempDir(t)
+  writeFileSync(join(cwd, 'empty.ts'), '')
+  const context = { files: ['empty.ts'] }
+  for (const opts of [
+    { role: 'strict_auditor' },
+    { requireContext: true },
+    { expectedWriter: { digest: 'writer' } },
+  ]) {
+    assert.throws(
+      () => prepareGeminiContext({ cwd, context, ...opts }),
+      /GEMINI_CONTEXT_REQUIRED/,
+    )
+  }
+  const empty = prepareGeminiContext({ cwd, context }).evidence
+  assert.equal(empty.files.length, 1)
+  assert.equal(hasVerifiedContextEvidence(empty), false)
+
+  const patch = join(cwd, 'review.diff')
+  writeFileSync(patch, '+export const value = 1\n')
+  const { evidence } = prepareGeminiContext({
+    cwd,
+    context,
+    role: 'strict_auditor',
+    preparedDiff: { path: patch },
+  })
+  assert.equal(evidence.totalBytes, 0)
+  assert.ok(evidence.gitDiffBytes > 0)
+  assert.equal(hasVerifiedContextEvidence(evidence), true)
+  assert.equal(hasVerifiedContextEvidence({ ...evidence, inlineEncodedBytes: 0 }), true)
+  assert.equal(hasVerifiedContextEvidence({ ...evidence, inlineEncodedBytes: 0, uploadedFiles: 1 }), true)
+
+  const job = { endpoint: { engine: 'gemini' }, workspace: { writer: false }, role: 'strict_auditor' }
+  for (const contextEvidence of [
+    empty,
+    { ...evidence, truncated: true },
+    { ...evidence, inlineEncodedBytes: 0, uploadedFiles: 0 },
+    { ...evidence, filesDelivered: 0, bytesDelivered: 0 },
+  ]) {
+    assert.equal(hasVerifiedContextEvidence(contextEvidence), false)
+    const checked = enforceGeminiContextEvidence(job, {
+      answer: 'reviewed',
+      verified: true,
+      verifiedDigest: 'stale',
+      contextEvidence,
+    })
+    assert.equal(checked.fault, 'task')
+    assert.equal(checked.verified, false)
+    assert.equal(checked.verifiedDigest, undefined)
   }
 })
 
