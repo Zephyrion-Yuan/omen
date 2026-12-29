@@ -3,7 +3,11 @@ import assert from 'node:assert/strict'
 import { PassThrough } from 'node:stream'
 import { setImmediate as tick } from 'node:timers/promises'
 import { AgyMux, MAX_RECORD } from '../dist/adapters/agy-mux.js'
-import { MAX_ENGINE_FRAME_CHARS, serializeEngineFrame } from '../dist/engine-frame.js'
+import {
+  MAX_ENGINE_FRAME_CHARS,
+  MAX_ENGINE_FRAME_UTF8_BYTES,
+  serializeEngineFrame,
+} from '../dist/engine-frame.js'
 import { Router, initial } from '../dist/registry.js'
 import { Store } from '../dist/storage/store.js'
 import { config, endpoint, requests } from '../dist/types.js'
@@ -449,6 +453,46 @@ test('R5-02: engine framing drops only the transcript one character past the lim
     attempt: job.attempt,
     outcome,
   })
+})
+
+test('R7b-P1-01: UTF-8 overflow drops the transcript first and preserves billing and identity on failure', () => {
+  assert.equal(MAX_ENGINE_FRAME_UTF8_BYTES, 60 * 1024 * 1024)
+  assert.ok(MAX_ENGINE_FRAME_UTF8_BYTES < 64 * 1024 * 1024)
+  const metadata = {
+    measuredMicroUsd: 7000,
+    usage: { input_tokens: 5000, output_tokens: 1000 },
+    session: 'session1',
+    model: 'm-high',
+  }
+  const outcome = { ...metadata, answer: '答'.repeat(128) }
+  const frame = { attempt: job.attempt, outcome: { ...outcome, transcript: '話'.repeat(128) } }
+  const maxChars = 1024
+  const maxBytes = Buffer.byteLength(JSON.stringify({ attempt: job.attempt, outcome }), 'utf8')
+  assert.ok(JSON.stringify(frame).length <= maxChars)
+  assert.ok(Buffer.byteLength(JSON.stringify(frame), 'utf8') > maxBytes)
+  assert.deepEqual(JSON.parse(serializeEngineFrame(frame, maxChars, maxBytes)), {
+    attempt: job.attempt,
+    outcome,
+  })
+
+  // One byte less rules out the answer even after removing the transcript.
+  const line = serializeEngineFrame(frame, maxChars, maxBytes - 1)
+  assert.ok(Buffer.byteLength(line, 'utf8') <= maxBytes - 1)
+  const { attempt, outcome: failed } = JSON.parse(line)
+  const { answer, fault, reason, ...preserved } = failed
+  assert.equal(attempt, job.attempt)
+  assert.equal(answer, '')
+  assert.equal(fault, 'task')
+  assert.match(reason, /OUTPUT_TOO_LARGE/)
+  assert.deepEqual(preserved, metadata)
+
+  const oversizedMetadata = serializeEngineFrame(
+    { attempt: job.attempt, outcome: { ...outcome, webUrl: '界'.repeat(256) } },
+    maxChars,
+    maxBytes,
+  )
+  assert.ok(Buffer.byteLength(oversizedMetadata, 'utf8') <= maxBytes)
+  assert.deepEqual(JSON.parse(oversizedMetadata).outcome, failed)
 })
 
 test('R5-02: an answer too large after JSON escaping retains billing and identity on failure', () => {

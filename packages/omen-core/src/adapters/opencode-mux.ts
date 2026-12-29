@@ -1,4 +1,5 @@
 import { check } from '../paths.js'
+const MAX_EVENT_CHARS = 16e6
 type Frame = Record<string, any>
 type Handler = (x: Frame) => void
 export class OpenCodeMux {
@@ -103,11 +104,20 @@ export class OpenCodeMux {
     for (;;) {
       const { value, done } = await reader.read()
       if (done) throw Error('SSE closed')
-      pending += decoder.decode(value, { stream: true })
-      check(pending.length < 16e6, 'Oversized OpenCode event')
-      const chunks = pending.split('\n')
-      pending = chunks.pop()!
-      for (const line of chunks) {
+      // OpenCode sends one JSON value per data line. A chunk may span many sessions.
+      const chunk = decoder.decode(value, { stream: true })
+      let start = 0
+      for (;;) {
+        const end = chunk.indexOf('\n', start)
+        const part = chunk.slice(start, end === -1 ? undefined : end)
+        check(pending.length + part.length <= MAX_EVENT_CHARS, 'Oversized OpenCode event')
+        if (end === -1) {
+          pending += part
+          break
+        }
+        const line = pending + part
+        pending = ''
+        start = end + 1
         if (!line.startsWith('data:') || !line.slice(5).trim()) continue
         const v = JSON.parse(line.slice(5)),
           x = v.payload ?? v,

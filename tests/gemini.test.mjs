@@ -815,9 +815,8 @@ function toolReply(id, payload) {
   }
 }
 
-test('gemini-mux: a 16 MiB inline answer survives JSON-RPC escaping', async (t) => {
+async function checkInlineAnswer(t, output) {
   const target = { sessionId: 'g_aaaaaaaaaaaaaaaa', runId: 'run_aaaaaaaaaaaaaaaa' }
-  const output = '"line"\n'.padEnd(MAX_GEMINI_OUTPUT_BYTES, 'x')
   const { mux, repoDir } = makeMockMux(t, (msg, send) => {
     if (msg.params?.name === 'gemini_run') send(toolReply(msg.id, target))
     if (msg.params?.name === 'gemini_wait') {
@@ -827,6 +826,17 @@ test('gemini-mux: a 16 MiB inline answer survives JSON-RPC escaping', async (t) 
   const result = await mux.run(makeGeminiJob(repoDir, { attempt: 'inline' }), () => {})
   assert.equal(result.fault, undefined)
   assert.equal(result.answer, output)
+}
+
+test('gemini-mux: a 16 MiB inline answer survives JSON-RPC escaping', async (t) => {
+  await checkInlineAnswer(t, '"line"\n'.padEnd(MAX_GEMINI_OUTPUT_BYTES, 'x'))
+})
+
+test('R7b-P2-01: a 16 MiB JSON array survives double escaping in a Gemini MCP frame', async (t) => {
+  // Each four-byte entry expands to ten bytes on the wire, producing a 40 MiB frame.
+  const output = '[' + '"a",'.repeat(MAX_GEMINI_OUTPUT_BYTES / 4 - 1) + '""]'
+  assert.equal(Buffer.byteLength(output), MAX_GEMINI_OUTPUT_BYTES)
+  await checkInlineAnswer(t, output)
 })
 
 for (const [name, idLast] of [
@@ -834,7 +844,7 @@ for (const [name, idLast] of [
   ['R3-08: the top-level id after an oversized payload wins over a nested sibling id', true],
 ]) {
   test(name, async (t) => {
-    assert.equal(MAX_FRAME_BYTES, 32 * 1024 * 1024)
+    assert.equal(MAX_FRAME_BYTES, 64 * 1024 * 1024)
     const big = { sessionId: 'g_aaaaaaaaaaaaaaaa', runId: 'run_aaaaaaaaaaaaaaaa' }
     const healthy = { sessionId: 'g_bbbbbbbbbbbbbbbb', runId: 'run_bbbbbbbbbbbbbbbb' }
     const waits = new Map()

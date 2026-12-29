@@ -198,6 +198,65 @@ test('one Codex reader routes out-of-order RPCs, usage, quotas, approval and int
   })
   stdout.end()
 })
+
+function openCodeStream(t) {
+  let stream
+  const body = new ReadableStream({
+    start(controller) {
+      stream = controller
+    },
+  })
+  t.mock.method(global, 'fetch', async () => new Response(body))
+  const failures = []
+  const mux = new OpenCodeMux('http://localhost', {}, (reason) => failures.push(reason))
+  t.after(() => {
+    mux.close()
+    stream.close()
+  })
+  return { mux, stream, failures }
+}
+
+test('R7b-P2-02: coalesced OpenCode events over 16e6 characters keep the shared stream open', async (t) => {
+  const { mux, stream, failures } = openCodeStream(t)
+  const seen = []
+  for (const sid of ['s0', 's1']) {
+    await mux.subscribe('attempt-' + sid, sid, (event) => {
+      seen.push([sid, event.type, event.data?.delta?.length])
+    })
+  }
+  const record = (sessionID, delta) =>
+    'data: ' + JSON.stringify({ type: 'message.part.updated', data: { sessionID, delta } }) + '\n\n'
+  const size = 16e6 - record('s0', '').length
+  const chunk = record('s0', 'x'.repeat(size)) + record('s1', 'ok')
+  assert.ok(chunk.length > 16e6)
+  const next = record('s0', 'next')
+  stream.enqueue(Buffer.from(chunk + next.slice(0, 10)))
+  await tick()
+  stream.enqueue(Buffer.from(next.slice(10)))
+  await tick()
+  assert.deepEqual(failures, [])
+  assert.deepEqual(seen, [
+    ['s0', 'message.part.updated', size],
+    ['s1', 'message.part.updated', 2],
+    ['s0', 'message.part.updated', 4],
+  ])
+})
+
+for (const kind of ['complete', 'incomplete']) {
+  test(`R7b-P2-02: an oversized ${kind} OpenCode line closes the stream`, async (t) => {
+    const { mux, stream, failures } = openCodeStream(t)
+    const seen = []
+    await mux.subscribe('a', 's0', (event) => seen.push(event.type))
+    const chunk = Buffer.alloc(16e6, ' ')
+    if (kind === 'complete') chunk.write('\n\n', chunk.length - 2)
+    stream.enqueue(Buffer.from('data: {"type":"large","sessionID":"s0"}'))
+    stream.enqueue(chunk)
+    await tick()
+    assert.deepEqual(failures, ['OpenCode event stream closed'])
+    assert.deepEqual(seen, ['omen.stream.closed'])
+  })
+}
+
 test('one SSE subscription, interleaved permission failure and cancellation are session-local', async (t) => {
   const old = global.fetch
   let stream,
