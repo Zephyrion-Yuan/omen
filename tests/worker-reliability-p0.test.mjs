@@ -2,7 +2,7 @@ import { after, test } from 'node:test'
 import assert from 'node:assert/strict'
 import { PassThrough } from 'node:stream'
 import { setImmediate as tick } from 'node:timers/promises'
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -353,6 +353,32 @@ test('Agy routes explicit tool identities and preserves transport loss across de
   for (const out of [a, b]) assert.match(out.reason, /EPIPE/)
 })
 
+test('Agy keeps remote and plugin evidence on later local tool updates', async (t) => {
+  const { a, b, db, cfg } = fixture(t)
+  for (const [j, meta] of [[a, { remote: true }], [b, { plugin: 'remote-reader' }]]) {
+    const job = { ...j, session: 's', endpoint: { ...j.endpoint, engine: 'agy' } }
+    privateDir(dir(job.attempt))
+    const record = journal(job), tools = []
+    const mux = agyReader(t, (id, send) => {
+      const notify = (update) => send({ method: 'session/update', params: { sessionId: 's', update } })
+      const call = { sessionUpdate: 'tool_call', toolCallId: '1', name: 'read_file', kind: 'read', status: 'completed' }
+      notify({ ...call, ...meta })
+      notify({ ...call, sessionUpdate: 'tool_call_update', remote: false, rawOutput: 'private' })
+      notify({ ...call, toolCallId: '2', _meta: meta, rawInput: 'private' })
+      send({ id, error: { status: 503, message: 'busy' } })
+    })
+    const out = record.outcome(await mux.run(job, (event) => {
+      if (event.type === 'agy.tool.completed') tools.push(event.data)
+      record(event)
+    }))
+    assert.deepEqual(tools, ['1', '1', '2'].map(toolCallID =>
+      ({ tool: 'read_file', toolCallID, kind: 'read', status: 'completed', remote: true })))
+    assert.ok(out.possiblyExternal && out.uncertain && !out.logFailed)
+    db.finish(job, { ...out, measuredMicroUsd: 12 }, cfg)
+    assert.equal(db.task(job.task).phase, 'reconcile')
+  }
+})
+
 test('OpenCode routes nested parts and flags conflicting or missing sessions without leaking content', async () => {
   const mux = new OpenCodeMux('', {}), a = [], b = []
   mux.sessions.set('a', (x) => a.push(x))
@@ -439,6 +465,8 @@ test('OpenCode journals only new durable tool identities before failed, denied a
   const messages = [old, { id: 'm', type: 'assistant', content: [
     { type: 'tool', tool: 'read', callID: '1', input: 'private' },
     { type: 'tool', name: 'browser_open', id: '2', state: { status: 'completed', output: 'private' } },
+    { type: 'tool', tool: { name: 'read', plugin: 'p', input: 'private', output: 'private' },
+      callID: { input: 'private' }, id: '3', state: { status: { output: 'private' } }, status: 'failed' },
   ] }]
   for (const [event, fault] of [
     [executionFailed({ status: 503 }), 'overload'], [permission, 'policy'], [interrupted, 'task'],
@@ -452,6 +480,7 @@ test('OpenCode journals only new durable tool identities before failed, denied a
     assert.deepEqual(tools, [
       { type: 'session.tool.called', sessionID: 's', data: { tool: 'read', callID: '1' } },
       { type: 'session.tool.called', sessionID: 's', data: { tool: 'browser_open', callID: '2', status: 'completed', remote: true } },
+      { type: 'session.tool.called', sessionID: 's', data: { tool: 'read', callID: '3', status: 'failed', remote: true } },
     ])
     const result = record.outcome(out)
     assert.ok(result.possiblyExternal && result.uncertain)
@@ -517,6 +546,21 @@ test('OpenCode inspects bounded rejection bodies and preserves Retry-After', asy
   for (const [job, out, phase] of [[a, lost, 'reconcile'], [b, busy, 'queued']]) {
     db.finish(job, { ...out, measuredMicroUsd: 12 }, cfg)
     assert.equal(db.task(job.task).phase, phase)
+  }
+})
+
+test('OpenCode reconciles nested disconnects hidden behind a 503 message', async (t) => {
+  const run = openCodeFixture(t)
+  const { a, b, db, cfg } = fixture(t)
+  for (const [job, body, signal] of [
+    [a, '{"message":"Service unavailable","cause":{"code":"ECONNRESET"}}', 'ECONNRESET'],
+    [b, '{"error":{"code":503,"message":"Service unavailable","data":{"message":"connection terminated"}}}', 'connection terminated'],
+  ]) {
+    const out = await run({ status: 503, body, headers: { 'Retry-After': '7' } })
+    assert.deepEqual([out.fault, out.delay, out.uncertain], ['overload', 7000, true])
+    assert.ok(out.reason.includes(signal))
+    db.finish(job, { ...out, measuredMicroUsd: 12 }, cfg)
+    assert.equal(db.task(job.task).phase, 'reconcile')
   }
 })
 
@@ -759,9 +803,26 @@ test('Codex terminal disconnect signals override retryable statuses', async (t) 
   }
 })
 
+test('Codex reconciles provider EOF even with a retryable terminal status', async (t) => {
+  const { a, b, db, cfg } = fixture(t)
+  for (const [job, error] of [
+    [a, { status: 503, message: 'Post "https://example.invalid/test": EOF' }],
+    [b, { status: 'UNAVAILABLE', message: 'transport: EOF' }],
+  ]) {
+    const [lane] = await lanes(t, [job])
+    lane.usage(10, 2)
+    lane.end('failed', error)
+    const out = await lane.result
+    assert.deepEqual([out.fault, out.uncertain, out.reason], ['transport', true, error.message])
+    db.finish(job, out, cfg)
+    assert.equal(db.task(job.task).phase, 'reconcile')
+  }
+})
+
 test('definitive provider rejections alone do not imply a disconnect', async (t) => {
   const { a } = fixture(t)
   for (const [error, fault] of [[{ status: 429 }, 'limit'], [{ status: 503 }, 'overload'],
+    [{ message: 'command returned EOF' }, 'unknown'], [{ status: 503, message: 'parse file: unexpected EOF' }, 'overload'],
     [{ status: 401 }, 'auth'], [{ message: 'billing' }, 'billing']]) {
     const [x] = await lanes(t, [a])
     x.end('failed', error)
@@ -856,6 +917,21 @@ test('completion-only answers supersede prior items and terminal item order wins
   assert.equal((await y.result).answer, 'terminal')
 })
 
+test('Codex rejects live final answers with conflicting nested scope', async (t) => {
+  const { a } = fixture(t)
+  for (const scope of [{ thread: { id: 's1' } }, { turnId: 'turn', turn: { id: 'older' } }]) {
+    const [lane] = await lanes(t, [a])
+    lane.emit('item/completed', { item: {
+      type: 'agentMessage', id: 'f', phase: 'final_answer', ...scope, text: 'other lane',
+    } })
+    lane.end('completed')
+    const out = await lane.result
+    assert.equal(out.answer, '')
+    assert.equal(out.externalEvidence, 'Unattributed event')
+    assert.ok(out.logFailed && out.uncertain)
+  }
+})
+
 test('Codex rejects foreign and malformed terminal items only on the affected lane', async (t) => {
   const { a, b, db, cfg } = fixture(t)
   const item = { type: 'agentMessage', phase: 'final_answer', text: 'local' }
@@ -916,6 +992,39 @@ test('Codex usage subtracts resume history, deduplicates snapshots and counts re
     { total: { inputTokens: 120 } }]) mixed.emit('thread/tokenUsage/updated', { tokenUsage })
   mixed.end('completed')
   assert.equal((await mixed.result).usage.inputTokens, 40)
+})
+
+test('an unpriced Codex turn ending with last-only usage cannot seed a stale resume baseline', async (t) => {
+  const { db, cfg } = setup(t)
+  delete cfg.sources.x.pricing
+  const router = new Router(cfg)
+  const work = { kind: 'reader', writer: false, path: root, identity: 'a' }
+  function admit(key, resume) {
+    const { task } = db.submit(requests.run.parse({ repo: 'r', key, goal: 'inspect', model: 'x', resume }), router)
+    return db.admit([{ task, work }], router)[0]
+  }
+  const a = admit('first')
+  const [x] = await lanes(t, [a])
+  x.usage(100, 20)
+  x.emit('thread/tokenUsage/updated', { tokenUsage: { last: { inputTokens: 10, outputTokens: 2 } } })
+  x.end('completed', undefined, [{ type: 'agentMessage', text: 'ok' }])
+  const out = await x.result
+  assert.equal(out.usageReliable, false)
+  assert.deepEqual(out.usageCumulative, { inputTokens: 100, outputTokens: 20 })
+  writeFileSync(join(dir(a.attempt), 'native-session'), 'archive')
+  db.finish(a, { ...out, verified: true }, cfg)
+  assert.equal(db.task(a.task).usage, undefined)
+  const b = admit('resume', a.task)
+  assert.equal(b.session, out.session)
+  assert.equal(db.task(b.task).resumeUsage, undefined)
+  assert.equal(b.previousUsage, undefined)
+  const [y] = await lanes(t, [b])
+  const last = { inputTokens: 5, outputTokens: 1 }
+  y.emit('thread/tokenUsage/updated', { tokenUsage: { total: { inputTokens: 115, outputTokens: 23 }, last } })
+  y.end('completed')
+  const resumed = await y.result
+  assert.deepEqual(resumed.usage, last)
+  assert.equal(resumed.usageReliable, true)
 })
 
 test('resume without a baseline stays unreliable after later totals', async (t) => {

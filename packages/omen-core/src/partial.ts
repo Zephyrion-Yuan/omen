@@ -2,6 +2,7 @@ import { constants } from 'node:fs'
 import { open } from 'node:fs/promises'
 import { join } from 'node:path'
 import { readRegularFileNonBlockingSync } from './fs-errors.js'
+import { routingId } from './tool-events.js'
 import { clip } from './tokens.js'
 
 export const MAX_PARTIAL_BYTES = 64 * 1024 * 1024
@@ -98,10 +99,9 @@ export async function readPartial(opts: Options) {
     if (!turn && !delta && !started && method !== 'item/completed') return
     const p = e.params, item = p?.item
     const sid = p?.threadId, tid = p?.turnId === undefined ? p?.turn?.id : p.turnId
-    if (!id(sid) || !id(tid) || (p.turn?.id !== undefined && p.turn.id !== tid) ||
-        (p.thread?.id !== undefined && p.thread.id !== sid) ||
-        (item?.threadId !== undefined && item.threadId !== sid) ||
-        (item?.turnId !== undefined && item.turnId !== tid)) {
+    if (!id(sid) || !id(tid) ||
+        routingId(sid, p.thread?.id, item?.threadId, item?.thread?.id) === null ||
+        routingId(tid, p.turn?.id, item?.turnId, item?.turn?.id) === null) {
       flags.identityAmbiguous = true
       return
     }
@@ -120,7 +120,8 @@ export async function readPartial(opts: Options) {
       const terminal = p.turn?.items
       if (method === 'turn/completed' && Array.isArray(terminal)) {
         for (const v of terminal) {
-          if ((v?.threadId !== undefined && v.threadId !== sid) || (v?.turnId !== undefined && v.turnId !== tid))
+          if (routingId(sid, v?.threadId, v?.thread?.id) === null ||
+              routingId(tid, v?.turnId, v?.turn?.id) === null)
             flags.identityAmbiguous = true
           if (id(v?.id)) claim(v.id, v.type, v.phase)
         }

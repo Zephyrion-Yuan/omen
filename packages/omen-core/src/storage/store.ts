@@ -222,6 +222,11 @@ function details(out: AttemptDetails): AttemptDetails {
     possiblyExternal, turnCompleted, logFailed, billingUnconfirmed, snapshotMissing }
 }
 
+// An incomplete watermark is still evidence for this attempt, but cannot anchor the next one.
+function usageForResume(out: Outcome) {
+  return out.usageReliable === false ? undefined : out.usageCumulative
+}
+
 // Apply the same evidence requirements on normal completion and restart recovery.
 function settlementOutcome(job: Job, out: Outcome): Outcome {
   const stop = out.stopReason ?? (out.fault === 'host_lost' ? 'host_lost'
@@ -2360,7 +2365,7 @@ export class Store {
             resumeFrom: prior.ref,
             resumeSession: prior.session,
             resumeSource,
-            ...(prior.usage ? { resumeUsage: prior.usage } : {}),
+            ...(prior.usage && prior.usageReliable !== false ? { resumeUsage: prior.usage } : {}),
           },
         }
       }
@@ -4600,7 +4605,7 @@ export class Store {
             resumeFrom: prior.ref!,
             resumeSession: prior.session!,
             resumeSource: resumeSource!,
-            ...(prior.usage ? { resumeUsage: prior.usage } : {}),
+            ...(prior.usage && prior.usageReliable !== false ? { resumeUsage: prior.usage } : {}),
           }
         }
         const tasks = nodes.map((n) => {
@@ -7411,7 +7416,7 @@ export class Store {
             t.resumable = result.resumable
             if (!result.resumable) t.archiveState = 'failed'
           }
-          t.usage = result.usageCumulative
+          t.usage = usageForResume(result)
           const rejectWriterSuccess =
             (willVerifyWriter && writerVerifyMismatch) || (willVerifyStrictCas && !casPrep.ok)
           t.expected = rejectWriterSuccess ? undefined : result.checkpoint
@@ -7727,7 +7732,7 @@ export class Store {
             if (hadWinLease) this.releaseWindowBurstOnAttemptClose(job.attempt, winJob, cfg)
             t.summary = summary
             t.changes = result.changes
-            t.usage = result.usageCumulative
+            t.usage = usageForResume(result)
             t.expected = undefined
             if (this.isDependentAttemptStaleInTx(t, job)) this.clearObsoleteReviewFields(t)
             this.persist(
@@ -7833,7 +7838,7 @@ export class Store {
         }
       }
       if (!isPreDispatch) {
-        if (result.usageCumulative) t.usage = result.usageCumulative
+        if (result.usageCumulative || result.usageReliable === false) t.usage = usageForResume(result)
         if (job.workspace.writer) {
           if (result.checkpoint) {
             t.expected = result.checkpoint

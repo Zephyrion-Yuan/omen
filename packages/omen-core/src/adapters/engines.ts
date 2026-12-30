@@ -18,6 +18,8 @@ import { toolEvent } from '../tool-events.js'
 
 type Event = Record<string, any>
 type Emit = (e: Event) => void
+const providerEof = /(?:eligibility check|checking eligibility|connect(?:ion)?|transport|network|(?:get|post) ["']?https?:\/\/|request failed|stream closed)[\s\S]*\beof\b/i
+
 export function classify(error: Event): Pick<Outcome, 'fault' | 'reason' | 'delay'> {
   const e = error?.error || error || {}
   const status = Number(
@@ -96,9 +98,10 @@ export function classify(error: Event): Pick<Outcome, 'fault' | 'reason' | 'dela
     status === 504 ||
     (status >= 520 && status <= 524) ||
     /^unexpected EOF$/i.test(reason.trim()) ||
+    match(providerEof) ||
     match(/\bconnection (?:reset|closed|aborted|terminated|refused)\b/) ||
     match(
-      /econnreset|timedout|connectionfailed|\b(?:econnrefused|etimedout|enotfound|ehostunreach|enetunreach|epipe|bad gateway|gateway timeout|socket hang up|fetch failed|local provider bridge unavailable)\b|\bhttp(?: status)? (?:500|502|504|52[0-4])\b|(?:eligibility check|checking eligibility|connect(?:ion)?|transport|network|(?:get|post) ["']?https?:\/\/|request failed|stream closed)[\s\S]*\beof\b/,
+      /econnreset|timedout|connectionfailed|\b(?:econnrefused|etimedout|enotfound|ehostunreach|enetunreach|epipe|bad gateway|gateway timeout|socket hang up|fetch failed|local provider bridge unavailable)\b|\bhttp(?: status)? (?:500|502|504|52[0-4])\b/,
     )
   )
     fault = 'transport'
@@ -110,18 +113,22 @@ export function classify(error: Event): Pick<Outcome, 'fault' | 'reason' | 'dela
   return { fault, reason, delay: Number.isFinite(delay) && delay > 0 ? delay : undefined }
 }
 
-const disconnect = /\b(?:ECONNRESET|ECONNABORTED|ECONNREFUSED|EPIPE|ETIMEDOUT|socket hang up|stream closed|connection (?:reset|closed|aborted|terminated|refused)|unexpected EOF|(?:response)?stream ?disconnected)\b/i
+const disconnect = /\b(?:ECONNRESET|ECONNABORTED|ECONNREFUSED|EPIPE|ETIMEDOUT|socket hang up|stream closed|connection (?:reset|closed|aborted|terminated|refused)|(?:response)?stream ?disconnected)\b/i
 
 export function disconnectSignal(error: Event, extra?: RegExp) {
   for (const e of [error, error?.error, error?.data, error?.error?.data]) {
     if (!e) continue
     const info = e.codexErrorInfo
-    const detail = typeof e === 'string' ? e : [
+    const fields = typeof e === 'string' ? [e] : [
       e.code, e.errorCode, e.type, e.name, e.status, e.reason, e.message, e.additionalDetails,
       e.cause?.code, e.cause?.message, typeof info === 'object' ? JSON.stringify(info) : info,
-    ].join(' ')
+    ]
+    const detail = fields.join(' ')
     const signal = disconnect.exec(detail) ?? extra?.exec(detail)
     if (signal) return signal[0]
+    if (!/\beof\b/i.test(detail)) continue
+    if (providerEof.test(detail) || fields.some((v) => typeof v === 'string' && /^unexpected EOF$/i.test(v.trim())))
+      return 'transport: EOF'
   }
 }
 
@@ -130,7 +137,7 @@ export function promptFailure(error: Event): Outcome {
   const failure = classify(error)
   const signal = disconnectSignal(error)
   if (!signal && failure.fault !== 'transport') return { answer: '', ...failure }
-  const reason = signal && !disconnect.test(failure.reason ?? '')
+  const reason = signal && !disconnectSignal({ message: failure.reason })
     ? signal + ' - ' + failure.reason : failure.reason
   return { answer: '', ...failure, reason, uncertain: true }
 }
@@ -285,8 +292,10 @@ async function rejectionDetail(resp: Response) {
   const text = buf.toString('utf8', 0, size).trim()
   try {
     const data = JSON.parse(text)
-    return [data?.code, data?.message, data?.error?.code, data?.error?.message, data?.error]
+    const signal = disconnectSignal(data) ?? disconnectSignal({ message: text })
+    const detail = [data?.code, data?.message, data?.error?.code, data?.error?.message, data?.error]
       .filter((v) => typeof v === 'string' || typeof v === 'number').join(' ') || text
+    return signal && !disconnectSignal({ message: detail }) ? signal + ' - ' + detail : detail
   } catch {
     return text
   }
@@ -474,9 +483,13 @@ export async function openCode(
       for (const p of m.content ?? []) {
         if (p?.type !== 'tool') continue
         const classified = toolEvent('session.tool.called', { item: p })
+        const tool = typeof p.tool === 'string' ? p.tool : typeof p.tool?.name === 'string' ? p.tool.name
+          : typeof p.name === 'string' ? p.name : undefined
+        const callID = typeof p.callID === 'string' ? p.callID : typeof p.id === 'string' ? p.id : undefined
+        const status = typeof p.state?.status === 'string' ? p.state.status
+          : typeof p.status === 'string' ? p.status : undefined
         emit({ type: 'session.tool.called', sessionID: sid, data: {
-          tool: p.tool ?? p.name, callID: p.callID ?? p.id,
-          ...(p.state?.status ? { status: p.state.status } : {}),
+          tool, callID, ...(status !== undefined ? { status } : {}),
           ...(classified?.external ? { remote: true } : {}),
         } })
         if (rejection(p.state?.error ?? p.error)) toolDenied = true

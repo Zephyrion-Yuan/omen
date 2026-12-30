@@ -169,7 +169,8 @@ function turnFailure(error: Frame): Partial<Outcome> {
   const failure = classify(error)
   const signal = disconnectSignal(error, codexDisconnect)
   if (!signal && failure.fault !== 'transport') return failure
-  const reason = signal && !failure.reason?.includes(signal) ? signal + ' - ' + failure.reason : failure.reason
+  const reason = signal && !disconnectSignal({ message: failure.reason }, codexDisconnect)
+    ? signal + ' - ' + failure.reason : failure.reason
   return { ...failure, fault: 'transport', reason, uncertain: true }
 }
 
@@ -430,8 +431,8 @@ export class CodexMux {
       pending?.reply(x)
       return
     }
-    const thread = routingId(a.threadId, a.thread?.id, a.item?.threadId),
-      turn = routingId(a.turnId, a.turn?.id, a.item?.turnId)
+    const thread = routingId(a.threadId, a.thread?.id, a.item?.threadId, a.item?.thread?.id),
+      turn = routingId(a.turnId, a.turn?.id, a.item?.turnId, a.item?.turn?.id)
     const c = thread ? this.threads.get(thread) : undefined
     // Never forward an unscoped payload. Flag only the lanes it could belong to.
     if (!thread && needsAttribution(x.method, a)) {

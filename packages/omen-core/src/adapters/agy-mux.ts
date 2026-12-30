@@ -14,7 +14,7 @@ export const AGY_UPGRADE =
 export const MAX_RECORD = 16 * 1024 * 1024
 const SETUP_MS = 20000
 type Frame = Record<string, any>
-type ToolIdentity = { tool?: string; kind?: string }
+type ToolIdentity = { tool?: string; kind?: string; remote: boolean }
 type Pending = {
   resolve: (value: Frame) => void
   reject: (e: Error) => void
@@ -242,12 +242,15 @@ export class AgyMux {
       lane.segmentBreak = true
       const id = u.toolCallId
       const prior = typeof id === 'string' ? lane.tools.get(id) : undefined
+      const type = 'agy.tool.' + (u.status ?? 'update')
       // A later local label cannot clear evidence of an external or unknown call.
-      const identity = prior && toolEvent('agy.tool.update', prior)?.external ? prior : {
+      const { tool, kind } = prior?.remote ? prior : {
         tool: u._meta?.antigravity?.toolName ?? u.name ?? u.title ?? prior?.tool,
         kind: u.kind === undefined ? prior?.kind : u.kind,
       }
-      if (typeof id === 'string' && id) lane.tools.set(id, identity)
+      const remote = Boolean(prior?.remote || u.remote === true || u.plugin ||
+        u._meta?.remote === true || u._meta?.plugin || toolEvent(type, { ...u, tool, kind })?.external)
+      if (typeof id === 'string' && id) lane.tools.set(id, { tool, kind, remote })
       const error = u.rawOutput?.error ?? u.error
       if (
         rejection(error) ||
@@ -264,9 +267,9 @@ export class AgyMux {
       )
         lane.denied++
       lane.emit({
-        type: 'agy.tool.' + (u.status ?? 'update'),
+        type,
         sessionID: sid,
-        data: { ...identity, toolCallID: id, status: u.status },
+        data: { tool, toolCallID: id, kind, status: u.status, ...(remote ? { remote: true } : {}) },
       })
     } else if (u.sessionUpdate === 'plan') {
       lane.segmentBreak = true

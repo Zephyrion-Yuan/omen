@@ -99,6 +99,18 @@ test('bound drafts reject contradictory item metadata even on duplicate or late 
   }
 })
 
+test('drafts reject conflicting flat and nested scopes on deltas and terminal items', async () => {
+  const draft = line(start('f')) + line(delta('f', 'draft'))
+  for (const item of [{ turn: { id: 'older' } }, { threadId: 's', thread: { id: 'other' } },
+    { turnId: 'older', turn: { id: 't' } }, { threadId: 'other', thread: { id: 's' } }]) {
+    for (const e of [delta('f', 'foreign', { item }), event('turn/completed', { turn: { id: 't', items: [item] } })]) {
+      const r = await fixture(draft + line(e), { threadId: 's', turnId: 't' })
+      unrecoverable(r, /identity/i)
+      assert.equal(r.identityAmbiguous, true)
+    }
+  }
+})
+
 test('suppressed item claims still constrain later starts and terminal items', async () => {
   const other = { id: 'f', type: 'agentMessage', phase: 'commentary' }
   const terminal = item => event('turn/completed', { turn: { id: 't', items: [item] } })
