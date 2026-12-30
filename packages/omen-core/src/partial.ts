@@ -25,6 +25,10 @@ type Flags = {
   identityAmbiguous?: true
 }
 const id = (v: unknown): v is string => typeof v === 'string' && v.trim().length > 0
+function contradicts(item: any, prior?: Item) {
+  return prior && ((item?.type !== undefined && item.type !== prior.type) ||
+    (item?.phase !== undefined && item.phase !== prior.phase))
+}
 
 // The task may already point to another attempt. Only use this attempt's result
 // for metadata, never for draft content or a verification decision.
@@ -82,7 +86,8 @@ export async function readPartial(opts: Options) {
     if (method === 'omen/unattributedEvent') flags.identityAmbiguous = true
     const turn = method === 'turn/started' || method === 'turn/completed'
     const delta = method === 'item/agentMessage/delta'
-    if (!turn && !delta && method !== 'item/started' && method !== 'item/completed') return
+    const started = method === 'item/started'
+    if (!turn && !delta && !started && method !== 'item/completed') return
     const p = e.params, item = p?.item
     const sid = p?.threadId, tid = p?.turnId === undefined ? p?.turn?.id : p.turnId
     if (!id(sid) || !id(tid) || (p.turn?.id !== undefined && p.turn.id !== tid) ||
@@ -102,6 +107,26 @@ export async function readPartial(opts: Options) {
     // Even a duplicate or late row can contradict the attempt's identity.
     activeThread ??= sid
     activeTurn ??= tid
+    const key = delta ? p.itemId : item?.id
+    const prior = items.get(key)
+    if (turn) {
+      const terminal = p.turn?.items
+      if (method === 'turn/completed' && Array.isArray(terminal) && terminal.some((v) =>
+          (v?.threadId !== undefined && v.threadId !== sid) || (v?.turnId !== undefined && v.turnId !== tid) ||
+          contradicts(v, items.get(v?.id)))) {
+        flags.identityAmbiguous = true
+        return
+      }
+    } else if (!id(key) || (item?.id !== undefined && item.id !== key) ||
+        (p.itemId !== undefined && p.itemId !== key) ||
+        (started && (!id(item.type) || (item.type === 'agentMessage' && !id(item.phase)) ||
+          (prior && item.phase !== prior.phase))) ||
+        (delta && prior?.type !== 'agentMessage') ||
+        (p.phase !== undefined && p.phase !== (prior ? prior.phase : item?.phase)) ||
+        contradicts(item, prior)) {
+      flags.identityAmbiguous = true
+      return
+    }
     if (!ordered) return
     if (ended) {
       flags.outOfOrderDetected = true
@@ -111,21 +136,9 @@ export async function readPartial(opts: Options) {
       ended = method === 'turn/completed'
       return
     }
-    const key = delta ? p.itemId : item?.id
-    if (!id(key) || (item?.id !== undefined && item.id !== key) ||
-        (p.itemId !== undefined && p.itemId !== key)) {
-      flags.identityAmbiguous = true
-      return
-    }
-    const prior = items.get(key)
-    if (method === 'item/started') {
+    if (started) {
       const { type, phase } = item
-      if (!id(type) || (type === 'agentMessage' && !id(phase)) ||
-          (p.phase !== undefined && p.phase !== phase) ||
-          (prior && (prior.type !== type || prior.phase !== phase))) {
-        flags.identityAmbiguous = true
-        items.set(key, { type: 'ambiguous' })
-      } else if (!prior) {
+      if (!prior) {
         const final = type === 'agentMessage' && phase === 'final_answer'
         items.set(key, { type, phase, draft: final ? { chars: 0, window: '' } : undefined })
       }
@@ -135,13 +148,7 @@ export async function readPartial(opts: Options) {
       if (prior) delete prior.draft
       return
     }
-    if (!prior || (p.phase !== undefined && p.phase !== prior.phase) ||
-        (item?.phase !== undefined && item.phase !== prior.phase) ||
-        (item?.type !== undefined && item.type !== prior.type)) {
-      flags.identityAmbiguous = true
-      return
-    }
-    const draft = prior.draft
+    const draft = prior?.draft
     if (!draft) return
     if (typeof p.delta !== 'string') {
       flags.gapsDetected = true

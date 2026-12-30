@@ -3,13 +3,14 @@ const invocation = /tool|call|(?:^|[./])action|command|shell|fileChange|webSearc
 const remote = /remote|mcp|browser|web|external|plugin|read_url/i
 const local = /^(?:commandExecution|localShell|fileChange|shell|bash|read|write|edit|patch|grep|glob|search|find|list|view|apply_patch|read_file|write_file|edit_file|list_dir|run_command)$/i
 const envelope = /^(?:item|tool|session|message|part|started|completed|called|updated|done|outputDelta)$/i
+const agyTool = /^agy\.tool\.(?:pending|in_progress|completed|failed|denied|cancelled|update|started|updated)$/
 
 // Inspect execution identities only. Arguments, message text and discovery lists
 // can mention arbitrary tools without invoking them.
 export function toolEvent(method: string, data: Record<string, any>) {
   const item = data.item ?? data.part ?? data.tool_info ?? data
-  const types = [item.type, item.tool?.type, item.toolCall?.type, item.action?.type]
-    .filter((type) => type !== undefined)
+  const descriptors = [item, item.tool, item.toolCall, item.action, item.function]
+  const types = descriptors.map((v) => v?.type).filter((type) => type !== undefined)
   const invoked = types.some((type) => invocation.test(type) || local.test(type)) || data.tool_info ||
     item.tool != null || item.toolName || item.toolID || item.function || item.action ||
     item.callID || item.toolCall || data.toolCallID || data.toolCallId || data.toolCall
@@ -18,8 +19,9 @@ export function toolEvent(method: string, data: Record<string, any>) {
     item.function?.name, item.action?.name].filter((v) => typeof v === 'string')
   const kind = [...types, ...names, item.namespace, item.server].filter(Boolean).join(' ')
   const isRemote = remote.test(method) || remote.test(kind) ||
-    [item, item.tool, item.toolCall, item.action, data].some((v) => v?.remote === true || !!v?.plugin)
-  const methods = method.split(/[./]/).filter((part) => part && !envelope.test(part))
+    [...descriptors, data].some((v) => v?.remote === true || !!v?.plugin)
+  const methods = agyTool.test(method) ? [data.kind].filter((v) => v !== undefined)
+    : method.split(/[./]/).filter((part) => part && !envelope.test(part))
   if (!invoked && !isRemote && !methods.some((part) => local.test(part)) && !invocation.test(method) &&
       !(data.item && names.length)) return
   const identities = [...types.filter((type) => type !== 'tool'), ...methods, ...names]
@@ -30,5 +32,6 @@ export function toolEvent(method: string, data: Record<string, any>) {
 
 export function needsAttribution(method: string, data: Record<string, any>) {
   return typeof method !== 'string' || !method || (/^item\//i.test(method) && !discovery.test(method)) ||
+    method === 'error' || method === 'thread/tokenUsage/updated' ||
     !!toolEvent(method, data) || (method === 'turn/completed' && !!data.turn?.items?.length)
 }

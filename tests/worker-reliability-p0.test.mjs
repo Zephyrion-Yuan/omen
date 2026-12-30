@@ -44,7 +44,7 @@ function fixture(t, writer = false) {
 }
 
 // One real mux and SharedBox, connected in memory instead of launching a provider.
-async function lanes(t, jobs) {
+async function lanes(t, jobs, earlyUsage = {}) {
   const stdin = new PassThrough(), stdout = new PassThrough()
   const mux = new CodexMux({ stdin, stdout }), interrupts = []
   t.after(() => stdout.end())
@@ -60,6 +60,8 @@ async function lanes(t, jobs) {
       sandbox: { type: 'workspaceWrite', networkAccess: false, excludeSlashTmp: true,
         excludeTmpdirEnvVar: true, writableRoots: ['/tmp/target', '/tmp/pip-cache', '/tmp/omen-cache'] },
     } })
+    if (method === 'turn/start' && earlyUsage[params.threadId])
+      send({ method: 'thread/tokenUsage/updated', params: { threadId: params.threadId, ...earlyUsage[params.threadId] } })
     send({ id, result: { turn: { id: 'turn' } } })
   })
   const box = new SharedBox({ process: { stdin: { write(line) {
@@ -196,13 +198,24 @@ test('a local name cannot override remote metadata or unknown invocation types',
   const external = (item, extra, method = 'item/started') => toolEvent(method, { item, ...extra }).external
   assert.equal(external(shell), false)
   assert.equal(external({ tool: 'shell' }, {}, 'session.tool.called'), false)
-  for (const field of ['tool', 'toolCall', 'action']) {
+  for (const field of ['tool', 'toolCall', 'action', 'function']) {
     for (const meta of [{ remote: true }, { plugin: 'p' }, { type: 'dynamicToolCall' }, { type: 'tool_call' }])
       assert.equal(external({ ...shell, [field]: { name: 'shell', ...meta } }), true)
   }
   for (const meta of [{ remote: true }, { plugin: 'p' }]) assert.equal(external(shell, meta), true)
   for (const method of ['dynamicToolCall', 'item/tool_call/started', 'custom/shell'])
     assert.equal(external({ tool: 'shell' }, {}, method), true)
+})
+
+test('Agy ACP lifecycle envelopes preserve local tools and explicit external identities', () => {
+  const data = { tool: 'read_file', toolCallID: 'read-1', kind: 'read', status: 'completed' }
+  assert.equal(toolEvent('agy.tool.completed', data).external, false)
+  for (const status of ['pending', 'in_progress', 'failed', 'denied', 'cancelled', 'update', 'started', 'updated'])
+    assert.equal(toolEvent('agy.tool.' + status, { ...data, status }).external, false)
+  for (const meta of [{ tool: 'read_url_content' }, { tool: 'mcp_foo' }, { tool: 'unknown' },
+    { remote: true }, { plugin: 'p' }, { kind: 'remote' }, { kind: 'unknown' }])
+    assert.equal(toolEvent('agy.tool.completed', { ...data, ...meta }).external, true)
+  assert.equal(toolEvent('agy.tool.unknown', data).external, true)
 })
 
 test('a failed turn cannot replay dynamic calls or calls reported only in turn items', async (t) => {
@@ -285,6 +298,30 @@ test('transport failures reconcile across EOF, engine interruption and cancellat
   assert.equal(out.stopReason, 'user_cancelled')
 })
 
+for (const status of ['failed', 'interrupted', 'cancelled', 'completed']) {
+  test('retryable disconnect followed by ' + status, async (t) => {
+    const { a, db, cfg } = fixture(t)
+    const [x] = await lanes(t, [a])
+    x.usage(10, 2)
+    x.emit('error', { willRetry: true, error: { code: 'EPIPE', message: 'write failed' } })
+    if (status === 'cancelled') x.ctrl.abort()
+    if (status === 'completed') x.emit('item/completed', { item: { type: 'agentMessage', text: 'ok' } })
+    x.end(status === 'cancelled' ? 'failed' : status, status === 'failed' ? { status: 429 } : undefined)
+    const out = await x.result
+    assert.equal(out.usageReliable, true)
+    if (status === 'completed') {
+      assert.ok(!out.uncertain && !out.fault)
+      assert.equal(out.answer, 'ok')
+      return
+    }
+    assert.ok(out.uncertain)
+    assert.equal(out.fault, 'transport')
+    assert.match(out.reason, /EPIPE/)
+    db.finish(a, out, cfg)
+    assert.equal(db.task(a.task).phase, 'reconcile')
+  })
+}
+
 test('definitive provider rejections alone do not imply a disconnect', async (t) => {
   const { a } = fixture(t)
   for (const [error, fault] of [[{ status: 429 }, 'limit'], [{ status: 503 }, 'overload'],
@@ -330,6 +367,22 @@ test('late completion of an older final item leaves the latest draft unfinished'
     assert.equal(out.answer, '')
     assert.match(out.recoveryHint, /partial/)
   }
+})
+
+test('an older legacy message cannot complete a newer draft', async (t) => {
+  const { a } = fixture(t)
+  const [x] = await lanes(t, [a])
+  const older = { type: 'agentMessage', id: 'A', phase: null }
+  x.emit('item/started', { item: older })
+  x.emit('item/started', { item: { type: 'agentMessage', id: 'B', phase: 'final_answer' } })
+  x.emit('item/agentMessage/delta', { itemId: 'B', delta: 'unfinished' })
+  x.emit('item/completed', { item: { ...older, text: 'older message' } })
+  x.end('interrupted')
+  const out = await x.result
+  assert.equal(out.answer, '')
+  assert.equal(out.activity.finalAnswerChars, 10)
+  assert.equal(out.activity.finalMessageCompletedAt, undefined)
+  assert.match(out.recoveryHint, /partial/)
 })
 
 test('completion-only answers supersede prior items and terminal item order wins', async (t) => {
@@ -404,6 +457,24 @@ test('resume without a baseline stays unreliable after later totals', async (t) 
   assert.equal((await y.result).usageReliable, false)
 })
 
+test('pre-binding usage distinguishes lost turn updates from replayed resume history', async (t) => {
+  const { a, b } = fixture(t)
+  const last = { inputTokens: 10, outputTokens: 2 }
+  const baseline = { eventId: 'A', tokenUsage: { total: { inputTokens: 100, outputTokens: 20 } } }
+  const [x, y] = await lanes(t, [{ ...a, session: 'x' }, { ...b, session: 'y' }], {
+    x: { turnId: 'turn', tokenUsage: { last } }, y: baseline,
+  })
+  for (const lane of [x, y])
+    lane.emit('thread/tokenUsage/updated', { eventId: 'B', tokenUsage: { total: { inputTokens: 110, outputTokens: 22 }, last } })
+  y.emit('thread/tokenUsage/updated', baseline)
+  x.end('completed')
+  y.end('completed')
+  assert.match((await x.result).externalEvidence, /Unattributed/)
+  assert.equal((await x.result).usageReliable, false)
+  assert.deepEqual((await y.result).usage, last)
+  assert.equal((await y.result).usageReliable, true)
+})
+
 test('usage dedup restarts at resets and missing fields retain their watermarks', async (t) => {
   const { a, b } = fixture(t)
   const [x, y] = await lanes(t, [a, b])
@@ -423,8 +494,10 @@ test('usage replays never double bill and event IDs survive resets', async (t) =
   const first = { inputTokens: 100, outputTokens: 20 }
   const next = { inputTokens: 150, outputTokens: 30 }
   const reset = { inputTokens: 5, outputTokens: 1 }
-  for (const [eventId, total] of [[1, first], [2, next], [1, first], [3, reset], [2, next]])
-    x.emit('thread/tokenUsage/updated', { eventId, tokenUsage: { total, last: total } })
+  for (const [eventId, total] of [[1, first], [2, next], [1, first], [3, reset], [2, next]]) {
+    const last = total === next ? { inputTokens: 50, outputTokens: 10 } : total
+    x.emit('thread/tokenUsage/updated', { eventId, tokenUsage: { total, last } })
+  }
   for (const pair of [[100, 20], [150, 30], [100, 20]]) y.usage(...pair)
   for (const lane of [x, y]) lane.end('completed')
   assert.deepEqual((await x.result).usage, { inputTokens: 155, outputTokens: 31 })
@@ -460,6 +533,64 @@ test('an incomplete terminal total cannot settle with stale billable fields', as
     assert.equal((await lane.result).usageReliable, false)
   }
   assert.equal((await x.result).usageCumulative.outputTokens, 20)
+})
+
+async function reliable(t, job, ...snapshots) {
+  const [lane] = await lanes(t, [job])
+  for (const tokenUsage of snapshots) lane.emit('thread/tokenUsage/updated', { tokenUsage })
+  lane.end('completed')
+  return (await lane.result).usageReliable
+}
+
+test('only a consistent total in the same segment can repair contradictory usage', async (t) => {
+  const { a } = fixture(t)
+  const before = { total: { inputTokens: 100, outputTokens: 20 } }
+  const corrected = { total: { inputTokens: 120, outputTokens: 30, totalTokens: 150 } }
+  const reset = { inputTokens: 4, outputTokens: 1 }
+  for (const bad of [
+    { total: { inputTokens: 110 }, last: { inputTokens: 10, outputTokens: 5 } },
+    { total: { ...before.total, totalTokens: 125 } },
+    { total: { inputTokens: 110, outputTokens: 25 }, last: { inputTokens: 10, outputTokens: 10 } },
+  ]) {
+    assert.equal(await reliable(t, a, before, bad), false)
+    assert.equal(await reliable(t, a, before, bad, { total: reset, last: reset }), false)
+    assert.equal(await reliable(t, a, before, bad, corrected), true)
+  }
+})
+
+test('cached inputs require fresh counters bounded by both session and attempt input', async (t) => {
+  const { a } = fixture(t)
+  const before = { inputTokens: 100, outputTokens: 20, cachedInputTokens: 5 }
+  const total = { inputTokens: 110, outputTokens: 25 }
+  const missing = { total: { inputTokens: 120, outputTokens: 30 } }
+  const fresh = { total: { inputTokens: 125, outputTokens: 32, cachedInputTokens: 10 } }
+  for (const updates of [[{ total: before }, { total }], [{ total, last: { cachedInputTokens: 5 } }]]) {
+    assert.equal(await reliable(t, a, ...updates, missing), false)
+    assert.equal(await reliable(t, a, ...updates, missing, fresh), true)
+  }
+  const reset = { inputTokens: 2, outputTokens: 1, cachedInputTokens: 3 }
+  assert.equal(await reliable(t, a, { total: before }, { total: reset, last: reset }), false)
+  const resumed = { ...a, session: 'resume', previousUsage: before }
+  assert.equal(await reliable(t, resumed, { total: { ...before, inputTokens: 101, cachedInputTokens: 7 } }), false)
+})
+
+test('malformed error and usage scopes flag only the affected lanes and invalidate lost usage', async (t) => {
+  const { a, b } = fixture(t)
+  for (const method of ['error', 'thread/tokenUsage/updated']) {
+    for (const scope of [{ threadId: 42 }, { item: { threadId: 's1' } }, { turnId: '' }, { item: { turnId: 'other' } }]) {
+      const [x, y] = await lanes(t, [a, b])
+      x.emit(method, { ...scope, error: { code: 'EPIPE' }, tokenUsage: { last: { inputTokens: 5 } } })
+      for (const lane of [x, y]) {
+        lane.usage(10, 2)
+        lane.end('failed', { status: 429 })
+        const out = await lane.result
+        const affected = lane === x || scope.threadId !== undefined || scope.item?.threadId !== undefined
+        assert.equal(!!out.uncertain, affected)
+        if (affected) assert.match(out.externalEvidence, /Unattributed/)
+        assert.equal(out.usageReliable, !affected || method === 'error')
+      }
+    }
+  }
 })
 
 test('unattributed tool activity leaves no replayable lane', async (t) => {

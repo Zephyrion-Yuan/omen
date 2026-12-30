@@ -81,6 +81,24 @@ test('late and duplicate rows still expose competing or malformed identities', a
   }
 })
 
+test('bound drafts reject contradictory item metadata even on duplicate or late rows', async () => {
+  const binding = { threadId: 's', turnId: 't' }
+  const other = { id: 'f', type: 'agentMessage', phase: 'commentary' }
+  for (const seq of [1, 0]) {
+    for (const e of [start('f', 'commentary'), start('f', null, 'reasoning'), start(''),
+      delta('f', 'late', { item: { id: 'g' } }), delta('f', 'late', { phase: 'commentary' }),
+      event('item/completed', { item: other }), event('item/completed', { item: { id: 'f', type: 'reasoning' } }),
+      event('turn/completed', { turn: { id: 't', items: [other] } })]) {
+      const r = await fixture(line(start('f'), 1) + line(e, seq) + line(delta('f', 'internal commentary'), 2), binding)
+      unrecoverable(r, /identity/i)
+      assert.equal(r.identityAmbiguous, true)
+    }
+    const done = event('item/completed', { item: { id: 'f', type: 'agentMessage' } })
+    const r = await fixture(line(start('f'), 1) + line(done, seq) + line(delta('f', 'draft'), 2), binding)
+    assert.equal(r.content, 'draft')
+  }
+})
+
 test('latest unfinished item wins, even with interleaved deltas and no sequence numbers', async () => {
   const events = [
     start('old'), delta('old', 'discard'), start('f'), start('done'), delta('done', 'discard'),

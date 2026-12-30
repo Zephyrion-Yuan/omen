@@ -17,52 +17,69 @@ function counts(raw: Frame | undefined): Counts | undefined {
     return Object.fromEntries(fields.map((k) => [k, raw![k]]))
 }
 
-function completeUsage({ inputTokens, outputTokens, totalTokens }: Counts) {
+function completeUsage({ inputTokens, cachedInputTokens, outputTokens, totalTokens }: Counts) {
   return inputTokens !== undefined && outputTokens !== undefined &&
+    (cachedInputTokens === undefined || cachedInputTokens <= inputTokens) &&
     (totalTokens === undefined || totalTokens === inputTokens + outputTokens)
 }
 
 class AttemptUsage {
+  constructor(private readonly job: Job) {}
   private cumulative: Counts = {}
   private estimated?: Counts
   watermark?: Counts
+  private get previous() {
+    return this.watermark ?? (this.job.session ? counts(this.job.previousUsage) : undefined)
+  }
   get usage() {
     return this.estimated ?? (this.watermark && this.cumulative)
   }
-  reliable = false
   private baselineMissing = false
-  private unconfirmedReset = false
+  private broken = false
+  private segmentUnresolved = false
+  private cacheExpected = false
   private seenEventIds = new Set<string | number>()
   private seen = new Set<string>()
 
-  update(snapshot: Frame, job: Job, eventId?: string | number) {
+  get reliable() {
+    return this.seen.size > 0 && !this.baselineMissing && !this.broken && !this.segmentUnresolved
+  }
+  invalidate() {
+    this.baselineMissing = true
+  }
+  private duplicate(eventId?: string | number) {
     // Notification IDs span counter resets. Snapshot values can repeat in a new segment.
-    const identified = typeof eventId === 'number' || (typeof eventId === 'string' && eventId.length > 0)
-    if (identified) {
-      if (this.seenEventIds.has(eventId)) return
-      this.seenEventIds.add(eventId)
-    }
+    if (eventId === undefined) return false
+    if (this.seenEventIds.has(eventId)) return true
+    this.seenEventIds.add(eventId)
+    return false
+  }
+  recordBaseline(snapshot: Frame, eventId?: string | number) {
+    if (!this.duplicate(eventId)) this.watermark = { ...this.previous, ...counts(snapshot?.total) }
+  }
+  update(snapshot: Frame, eventId?: string | number) {
+    if (this.duplicate(eventId)) return
     const total = counts(snapshot?.total), last = counts(snapshot?.last)
-    const prev = this.watermark ?? (job.session ? counts(job.previousUsage) : undefined)
-    if (job.session && !prev && !total) this.baselineMissing = true
+    const prev = this.previous
+    if (this.job.session && !prev && !total) this.invalidate()
     const next = total ?? last
     if (!next) {
-      this.reliable = false
+      this.segmentUnresolved = true
       return
     }
     const reset = total && prev && Object.keys(total).some((k) => total[k] < prev[k])
-    if (reset && !Object.keys(total).every((k) => last?.[k] === total[k])) {
-      this.unconfirmedReset = true
-      this.reliable = false
-    }
+    // Once counters reset, no later snapshot can repair the preceding segment.
+    if (reset && (this.segmentUnresolved || !Object.keys(total).every((k) => last?.[k] === total[k])))
+      this.broken = true
     const key = JSON.stringify({ total, last })
-    if (!identified && this.seen.has(key)) return
+    if (eventId === undefined && this.seen.has(key)) return
     const first = !this.seen.size
     if (reset) this.seen.clear()
     this.seen.add(key)
+    this.cacheExpected ||= prev?.cachedInputTokens !== undefined || (last?.cachedInputTokens ?? 0) > 0
     if (!total) {
       // Legacy last-only frames are estimates. A later total supersedes them.
-      this.reliable = false
+      this.segmentUnresolved = true
       this.estimated ??= { ...this.cumulative }
       for (const [k, n] of Object.entries(next)) this.estimated[k] = (this.estimated[k] ?? 0) + n
       return
@@ -70,19 +87,23 @@ class AttemptUsage {
     this.estimated = undefined
     for (const [k, n] of Object.entries(total)) {
       let baseline = reset ? 0 : prev?.[k]
-      if (job.session && baseline === undefined) {
+      if (this.job.session && baseline === undefined) {
         // Only the first generation can reveal the pre-turn watermark.
         if (first && last?.[k] !== undefined && last[k] <= n) baseline = n - last[k]
         else {
-          this.baselineMissing = true
+          this.invalidate()
           baseline = n
         }
       }
       this.cumulative[k] = (this.cumulative[k] ?? 0) + (n - (baseline ?? 0))
     }
     // Keep omitted watermarks for later deltas, but require fresh billable fields to settle.
-    this.reliable = !this.baselineMissing && !this.unconfirmedReset &&
-      completeUsage(total) && completeUsage(this.cumulative)
+    const shortGrowth = !reset && prev && last && Object.keys(total).some((k) =>
+      prev[k] !== undefined && last[k] !== undefined && total[k] - prev[k] < last[k])
+    if (!completeUsage(total) || !completeUsage(this.cumulative) || shortGrowth ||
+        (this.cacheExpected && total.cachedInputTokens === undefined))
+      this.segmentUnresolved = true
+    else if (!reset) this.segmentUnresolved = false
     this.watermark = reset ? total : { ...prev, ...total }
   }
 }
@@ -99,10 +120,10 @@ function turnFailure(error: Frame): Partial<Outcome> {
 }
 
 // Distinguish an absent scope from a malformed or contradictory one.
-function routingId(direct: unknown, nested?: unknown) {
-  const id = direct === undefined ? nested : direct
+function routingId(...candidates: unknown[]) {
+  const id = candidates.find((v) => v !== undefined)
   if (id === undefined) return
-  return typeof id === 'string' && id.length > 0 && (nested === undefined || nested === id) ? id : null
+  return typeof id === 'string' && id.trim() && candidates.every((v) => v === undefined || v === id) ? id : null
 }
 
 type Call = {
@@ -116,15 +137,21 @@ type Call = {
   denied?: boolean
   callback?: ReturnType<typeof serverRequest>
   fault?: ReturnType<typeof turnFailure>
+  disconnectFault?: ReturnType<typeof turnFailure>
   tokens: AttemptUsage
   activity: NonNullable<Outcome['activity']>
   activeFinalItemId?: string
   finalItems?: Set<string>
+  seenMessages?: Set<string>
   turnCompleted?: boolean
   quota?: Outcome['quota']
   cancelled?: boolean
   interrupting?: boolean
   turnSubmitted?: boolean
+}
+function unattributed(c: Call, method: string) {
+  if (method === 'thread/tokenUsage/updated') c.tokens.invalidate()
+  c.emit({ method: 'omen/unattributedEvent' })
 }
 function isAnswer(item: Frame) {
   return item?.type === 'agentMessage' && item.phase !== 'commentary' && typeof item.text === 'string'
@@ -145,6 +172,10 @@ function startFinal(c: Call, id?: string) {
 function activity(c: Call, method: string, a: Frame) {
   const now = Date.now(), state = c.activity, item = a.item
   state.lastHeartbeatAt = now
+  if (method === 'item/started' && item?.type === 'agentMessage' && typeof item.id === 'string') {
+    c.seenMessages ??= new Set()
+    c.seenMessages.add(item.id)
+  }
   if (method !== 'item/agentMessage/delta' && toolEvent(method, a)) {
     state.lastCommandAt = now
     state.stage = method === 'item/completed' ? 'reasoning' : 'tool'
@@ -153,7 +184,8 @@ function activity(c: Call, method: string, a: Frame) {
   } else if (item?.type === 'agentMessage' && method !== 'item/agentMessage/delta') {
     if (method === 'item/started' && item.phase === 'final_answer') startFinal(c, item.id)
     if (method === 'item/completed' && isAnswer(item)) {
-      if (c.finalItems?.has(item.id) && item.id !== c.activeFinalItemId) return
+      if (c.activeFinalItemId && item.id !== c.activeFinalItemId &&
+          (c.seenMessages?.has(item.id) || c.finalItems?.has(item.id))) return
       startFinal(c, item.id)
       c.answer = item.text
       state.finalMessageCompletedAt = now
@@ -203,7 +235,7 @@ export class CodexMux {
     check(!this.calls.has(j.attempt), 'Unavailable Codex channel')
     return new Promise((resolve) => {
       const c: Call = {
-        j, emit, started, resolve, answer: '', tokens: new AttemptUsage(),
+        j, emit, started, resolve, answer: '', tokens: new AttemptUsage(j),
         activity: { stage: 'reasoning', finalAnswerChars: 0 },
       }
       this.calls.set(j.attempt, c)
@@ -349,15 +381,15 @@ export class CodexMux {
       pending?.reply(x)
       return
     }
-    const thread = routingId(a.threadId, a.thread?.id),
-      turn = routingId(a.turnId, a.turn?.id)
+    const thread = routingId(a.threadId, a.thread?.id, a.item?.threadId),
+      turn = routingId(a.turnId, a.turn?.id, a.item?.turnId)
     const c = thread ? this.threads.get(thread) : undefined
     // Never forward an unscoped payload. Flag only the lanes it could belong to.
     if (!thread && needsAttribution(x.method, a)) {
       for (const call of this.calls.values())
-        if (call.turnSubmitted) call.emit({ method: 'omen/unattributedEvent' })
+        if (call.turnSubmitted) unattributed(call, x.method)
     } else if (c && turn === null && needsAttribution(x.method, a)) {
-      c.emit({ method: 'omen/unattributedEvent' })
+      unattributed(c, x.method)
     }
     if (x.id !== undefined && x.method) {
       const req = serverRequest(x.method)
@@ -388,17 +420,22 @@ export class CodexMux {
     if (turn && c.turn && this.turns.get(JSON.stringify([thread, turn])) !== c) return
     if (x.method === 'turn/started') this.bind(c, turn)
     if (turn && !c.turn) {
-      if (needsAttribution(x.method, a)) c.emit({ method: 'omen/unattributedEvent' })
+      if (needsAttribution(x.method, a)) unattributed(c, x.method)
       return
     }
     c.emit(x)
     activity(c, String(x.method), a)
     if (x.method === 'thread/tokenUsage/updated') {
-      if (c.j.session && !c.turn && !turn)
-        c.tokens.watermark = { ...(c.tokens.watermark ?? counts(c.j.previousUsage)), ...counts(a.tokenUsage?.total) }
-      else c.tokens.update(a.tokenUsage, c.j, x.eventId ?? a.eventId ?? a.id ?? x.seq)
+      const id = x.eventId ?? a.eventId ?? a.id ?? x.seq
+      const eventId = typeof id === 'number' || (typeof id === 'string' && id.length) ? id : undefined
+      if (c.j.session && !c.turn && !turn) c.tokens.recordBaseline(a.tokenUsage, eventId)
+      else c.tokens.update(a.tokenUsage, eventId)
     }
-    if (x.method === 'error' && !a.willRetry && !c.fault?.uncertain) c.fault = turnFailure(a.error || a)
+    if (x.method === 'error') {
+      const errFault = turnFailure(a.error || a)
+      if (errFault.uncertain) c.disconnectFault ??= errFault
+      if (!a.willRetry && !c.fault?.uncertain) c.fault = errFault
+    }
     if (x.method === 'turn/completed' && c.turn && c.turn === a.turn?.id) {
       c.turnCompleted = ['completed', 'interrupted', 'failed'].includes(a.turn.status)
       if (a.turn.status === 'completed' && Array.isArray(a.turn.items)) {
@@ -408,19 +445,19 @@ export class CodexMux {
           c.activity.finalMessageCompletedAt ??= Date.now()
         }
       }
-      const failure = a.turn.error ? turnFailure(a.turn.error) : undefined
-      const uncertain = c.fault?.uncertain ? c.fault : failure?.uncertain ? failure : undefined
-      if (a.turn.status === 'interrupted' || c.cancelled)
-        return this.finish(c, {
-          fault: 'task', reason: 'Codex turn interrupted', ...uncertain,
-          stopReason: c.cancelled ? 'user_cancelled' : 'engine_interrupted',
-        })
-      if (uncertain) return this.finish(c, uncertain)
-      if (a.turn.status !== 'completed')
+      if (a.turn.status !== 'completed' || c.cancelled) {
+        const failure = a.turn.error ? turnFailure(a.turn.error) : undefined
+        const uncertain = failure?.uncertain ? failure : c.fault?.uncertain ? c.fault : c.disconnectFault
+        if (a.turn.status === 'interrupted' || c.cancelled)
+          return this.finish(c, {
+            fault: 'task', reason: 'Codex turn interrupted', ...uncertain,
+            stopReason: c.cancelled ? 'user_cancelled' : 'engine_interrupted',
+          })
         return this.finish(
           c,
-          c.fault ?? (c.callback ? { fault: c.callback.fault } : failure ?? classify({})),
+          uncertain ?? c.fault ?? (c.callback ? { fault: c.callback.fault } : failure ?? classify({})),
         )
+      }
       if (c.callback && (!c.answer || ['input', 'auth'].includes(c.callback.fault ?? '')))
         return this.finish(c, { fault: c.callback.fault })
       c.activity.stage = 'completed'
