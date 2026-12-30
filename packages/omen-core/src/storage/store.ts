@@ -23,6 +23,7 @@ import {
   engineAllowsNetwork,
   engineSessionMiB,
   engineSupportsAccess,
+  type AttemptDetails,
   type CallerMeta,
   type Config,
   type Control,
@@ -214,7 +215,51 @@ function pickAttachableHost(
   return undefined
 }
 
-export type Task = {
+function details(out: AttemptDetails): AttemptDetails {
+  const { stopReason, recoveryHint, activity, usageReliable, externalEvidence,
+    possiblyExternal, turnCompleted, logFailed, billingUnconfirmed, snapshotMissing } = out
+  return { stopReason, recoveryHint, activity, usageReliable, externalEvidence,
+    possiblyExternal, turnCompleted, logFailed, billingUnconfirmed, snapshotMissing }
+}
+
+// Apply the same evidence requirements on normal completion and restart recovery.
+function settlementOutcome(job: Job, out: Outcome): Outcome {
+  const stop = out.stopReason ?? (out.fault === 'host_lost' ? 'host_lost'
+    : out.fault === 'auth' ? 'auth_failed' : undefined)
+  const interrupted = stop === 'deadline_exceeded' || stop === 'user_cancelled' || stop === 'engine_interrupted'
+  const hint = stop === 'auth_failed' ? 'Check the provider credentials before retrying.'
+    : interrupted ? 'Inspect the attempt before starting a new run.' : undefined
+  if (out.prepareFailed || out.fault === 'environment_changed' || (out.localBackpressure && !out.uncertain))
+    return { ...out, stopReason: stop, recoveryHint: out.recoveryHint ?? hint,
+      ...(interrupted ? { prepareFailed: true, localBackpressure: false } : {}) }
+
+  const lost = stop === 'host_lost' || out.fault === 'host_lost'
+  const missing = out.turnCompleted === false ||
+    (interrupted && job.endpoint.engine === 'codex' && !out.turnCompleted)
+  const possiblyExternal = !!(out.possiblyExternal || lost || missing || out.logFailed)
+  const snapshotMissing = job.workspace.writer && (!out.checkpoint || !!out.checkpointCorrupt)
+  const billingUnconfirmed = charge(job.endpoint, out).method === 'unconfirmed'
+  const fault = out.fault ?? (interrupted ? 'task' : undefined)
+  const reasons = [
+    lost && 'host_lost',
+    out.logFailed && 'Event log incomplete',
+    missing && 'Missing turn completion',
+    snapshotMissing && 'Missing writer snapshot',
+    billingUnconfirmed && (stop || fault || out.uncertain) && 'Unconfirmed billing',
+    possiblyExternal && fault && 'Possible external action',
+  ].filter(Boolean)
+  const uncertain = !!(out.uncertain || reasons.length)
+  const externalEvidence = out.externalEvidence ?? (uncertain ? String(reasons[0] || out.reason || 'Unknown outcome') : undefined)
+  const reason = uncertain
+    ? [...new Set([...reasons, externalEvidence, out.reason].filter(Boolean))].join(' - ')
+    : out.reason
+  const recoveryHint = out.recoveryHint ?? (uncertain ? 'Review the attempt evidence and charges before retrying.'
+    : hint)
+  return { ...out, stopReason: stop, fault, reason, uncertain, externalEvidence, possiblyExternal,
+    snapshotMissing, billingUnconfirmed, recoveryHint }
+}
+
+export type Task = AttemptDetails & {
   id: string
   run: string
   node: NodeSpec
@@ -6609,7 +6654,7 @@ export class Store {
             // R38 P2-04: Perform route-specific mutations on a fresh task copy so a savepoint
             // rollback (Busy / transient FS / transient DB) NEVER leaks inflated counters or a
             // rolled-back attempt `ref` into the next candidate route!
-            const candTask: Task = { ...t }
+            const candTask: Task = { ...t, ...details({}) }
             candTask.firstReserve ??= e.pricing?.reserve ?? 0
             if (candTask.prev && key !== candTask.prev) {
               candTask.switches = (candTask.switches ?? 0) + 1
@@ -6918,7 +6963,7 @@ export class Store {
       })
     )
   }
-  uncertain(job: Job, reason: string) {
+  uncertain(job: Job, reason: string, stopReason?: Outcome['stopReason']) {
     this.tx(() => {
       const t = this.task(job.task)
       const hasOpenAttempt = Boolean(
@@ -6929,6 +6974,10 @@ export class Store {
         (hasOpenAttempt && ['blocked', 'cancelled'].includes(t.phase))
       ) {
         t.ref = job.attempt
+        t.stopReason = stopReason
+        t.externalEvidence = reason
+        if (stopReason === 'host_lost') t.possiblyExternal = true
+        t.recoveryHint = 'Check the attempt and workspace before reconciling.'
         if (this.isDependentAttemptStaleInTx(t, job)) this.clearObsoleteReviewFields(t, true)
         this.exec(
           "UPDATE actions SET state='uncertain',detail=?,at=? WHERE attempt=?",
@@ -7043,6 +7092,7 @@ export class Store {
       | { ok: false; reason: string; proofs: Map<string, CasFileMeta> },
     throwOnCasStatMutated = false,
   ) {
+    result = settlementOutcome(job, result)
     const summary = clip(result.answer, 120)
     const isLocalBackpressure = Boolean(result.localBackpressure && !result.uncertain)
     // P0-02 & P1-02: Bind Writer verification digest strictly to final checkpoint digest (both Git & Copy)
@@ -7097,6 +7147,7 @@ export class Store {
         return this.tx(() => {
           const t = this.task(job.task)
           if (t.ref !== job.attempt || t.epoch !== job.epoch || !active(t)) return false
+          Object.assign(t, details(result))
           // Inside `BEGIN IMMEDIATE`, ONLY microsecond `lstatSync` metadata verification — ZERO file byte reads!
           const willVerifyWriter =
             (needsStrictWriterVerify || Boolean(result.verificationMismatch)) &&
@@ -7185,6 +7236,7 @@ export class Store {
               !job.workspace.writer &&
               job.repo.network &&
               result.fault === 'auth' &&
+              result.stopReason !== 'deadline_exceeded' && result.stopReason !== 'user_cancelled' &&
               t.phase !== 'cancelling'
             ) {
               this.cool(job, result)
@@ -7201,7 +7253,8 @@ export class Store {
             }
             this.persist(
               t,
-              t.phase === 'cancelling' ? 'cancelled' : 'failed',
+              (t.phase === 'cancelling' || result.stopReason === 'user_cancelled') &&
+                result.stopReason !== 'deadline_exceeded' ? 'cancelled' : 'failed',
               result.reason ?? 'PREPARE_FAILED',
             )
             return true
@@ -7378,20 +7431,19 @@ export class Store {
             (!job.repo.network || !['limit', 'overload'].includes(fault))
           )
             this.cool(job, result)
-          if (t.phase === 'cancelling' && result.uncertain) {
+          if (result.uncertain) {
             if (this.isDependentAttemptStaleInTx(t, job)) this.clearObsoleteReviewFields(t, true)
-            this.persist(t, 'reconcile', 'Cancellation left uncertain operations')
+            this.persist(t, 'reconcile', result.reason)
             return true
           }
-          if (t.phase === 'cancelling') {
-            if (this.isDependentAttemptStaleInTx(t, job)) this.clearObsoleteReviewFields(t)
-            this.persist(t, 'cancelled')
+          // A late cancellation, recoverable fault or stale dependency cannot replay a deadline.
+          const timedOut = result.stopReason === 'deadline_exceeded'
+          if (t.phase === 'cancelling' || result.stopReason === 'user_cancelled' ||
+              (!job.workspace.writer && (timedOut || result.stopReason === 'engine_interrupted'))) {
+            if (this.isDependentAttemptStaleInTx(t, job)) this.clearObsoleteReviewFields(t, true)
+            const cancelled = !timedOut && (t.phase === 'cancelling' || result.stopReason === 'user_cancelled')
+            this.persist(t, cancelled ? 'cancelled' : 'failed', result.stopReason)
             this.release(t)
-            return true
-          }
-          if (result.uncertain || (job.workspace.writer && !result.checkpoint)) {
-            if (this.isDependentAttemptStaleInTx(t, job)) this.clearObsoleteReviewFields(t, true)
-            this.persist(t, 'reconcile', 'Uncertain operation or missing snapshot')
             return true
           }
           // P1-02: Retain only the isolated copy workspace lease until accept/GC; ALWAYS release
@@ -7454,6 +7506,10 @@ export class Store {
               'cost_review'
           ) {
             this.persist(t, 'blocked', 'Verify provider charge before retry')
+            return true
+          }
+          if (timedOut) {
+            this.persist(t, 'failed', result.stopReason)
             return true
           }
           if (depStale && fault !== 'policy') {
@@ -7714,6 +7770,8 @@ export class Store {
         job.task,
       ) as { closed: number } | undefined
       if (!openRow || openRow.closed !== 0) return false
+      result = settlementOutcome(job, result)
+      Object.assign(t, details(result))
       const winJob = this.consumeClosingWindowJobInTx(job)
       const isLocalBackpressure = Boolean(result.localBackpressure && !result.uncertain)
       const isPreDispatch = Boolean(
@@ -8335,6 +8393,9 @@ export class Store {
         state: t.phase,
         reason: t.reason,
         ref: t.ref,
+        ...(!good(t) && t.stopReason ? { stopReason: t.stopReason } : {}),
+        ...(!good(t) && t.recoveryHint ? { recoveryHint: t.recoveryHint } : {}),
+        ...(t.externalEvidence && !good(t) ? { externalEvidence: t.externalEvidence } : {}),
         ...(t.resumable === false ? { resumable: false } : {}),
         summary: summaries[i],
       })),

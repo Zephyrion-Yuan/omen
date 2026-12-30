@@ -1,5 +1,6 @@
 import type { Job, Outcome } from './types.js'
 import { isModelTextEvent, journal, openAppendLogStreamNonBlocking, startBox } from './sandbox.js'
+import { applyHostAbort } from './pool.js'
 import { join } from 'node:path'
 import { createWriteStream, type WriteStream } from 'node:fs'
 import { rename, unlink } from 'node:fs/promises'
@@ -159,7 +160,9 @@ export class SharedBox {
           this.handleArchive(x.attempt, x)
           continue
         }
-        this.sinks.get(x.attempt)?.receive(x)
+        if (!x.attempt && 'event' in x) {
+          for (const sink of this.sinks.values()) sink.receive({})
+        } else this.sinks.get(x.attempt)?.receive(x)
       }
     } catch (e) {
       this.streamClosed = true
@@ -195,11 +198,7 @@ export class SharedBox {
     check(!this.streamClosed && !this.disposed && !this.sinks.has(id), 'Host unavailable')
     const logOpen = openAppendLogStreamNonBlocking(join(dir(id), 'events'))
     const log = logOpen.stream
-    let logFailed = logOpen.failed
-    log?.on('error', () => {
-      logFailed = true
-    })
-    const observe = journal(j)
+    const observe = journal(j, logOpen)
     let session: string | undefined,
       turn: string | undefined,
       seq = 0,
@@ -214,7 +213,7 @@ export class SharedBox {
     try {
       // R44 P1-06: Cancellation before `send(j)` is definitively pre-submission — return
       // `prepareFailure` so reservations refund cleanly with zero provider billing or cost_review!
-      if (signal.aborted) return prepareFailure('Cancelled before engine submission')
+      if (signal.aborted) return applyHostAbort(j, prepareFailure('Cancelled before engine submission'), signal)
       const result = await new Promise<Outcome>((resolve) => {
         this.sinks.set(id, {
           receive: (x) => {
@@ -227,6 +226,7 @@ export class SharedBox {
             }
             if (x.outcome) {
               if (typeof x.outcome.answer !== 'string') {
+                observe.fail('Malformed result')
                 resolve({
                   answer: '',
                   fault: 'transport',
@@ -288,15 +288,11 @@ export class SharedBox {
               }
               // R45 P1-08: Isolate per-lane operations-journal append failures so one lane's
               // `EACCES`/`EROFS` cannot escape into `SharedBox.read()` and terminate sibling lanes!
-              try {
-                observe(x.event)
-              } catch {
-                if (j.repo.network) observe.possiblyExternal = true
-              }
-              if (!logFailed && log) {
+              observe(x.event)
+              if (log && !log.destroyed) {
                 log.write(JSON.stringify({ seq: ++seq, at: now, event: x.event }) + '\n')
               }
-            }
+            } else observe.fail('Missing engine event')
           },
           // R44 P1-01: Mark lost engine channel uncertain for BOTH writers AND network readers so
           // a channel drop before remote operation notification can never silently retry!
@@ -312,9 +308,10 @@ export class SharedBox {
         send(j)
       })
       const now = Date.now()
-      if (result.fault && observe.possiblyExternal) result.uncertain = true
+      this.sinks.delete(id)
+      await observe.close()
       return {
-        ...result,
+        ...observe.outcome(applyHostAbort(j, result, signal)),
         generation: this.box.generation,
         timings: {
           ...(result.timings ?? {}),
@@ -327,11 +324,7 @@ export class SharedBox {
     } finally {
       signal.removeEventListener('abort', abort)
       this.sinks.delete(id)
-      await observe.close().catch(() => {})
-      if (log) {
-        log.end()
-        await finished(log).catch(() => {})
-      }
+      await observe.close()
     }
   }
   dispose(): Promise<void> {

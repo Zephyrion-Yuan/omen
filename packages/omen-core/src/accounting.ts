@@ -49,6 +49,7 @@ export function charge(e: Endpoint, out: Outcome) {
   if (!rate) return { amount: 0, method: 'units' }
   const actual = units(out.measuredMicroUsd)
   if (actual !== undefined) return { amount: actual, method: 'provider' }
+  if (out.usageReliable === false) return { amount: rate.reserve, method: 'unconfirmed' }
   const u = out.usage ?? {}
   const input = units(u.input_tokens ?? u.inputTokens)
   const output = units(u.output_tokens ?? u.outputTokens)

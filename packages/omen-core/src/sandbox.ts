@@ -37,6 +37,7 @@ import {
   type EgressProxy,
 } from './egress-proxy.js'
 import { check, dir, err, prepareFailure, privateDir, state } from './paths.js'
+import { applyHostAbort } from './pool.js'
 import { archivePath } from './sessions.js'
 import {
   checkWorktreeAncestorBoundarySync,
@@ -1825,8 +1826,8 @@ export async function execute(
   onArchived?: (resumable: boolean, warning?: string) => void,
 ): Promise<Outcome> {
   const out = dir(job.attempt)
-  const cooperativeGemini = !test && job.endpoint.engine === 'gemini'
-  const boxCtrl = cooperativeGemini ? new AbortController() : undefined
+  const cooperative = !test && ['gemini', 'codex'].includes(job.endpoint.engine)
+  const boxCtrl = cooperative ? new AbortController() : undefined
   let childRef: import('node:child_process').ChildProcessWithoutNullStreams | undefined
   let dispatched = false
   let result: Outcome | undefined
@@ -1869,7 +1870,7 @@ export async function execute(
       cancelEscalation.unref?.()
     }
   }
-  if (cooperativeGemini) {
+  if (cooperative) {
     if (signal.aborted) boxCtrl!.abort()
     else signal.addEventListener('abort', onAbort, { once: true })
   }
@@ -1877,7 +1878,7 @@ export async function execute(
   try {
     box = await startBox(job, test, boxCtrl ? boxCtrl.signal : signal)
   } catch (e) {
-    if (cooperativeGemini) signal.removeEventListener('abort', onAbort)
+    if (cooperative) signal.removeEventListener('abort', onAbort)
     if (test) throw e
     const msg = err(e)
     // R31 P1-01 & R55 P1-03: Pre-launch dependency/environment drift OR transient FS error
@@ -1902,10 +1903,7 @@ export async function execute(
   if (test && child.pid) registerVerifierPid(job.attempt, child.pid)
   const logOpen = openAppendLogStreamNonBlocking(join(out, test ? 'verify' : 'events'))
   const log = logOpen.stream
-  let logFailed = logOpen.failed
-  log?.on('error', () => {
-    logFailed = true
-  })
+  const observe = journal(job, logOpen)
   const stderrOpen = openAppendLogStreamNonBlocking(join(out, 'stderr'))
   const stderr = stderrOpen.stream
   child.stderr.on('error', () => {})
@@ -1926,7 +1924,6 @@ export async function execute(
     child.once('error', reject)
     child.once('close', resolve)
   })
-  const observe = journal(job)
   const tempArchive = join(out, 'archive.partial')
   let archiveStream: WriteStream | undefined,
     archiveSize = 0,
@@ -1968,18 +1965,18 @@ export async function execute(
         throw Error('Output limit')
       }
       if (test) {
-        if (!logFailed && log) log.write(line + '\n')
+        if (!observe.logFailed && log) log.write(line + '\n')
         continue
       }
       const x = JSON.parse(line)
       if (!dispatched) {
         check(x.ready === true, 'Missing engine handshake')
-        if (cooperativeGemini && signal.aborted) {
+        if (cooperative && signal.aborted) {
           boxCtrl!.abort()
           continue
         }
         dispatched = true
-        if (cooperativeGemini) {
+        if (cooperative) {
           child.stdin.write(JSON.stringify(job) + '\n')
         } else {
           stdinEnded = true
@@ -2014,22 +2011,17 @@ export async function execute(
       }
       if (x.archiveDone) {
         await finalizeArchive(Boolean(x.resumable), x.sessionWarning)
-        if (cooperativeGemini && result) endChildStdin()
+        if (cooperative && result) endChildStdin()
         continue
       }
       if (x.event) {
         const now = Date.now()
         if (firstEventAt === undefined) firstEventAt = now
         if (firstTextAt === undefined && isModelTextEvent(x.event)) firstTextAt = now
-        try {
-          observe(x.event)
-        } catch {
-          if (job.repo.network) observe.possiblyExternal = true
-        }
-      }
+        observe(x.event)
+      } else if (!x.outcome) observe.fail('Missing engine event')
       if (
-        !logFailed &&
-        log &&
+        log && !log.destroyed &&
         !log.write(JSON.stringify({ seq: ++seq, at: Date.now(), event: x.event ?? 'end' }) + '\n')
       ) {
         // R48 P2-16: Explicitly remove all losing listeners when any event settles so repeated
@@ -2048,12 +2040,10 @@ export async function execute(
       }
       if (x.outcome) {
         const now = Date.now()
+        await observe.close()
         const enriched: Outcome = {
-          ...x.outcome,
+          ...observe.outcome(applyHostAbort(job, x.outcome, signal)),
           generation: box.generation,
-          ...(x.outcome.fault && observe.possiblyExternal && job.repo.network
-            ? { uncertain: true }
-            : {}),
           timings: {
             ...(x.outcome.timings ?? {}),
             engineStartMs: startedAt ? Math.max(0, startedAt - tDispatch) : undefined,
@@ -2064,7 +2054,7 @@ export async function execute(
         }
         result = enriched
         onOutcome?.(enriched)
-        if (cooperativeGemini) {
+        if (cooperative) {
           const expectsArchive = Boolean(enriched.session && !job.workspace.writer && !enriched.fault)
           if (!expectsArchive || archiveFinalized) endChildStdin()
         }
@@ -2097,7 +2087,7 @@ export async function execute(
               String(code) +
               ')',
           }
-        : { answer: '', fault: 'crash', uncertain: true, reason: 'Engine process failed' }
+        : observe.outcome({ answer: '', fault: 'host_lost', reason: 'Engine process failed' })
     }
     if (!archiveFinalized && archiveStream) await finalizeArchive(Boolean(result.resumable))
     return result
@@ -2125,9 +2115,9 @@ export async function execute(
         reason: (result.reason ? result.reason + '; ' : '') + 'Engine shutdown error: ' + err(e),
       }
     }
-    return { answer: '', fault: 'crash', uncertain: true, reason: err(e) }
+    return observe.outcome({ answer: '', fault: 'host_lost', reason: err(e) })
   } finally {
-    if (cooperativeGemini) {
+    if (cooperative) {
       signal.removeEventListener('abort', onAbort)
       if (cancelEscalation) {
         clearTimeout(cancelEscalation)
@@ -2135,11 +2125,7 @@ export async function execute(
       }
     }
     if (test) unregisterVerifierPid(job.attempt)
-    await observe.close().catch(() => {})
-    if (log) {
-      log.end()
-      await finished(log).catch(() => {})
-    }
+    await observe.close()
     if (stderr) {
       stderr.end()
       await finished(stderr).catch(() => {})
@@ -2168,52 +2154,94 @@ export function isModelTextEvent(event: any): boolean {
   return false
 }
 
-export function journal(j: Job) {
-  let seq = 0
+export function journal(j: Job, log?: ReturnType<typeof openAppendLogStreamNonBlocking>) {
+  let seq = 0, completed = false
+  type Evidence = { seq: number; operation: string; kind: string; id?: string | number }
+  function mark(evidence: Evidence) {
+    record.firstExternalEvidence ??= evidence
+    record.possiblyExternal = true
+  }
   function record(event: any) {
-    const d = event.data ?? event.properties ?? {}
-    const a =
-      event.params?.item ??
-      event.step_update?.tool_info ??
-      d.part ??
-      (typeof d.tool === 'object' ? d.tool : d)
-    const kind = String(
-      a?.name ??
-        a?.toolName ??
-        (typeof d.tool === 'string' ? d.tool : null) ??
-        a?.tool ??
-        a?.type ??
-        event.type ??
-        '',
-    )
-    const operation = String(event.method ?? event.type ?? event.step_update?.state ?? '')
-    const label = [kind, operation, a?.type, a?.toolID].join(' ')
-    // Under kernel --unshare-net + host EgressProxy, local shell commands cannot reach
-    // external hosts. Only cloud-side/remote tools can perform external side effects.
-    const remote =
-      /mcp|browser|external|plugin|web[_.-]?(?:fetch|search)|read_url|search_web/i.test(label)
-    if (
-      !remote &&
-      !/fileChange|tool|command|edit|shell|write|patch|search|read|glob|grep/i.test(label)
-    )
+    const d = event?.data ?? event?.properties ?? event?.params ?? event
+    const a = event?.params?.item ?? event?.step_update?.tool_info ?? d?.part ??
+      (typeof d?.tool === 'object' ? d.tool : d)
+    const operation = event?.method ?? event?.type ?? event?.step_update?.state ?? event?.event
+    const type = a?.type
+    if (operation === 'omen/unattributedEvent') return record.fail('Unattributed Codex event')
+    if ((!event?.step_update && (typeof operation !== 'string' || !operation)) ||
+        (/^item\/(started|completed)$/.test(operation) && (!type || typeof type !== 'string')))
+      return record.fail('Missing or corrupt event')
+    // Discovery lists can contain external tool names without calling any tool.
+    if (/^(?:mcpServer|mcp)\/(?:startupStatus\/updated$|status\/updated$|list)/i.test(operation) &&
+        type !== 'mcpToolCall' && !d.toolCallID) return
+    if (operation === 'turn/completed') {
+      const turn = d.turn
+      completed = !!(d.threadId ?? d.thread?.id) && !!turn?.id &&
+        ['interrupted', 'completed', 'failed'].includes(turn.status)
+      if (!completed) record.fail('Malformed turn completion')
       return
-    const terminal = /completed|failed|done|finished/i.test(operation)
-    const key = a?.id ?? a?.callID ?? d.callID ?? d.toolCallID ?? event.step_update?.step_index
-    if (j.repo.network && !/tool\.input\./.test(operation) && remote) record.possiblyExternal = true
+    }
+    if (operation === 'item/agentMessage/delta' || operation === 'thread/tokenUsage/updated') return
+    // Local commands cannot reach external hosts under kernel isolation. Inspect
+    // tool identities, never command arguments, message text or discovery payloads.
+    const fields = [type, a?.name, a?.toolName, a?.toolID, a?.tool, a?.tool?.name,
+      a?.function?.name, a?.action?.type, a?.action?.name]
+    const kind = fields.filter((v) => typeof v === 'string').join(' ')
+    const external = /mcp|browser|external|plugin|web[_.-]?(?:fetch|search)|read_url|search_web/i
+    const remote = type === 'mcpToolCall' || external.test(kind) || external.test(operation)
+    const action = /fileChange|tool|command|edit|shell|write|patch|search|read|glob|grep/i
+    if (!remote && !action.test(kind) && !action.test(operation)) return
+    const id = a?.id ?? a?.callID ?? d.callID ?? d.toolCallID ?? event.step_update?.step_index
+    const evidence = {
+      seq: ++seq, operation: String(operation ?? '').slice(0, 120), kind: kind.slice(0, 160),
+      id: typeof id === 'string' ? id.slice(0, 120) : typeof id === 'number' ? id : undefined,
+    }
+    if (remote && j.repo.network) mark(evidence)
     const data = JSON.stringify({
       possiblyExternal: record.possiblyExternal,
-      seq: ++seq,
+      ...evidence,
       attempt: j.attempt,
-      id: key,
-      kind,
-      operation,
-      terminal,
+      terminal: /completed|failed|done|finished/i.test(operation),
       at: Date.now(),
     })
-    // Buffered OS page-cache append (no per-event fsync) for immediate visibility with zero FD/sync overhead.
-    appendFileSync(join(dir(j.attempt), 'operations'), data + '\n', { mode: 0o600 })
+    try {
+      appendFileSync(join(dir(j.attempt), 'operations'), data + '\n', { mode: 0o600 })
+    } catch {
+      record.fail('Operations log write failed', seq)
+    }
   }
+  record.firstExternalEvidence = undefined as Evidence | undefined
   record.possiblyExternal = false
-  record.close = async () => {}
+  record.logFailed = false
+  record.fail = (reason: string, at = seq + 1) => {
+    record.logFailed = true
+    mark({ seq: at, operation: reason, kind: 'logFailed' })
+  }
+  const failed = () => record.fail('Event log write failed')
+  if (log?.failed) failed()
+  log?.stream?.on('error', failed)
+  record.close = async () => {
+    if (log?.stream && !log.stream.writableEnded) {
+      log.stream.end()
+      await finished(log.stream).catch(failed)
+    }
+  }
+  record.outcome = (out: Outcome): Outcome => {
+    if (out.prepareFailed) return out
+    const lost = out.fault === 'host_lost' || out.stopReason === 'host_lost'
+    const missing = j.endpoint.engine === 'codex' && (!completed || out.turnCompleted === false)
+    if (lost || missing)
+      mark({ seq: seq + 1, operation: lost ? 'host_lost' : 'Missing turn completion', kind: 'channel' })
+    const possiblyExternal = record.possiblyExternal || !!out.possiblyExternal
+    return {
+      ...out,
+      possiblyExternal,
+      externalEvidence: JSON.stringify(record.firstExternalEvidence) ?? out.externalEvidence,
+      logFailed: record.logFailed || !!out.logFailed,
+      ...(lost ? { stopReason: out.stopReason ?? 'host_lost' } : {}),
+      ...(j.endpoint.engine === 'codex' ? { turnCompleted: !missing } : {}),
+      ...(lost || missing || record.logFailed || (out.fault && possiblyExternal) ? { uncertain: true } : {}),
+    }
+  }
   return record
 }

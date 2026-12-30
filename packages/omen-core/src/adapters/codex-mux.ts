@@ -4,9 +4,61 @@ import type { Job, Outcome } from '../types.js'
 import { prepareFailure, check } from '../paths.js'
 import { VERSION } from '../version.js'
 import { buildReaderProfile, readerSandboxMatches } from '../policy.js'
-import { quotaFor } from '../accounting.js'
+import { quotaFor, units } from '../accounting.js'
 import { classify, serverRequest } from './engines.js'
 type Frame = Record<string, any>
+type Counts = Record<string, number>
+
+function counts(raw: Frame | undefined): Counts | undefined {
+  const keys = ['inputTokens', 'cachedInputTokens', 'outputTokens', 'reasoningOutputTokens', 'totalTokens']
+  const fields = keys.filter((k) => raw?.[k] !== undefined)
+  if (fields.length && fields.every((k) => units(raw![k]) !== undefined))
+    return Object.fromEntries(fields.map((k) => [k, raw![k]]))
+}
+
+class AttemptUsage {
+  private cumulative: Counts = {}
+  private estimated?: Counts
+  watermark?: Counts
+  get usage() {
+    return this.estimated ?? (this.watermark && this.cumulative)
+  }
+  reliable = false
+  private seen = new Set<string>()
+
+  update(snapshot: Frame, job: Job) {
+    const total = counts(snapshot?.total), last = counts(snapshot?.last)
+    const next = total ?? last
+    if (!next) {
+      this.reliable = false
+      return
+    }
+    const key = JSON.stringify(total ? { total } : { last })
+    if (this.seen.has(key)) return
+    this.seen.add(key)
+    if (!total) {
+      // Legacy last-only frames are estimates. A later total supersedes them.
+      this.reliable = false
+      this.estimated ??= { ...this.cumulative }
+      for (const [k, n] of Object.entries(next)) this.estimated[k] = (this.estimated[k] ?? 0) + n
+      return
+    }
+    const first = !this.watermark
+    const prev = this.watermark ?? (job.session ? counts(job.previousUsage) : undefined)
+    const reset = prev && Object.keys(total).some((k) => total[k] < prev[k])
+    this.estimated = undefined
+    this.reliable = true
+    for (const [k, n] of Object.entries(total)) {
+      // With no saved resume watermark, total - last is the pre-turn baseline.
+      const infer = first && job.session && prev?.[k] === undefined
+      const baseline = reset ? 0 : infer ? n - (last?.[k] ?? 0) : prev?.[k] ?? 0
+      this.cumulative[k] = (this.cumulative[k] ?? 0) + (n - Math.max(0, baseline))
+      if (baseline < 0 || (infer && last?.[k] == null)) this.reliable = false
+    }
+    this.watermark = total
+  }
+}
+
 type Call = {
   j: Job
   emit: (f: Frame) => void
@@ -18,12 +70,44 @@ type Call = {
   denied?: boolean
   callback?: ReturnType<typeof serverRequest>
   fault?: ReturnType<typeof classify>
-  usage?: Record<string, number>
+  tokens: AttemptUsage
+  activity: NonNullable<Outcome['activity']>
+  finalItem?: string
+  turnCompleted?: boolean
   quota?: Outcome['quota']
   cancelled?: boolean
   interrupting?: boolean
   turnSubmitted?: boolean
 }
+function activity(c: Call, method: string, a: Frame) {
+  const now = Date.now(), state = c.activity, item = a.item
+  state.lastHeartbeatAt = now
+  if (/command|tool|webSearch|fileChange/i.test(item?.type ?? method)) {
+    state.lastCommandAt = now
+    state.stage = method === 'item/completed' ? 'reasoning' : 'tool'
+  } else if (item?.type === 'reasoning' || method.includes('reasoning')) {
+    state.stage = 'reasoning'
+  } else if (item?.type === 'agentMessage' && method !== 'item/agentMessage/delta') {
+    if (method === 'item/started' && item.phase === 'final_answer') {
+      c.finalItem = item.id
+      state.finalMessageCompletedAt = undefined
+      state.stage = 'drafting_final'
+    }
+    if (method === 'item/completed' && typeof item.text === 'string' && item.phase !== 'commentary') {
+      c.answer = item.text
+      state.finalMessageCompletedAt = now
+    }
+  } else if (method === 'item/agentMessage/delta' && typeof a.delta === 'string') {
+    state.lastTextDeltaAt = now
+    if (a.phase === 'final_answer' || item?.phase === 'final_answer' ||
+        (c.finalItem && a.itemId === c.finalItem)) {
+      if (a.itemId !== c.finalItem) state.finalMessageCompletedAt = undefined
+      state.stage = 'drafting_final'
+      state.finalAnswerChars = (state.finalAnswerChars ?? 0) + a.delta.length
+    }
+  }
+}
+
 // The sole stdout reader dispatches responses synchronously. In particular the
 // thread binding is installed before consuming notifications in the same chunk.
 export class CodexMux {
@@ -55,7 +139,10 @@ export class CodexMux {
     }
     check(!this.calls.has(j.attempt), 'Unavailable Codex channel')
     return new Promise((resolve) => {
-      const c: Call = { j, emit, started, resolve, answer: '' }
+      const c: Call = {
+        j, emit, started, resolve, answer: '', tokens: new AttemptUsage(),
+        activity: { stage: 'reasoning', finalAnswerChars: 0 },
+      }
       this.calls.set(j.attempt, c)
       if (this.initialized) this.begin(c)
       else if (!this.sequence) {
@@ -95,11 +182,13 @@ export class CodexMux {
         // R45 P1-05 & R46 P1-05: Any cancellation or RPC error BEFORE `turn/start` is definitively
         // pre-submission — return `prepareFailure` so reservations refund with zero billing/reconcile!
         if (c.cancelled) return this.finish(c, prepareFailure('Cancelled before turn'))
-        if (x.error)
-          return this.finish(
-            c,
-            prepareFailure(Error(classify(x.error).reason ?? 'Codex session setup failed')),
-          )
+        if (x.error) {
+          const failure = classify(x.error)
+          return this.finish(c, {
+            ...prepareFailure(failure.reason ?? 'Codex session setup failed'),
+            stopReason: failure.fault === 'auth' ? 'auth_failed' : undefined,
+          })
+        }
         const r = x.result,
           sid = r?.thread?.id
         if (
@@ -173,7 +262,16 @@ export class CodexMux {
       answer: c.answer,
       session: c.thread,
       model: c.j.endpoint.model,
-      usage: c.usage,
+      usage: c.tokens.usage,
+      usageCumulative: c.tokens.watermark,
+      usageReliable: c.tokens.reliable,
+      activity: c.activity,
+      turnCompleted: c.turnCompleted,
+      stopReason: extra.fault === 'host_lost' ? 'host_lost' : extra.fault === 'auth' ? 'auth_failed'
+        : c.cancelled ? 'user_cancelled' : !extra.fault ? 'completed' : undefined,
+      ...(c.activity.finalAnswerChars && !c.activity.finalMessageCompletedAt
+        ? { recoveryHint: 'Inspect the unverified draft with omen_read(ref, part: "partial").' }
+        : {}),
       quota: c.quota,
       ...extra,
       ...(c.denied ? { fault: 'policy' as const } : {}),
@@ -184,6 +282,7 @@ export class CodexMux {
     if (x.id !== undefined && !x.method) {
       const pending = this.pendingRpc.get(x.id)
       this.pendingRpc.delete(x.id)
+      if (pending?.call) pending.call.activity.lastHeartbeatAt = Date.now()
       pending?.reply(x)
       return
     }
@@ -195,6 +294,7 @@ export class CodexMux {
       const target =
         c ?? (!thread && this.calls.size === 1 ? this.calls.values().next().value : undefined)
       if (target && (!turn || !target.turn || target.turn === turn)) {
+        target.activity.lastHeartbeatAt = Date.now()
         if (req.fault === 'policy') target.denied = true
         else if (
           target.callback?.fault !== 'auth' &&
@@ -208,20 +308,39 @@ export class CodexMux {
     if (x.method === 'account/rateLimits/updated') {
       // Unscoped updates describe this host's single account, never another host.
       for (const t of this.calls.values())
-        if ((!thread || t === c) && (!turn || t.turn === turn)) t.quota = quotaFor(t.j.endpoint, a)
+        if ((!thread || t === c) && (!turn || t.turn === turn)) {
+          t.activity.lastHeartbeatAt = Date.now()
+          t.quota = quotaFor(t.j.endpoint, a)
+        }
       return
     }
-    if (!c) return
+    if (!c) {
+      // Never forward another thread's payload. Flag loss of attribution on active lanes.
+      if (!thread && (!x.method || /^(item\/|mcpToolCall|tool|action)/i.test(x.method)))
+        for (const call of this.calls.values())
+          if (call.turnSubmitted) call.emit({ method: 'omen/unattributedEvent' })
+      return
+    }
     if (turn && c.turn && this.turns.get(JSON.stringify([thread, turn])) !== c) return
     if (x.method === 'turn/started') this.bind(c, a.turn.id)
-    if (turn && !c.turn) return
+    if (turn && !c.turn) {
+      if (x.method?.startsWith('item/')) c.emit({ method: 'omen/unattributedEvent' })
+      return
+    }
     c.emit(x)
-    if (x.method === 'thread/tokenUsage/updated') c.usage = a.tokenUsage?.last || {}
-    if (x.method === 'item/completed' && a.item?.type === 'agentMessage') c.answer = a.item.text
+    activity(c, String(x.method), a)
+    if (x.method === 'thread/tokenUsage/updated') {
+      if (c.j.session && !c.turn && !turn) c.tokens.watermark = counts(a.tokenUsage?.total)
+      else c.tokens.update(a.tokenUsage, c.j)
+    }
     if (x.method === 'error' && !a.willRetry) c.fault = classify(a.error || a)
     if (x.method === 'turn/completed' && c.turn && c.turn === a.turn.id) {
+      c.turnCompleted = ['completed', 'interrupted', 'failed'].includes(a.turn.status)
       if (a.turn.status === 'interrupted' || c.cancelled)
-        return this.finish(c, { fault: 'task', reason: 'Codex turn interrupted' })
+        return this.finish(c, {
+          fault: 'task', reason: 'Codex turn interrupted',
+          stopReason: c.cancelled ? 'user_cancelled' : 'engine_interrupted',
+        })
       if (a.turn.status !== 'completed')
         return this.finish(
           c,
@@ -229,6 +348,7 @@ export class CodexMux {
         )
       if (c.callback && (!c.answer || ['input', 'auth'].includes(c.callback.fault ?? '')))
         return this.finish(c, { fault: c.callback.fault })
+      c.activity.stage = 'completed'
       this.finish(c)
     }
   }
@@ -249,7 +369,9 @@ export class CodexMux {
           : {
               fault: 'host_lost',
               reason: 'Codex protocol closed',
-              uncertain: Boolean(c.j.workspace.writer || c.j.repo.network),
+              uncertain: true,
+              possiblyExternal: true,
+              externalEvidence: 'host_lost: Codex protocol closed',
             },
       )
   }

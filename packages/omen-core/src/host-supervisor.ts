@@ -402,7 +402,10 @@ async function accept(a: string) {
           'ENV_FINGERPRINT_CHANGED: host dependency directory changed before sandbox launch',
         )
       }
-      check(!existsSync(join(folder, 'stop')), 'Cancelled before start')
+      if (existsSync(join(folder, 'stop'))) {
+        ctrl.abort()
+        throw Error('Cancelled before start')
+      }
       let geminiPrepError: unknown
       if (
         j.endpoint.engine === 'gemini' &&
@@ -554,7 +557,7 @@ async function accept(a: string) {
       clearTimeout(watchdog)
     }
     if (!earlyFinalized) {
-      finalizeAttempt(a, j, result, claimedAt)
+      finalizeAttempt(a, j, applyHostAbort(j, result, ctrl.signal), claimedAt)
       event('finished', a)
     }
   } finally {
@@ -574,7 +577,7 @@ async function accept(a: string) {
 const monitor = setInterval(checkPolicy, 5000)
 process.once('SIGTERM', () => {
   drain('Stopping')
-  for (const c of active.values()) c.abort()
+  for (const c of active.values()) c.abort('host_lost')
   lifetime.abort()
 })
 privateDir(socketDir)

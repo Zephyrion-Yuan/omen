@@ -37,14 +37,24 @@ export const host = (j: Job) => j.hostId ?? j.attempt
 export const socketPath = (id: string) => join(socketDir, 'h-' + id + '.sock')
 export const unit = (id: string) => 'omen-' + id + '.service'
 export function applyHostAbort(j: Job, result: Outcome, signal: AbortSignal): Outcome {
-  if (!signal.aborted || result.fault) return result
+  if (!signal.aborted) {
+    if (result.fault === 'host_lost') return { ...result, stopReason: 'host_lost' }
+    if (result.fault === 'auth') return { ...result, stopReason: 'auth_failed' }
+    return result
+  }
   // Gemini can recover a published answer while the host is requesting a cloud stop.
   if (
-    signal.reason?.name === 'TimeoutError' &&
+    !result.fault && signal.reason?.name === 'TimeoutError' &&
     j.endpoint.engine === 'gemini' && !j.workspace.writer &&
     result.uncertain !== true && result.answer.trim()
   ) return result
-  return { ...result, fault: 'task', reason: 'Cancelled or timed out' }
+  // AbortSignal retains the first reason even if the deadline fires after a cancellation.
+  const stopReason = signal.reason?.name === 'TimeoutError' ? 'deadline_exceeded'
+    : signal.reason === 'host_lost' ? 'host_lost' : 'user_cancelled'
+  return {
+    ...result, stopReason, fault: result.fault ?? 'task', reason: result.reason ?? stopReason,
+    verified: false, verifiedDigest: undefined,
+  }
 }
 export function isValidHostGroup(id: string, raw: string | null | undefined): boolean {
   if (typeof raw !== 'string' || !raw) return false

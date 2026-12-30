@@ -31,6 +31,9 @@ type ResultRow = {
   ref: string | null
   reason: string | null
   summary: string | null
+  stopReason: string | null
+  recoveryHint: string | null
+  externalEvidence: string | null
 }
 
 export function queryBatch(db: Store, a: BatchWait, force = false) {
@@ -63,6 +66,9 @@ export function queryBatch(db: Store, a: BatchWait, force = false) {
       )
       SELECT h.run,r.epoch,h.task,t.name,t.phase AS state,h.seq,e.at,
         json_extract(t.data,'$.ref') AS ref,substr(json_extract(t.data,'$.reason'),1,256) AS reason,
+        json_extract(t.data,'$.stopReason') AS stopReason,
+        json_extract(t.data,'$.recoveryHint') AS recoveryHint,
+        json_extract(t.data,'$.externalEvidence') AS externalEvidence,
         json_extract(t.data,'$.summary') AS summary
       FROM hits h JOIN tasks t ON t.id=h.task JOIN events e ON e.seq=h.seq
       JOIN runs r ON r.id=h.run ORDER BY h.seq`,
@@ -100,6 +106,11 @@ export function queryBatch(db: Store, a: BatchWait, force = false) {
     at: r.at,
     ...(r.ref ? { ref: r.ref } : {}),
     ...(r.reason ? { reason: r.reason } : {}),
+    ...(!['succeeded', 'accepted'].includes(r.state) && {
+      ...(r.stopReason && { stopReason: r.stopReason }),
+      ...(r.recoveryHint && { recoveryHint: r.recoveryHint }),
+      ...(r.externalEvidence && { externalEvidence: r.externalEvidence }),
+    }),
     ...(summaries[i] ? { summary: summaries[i] } : {}),
   }))
   const paused = runs.filter((r) => r.active && r.paused).map((r) => r.run)

@@ -1,0 +1,225 @@
+import { after, test } from 'node:test'
+import assert from 'node:assert/strict'
+import { PassThrough } from 'node:stream'
+import { setImmediate as tick } from 'node:timers/promises'
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+
+const root = mkdtempSync(join(tmpdir(), 'omen-p0-'))
+process.env.XDG_STATE_HOME = root
+after(() => rmSync(root, { recursive: true, force: true }))
+const { CodexMux } = await import('../dist/adapters/codex-mux.js')
+const { Store } = await import('../dist/storage/store.js')
+const { initial, Router } = await import('../dist/registry.js')
+const { endpoint, requests } = await import('../dist/types.js')
+const { dir, privateDir } = await import('../dist/paths.js')
+const { SharedBox } = await import('../dist/shared-box.js')
+const { applyHostAbort } = await import('../dist/pool.js')
+const { queryBatch } = await import('../dist/wait.js')
+const { journal } = await import('../dist/sandbox.js')
+
+function fixture(t, writer = false) {
+  const file = join(root, t.name + '.db')
+  const db = new Store(file), cfg = initial()
+  t.after(() => { if (db.db.isOpen) db.db.close() })
+  cfg.money = { daily: 5000, perRun: 1000, perTask: 1000, maxUpgradeRatio: 2 }
+  cfg.repos.r = { path: root, network: true, write: true, sources: ['x'], verify: ['true'] }
+  cfg.sources.x = endpoint.parse({
+    engine: 'codex', provider: 'p', model: 'm', enabled: true, groups: ['g'],
+    tier: 3, caps: ['read', 'code'], pool: 'sol',
+    pricing: { reserve: 500, input: 1000000, output: 1000000, version: 'v1' },
+  })
+  const router = new Router(cfg)
+  const batch = (writer ? ['a'] : ['a', 'b']).map((key) => ({
+    task: db.submit(requests.run.parse({
+      repo: 'r', key, goal: 'inspect', model: 'x', access: writer ? 'rw' : 'ro',
+    }), router).task,
+    work: { writer, path: root, identity: 'a', ...(writer ? { branch: 'b', common: 'c' } : { kind: 'reader' }) },
+  }))
+  const [a, b] = db.admit(batch, router)
+  privateDir(dir(a.attempt))
+  return { db, cfg, a, b, file }
+}
+
+// One real mux and SharedBox, connected in memory instead of launching a provider.
+async function lanes(t, jobs) {
+  const stdin = new PassThrough(), stdout = new PassThrough()
+  const mux = new CodexMux({ stdin, stdout }), interrupts = []
+  t.after(() => stdout.end())
+  const send = (x) => stdout.write(JSON.stringify(x) + '\n')
+  let n = 0
+  stdin.on('data', (buf) => {
+    const { id, method, params } = JSON.parse(buf)
+    if (method === 'initialized') return
+    if (method === 'turn/interrupt') interrupts.push(params.threadId)
+    if (method.startsWith('thread/')) return send({ id, result: {
+      thread: { id: params.threadId ?? 's' + n++ }, cwd: '/work', model: 'm', approvalPolicy: 'never',
+      activePermissionProfile: { id: 'omen-reader', extends: ':read-only' },
+      sandbox: { type: 'workspaceWrite', networkAccess: false, excludeSlashTmp: true,
+        excludeTmpdirEnvVar: true, writableRoots: ['/tmp/target', '/tmp/pip-cache', '/tmp/omen-cache'] },
+    } })
+    send({ id, result: { turn: { id: 'turn' } } })
+  })
+  const box = new SharedBox({ process: { stdin: { write(line) {
+    const j = JSON.parse(line)
+    if (j.cancel) return mux.cancel(j.cancel)
+    const sink = box.sinks.get(j.attempt)
+    mux.run(j, (event) => sink.receive({ event }), () => sink.receive({ started: true }))
+      .then((outcome) => sink.receive({ outcome }))
+  } } } }, () => {})
+  const all = jobs.map((j, i) => {
+    privateDir(dir(j.attempt))
+    const ctrl = new AbortController()
+    const result = box.run(j, ctrl.signal, () => {}, () => {})
+    const emit = (method, params) => send({
+      method, params: { threadId: j.session ?? 's' + i, turnId: 'turn', ...params },
+    })
+    const end = (status, error) => emit('turn/completed', { turn: { id: 'turn', status, error } })
+    return { emit, end, result, ctrl, interrupts, stdout }
+  })
+  await tick()
+  return all
+}
+
+test('a streaming deadline interrupts one lane, bills once and wakes both wait forms', async (t) => {
+  const { db, cfg, a, b, file } = fixture(t)
+  assert.equal(a.hostId, b.hostId)
+  const [x, y] = await lanes(t, [a, b])
+  for (const method of ['mcpServer/startupStatus/updated', 'mcpServer/listChanged', 'mcp/listTools'])
+    x.emit(method, { status: 'ready' })
+  x.emit('item/completed', { item: { type: 'commandExecution', command: 'git status' } })
+  x.emit('thread/tokenUsage/updated', { tokenUsage: { total: { inputTokens: 70, outputTokens: 11 } } })
+  x.emit('item/started', { item: { type: 'agentMessage', phase: 'final_answer', id: 'f' } })
+  for (let i = 0; i < 13349; i++)
+    x.emit('item/agentMessage/delta', { itemId: 'f', delta: i < 34 ? 'ab' : 'abc' })
+  await tick()
+  await new Promise((resolve) => setTimeout(() => {
+    x.ctrl.abort(new DOMException('deadline', 'TimeoutError'))
+    resolve()
+  }, 1))
+  x.end('interrupted')
+  const out = await x.result
+  assert.deepEqual(x.interrupts, ['s0'])
+  assert.equal(out.possiblyExternal, false)
+  assert.ok(!out.uncertain && !out.answer)
+  assert.equal(out.activity.stage, 'drafting_final')
+  assert.equal(out.activity.finalAnswerChars, 40013)
+  assert.ok(out.activity.lastCommandAt <= out.activity.lastTextDeltaAt)
+  assert.ok(out.activity.lastHeartbeatAt >= out.activity.lastTextDeltaAt)
+  assert.equal(out.activity.finalMessageCompletedAt, undefined)
+  assert.equal(db.finish(a, out, cfg), true)
+  assert.equal(db.finish(a, out, cfg), false)
+  assert.equal(db.task(a.task).activity.finalAnswerChars, 40013)
+  assert.equal(db.row('SELECT count(*) n FROM attempts WHERE task=?', a.task).n, 1)
+  assert.equal(db.row('SELECT spent FROM funds WHERE k=?', 'usd:task:' + a.task).spent, 81)
+  for (const wait of [db.query({ run: a.run, after: 0 }), queryBatch(db, { runs: [a.run] })]) {
+    const [row] = wait.ready
+    assert.equal(row.state, 'failed')
+    assert.equal(row.stopReason, 'deadline_exceeded')
+    assert.equal(row.ref, a.attempt)
+    assert.match(row.recoveryHint, /part: "partial"/)
+  }
+  y.emit('item/completed', { item: { type: 'agentMessage', text: 'ok' } })
+  y.end('completed')
+  const other = await y.result
+  assert.ok(other.activity.finalMessageCompletedAt)
+  assert.equal(other.activity.stage, 'completed')
+  db.finish(b, { ...other, measuredMicroUsd: 9, verified: true }, cfg)
+  assert.equal(db.task(b.task).phase, 'succeeded')
+  db.db.close()
+  const reopened = new Store(file)
+  assert.equal(reopened.finish(a, out, cfg), false)
+  assert.equal(reopened.task(a.task).stopReason, 'deadline_exceeded')
+  assert.deepEqual(reopened.outstanding(), [])
+  reopened.db.close()
+})
+
+for (const risk of ['mcpToolCall', 'log', 'host_lost', 'snapshot', 'billing', 'missing turn']) {
+  test('reconcile preserves evidence for ' + risk, async (t) => {
+    const { db, cfg, a } = fixture(t, risk === 'snapshot')
+    if (risk === 'log') mkdirSync(join(dir(a.attempt), 'events'))
+    const [x] = await lanes(t, [a])
+    if (risk === 'mcpToolCall') {
+      for (const id of ['first', 'second'])
+        x.emit('item/started', { item: { type: risk, id, tool: 'send' } })
+    }
+    if (risk === 'host_lost') x.stdout.end()
+    else x.end('interrupted')
+    const out = await x.result
+    if (risk !== 'billing') out.measuredMicroUsd = 12
+    if (risk === 'missing turn') delete out.turnCompleted
+    if (risk === 'log') {
+      db.persist(db.task(a.task), 'cancelled')
+      assert.ok(db.settleInactiveAttempt(a, out, cfg))
+    } else db.finish(a, out, cfg)
+    const task = db.task(a.task)
+    assert.equal(task.phase, 'reconcile')
+    assert.match(task.reason, new RegExp(risk, 'i'))
+    assert.match(task.externalEvidence, new RegExp(risk === 'mcpToolCall' ? 'first' : risk, 'i'))
+    assert.equal(db.row('SELECT amount FROM charges').amount, risk === 'billing' ? 500 : 12)
+  })
+}
+
+test('unknown remote tools and corrupt events are conservative, status alone is safe', (t) => {
+  const { a } = fixture(t)
+  for (const event of [null, {}, { method: 'item/started', params: {} },
+    { type: 'session.tool.called', data: { tool: 'plugin_custom' } },
+    { method: 'item/started', params: { item: { type: 'toolCall', name: 'web_fetch' } } }]) {
+    const record = journal(a)
+    record({ method: 'mcpServer/startupStatus/updated' })
+    assert.equal(record.possiblyExternal, false)
+    record(event)
+    assert.ok(record.possiblyExternal && record.firstExternalEvidence)
+  }
+})
+
+test('first abort wins, independent engine interruption and auth remain distinguishable', async (t) => {
+  const { a, b } = fixture(t)
+  const [x, y] = await lanes(t, [a, b])
+  x.ctrl.abort()
+  x.ctrl.abort(new DOMException('late', 'TimeoutError'))
+  x.end('interrupted')
+  y.end('interrupted')
+  assert.equal((await x.result).stopReason, 'user_cancelled')
+  assert.equal((await y.result).stopReason, 'engine_interrupted')
+  assert.equal(applyHostAbort(a, { fault: 'auth', answer: '' }, y.ctrl.signal).stopReason, 'auth_failed')
+})
+
+test('Codex usage subtracts resume history, deduplicates snapshots and counts reset segments', async (t) => {
+  const { a, b } = fixture(t)
+  const [x, y] = await lanes(t, [a, { ...b, session: 'resume' }])
+  for (const lane of [x, y]) {
+    for (const [inputTokens, outputTokens] of [[100, 20], [150, 30], [150, 30], [5, 1], [9, 4]])
+      lane.emit('thread/tokenUsage/updated', { tokenUsage: {
+        total: { inputTokens, outputTokens }, last: { inputTokens: 2, outputTokens: 1 },
+      } })
+    lane.end('completed')
+  }
+  const fresh = await x.result, resumed = await y.result
+  assert.equal(fresh.usageReliable, true)
+  assert.deepEqual(fresh.usage, { inputTokens: 159, outputTokens: 34 })
+  assert.equal(resumed.usageReliable, true)
+  assert.deepEqual(resumed.usage, { inputTokens: 61, outputTokens: 15 })
+  const [empty, fallback] = await lanes(t, [a, b])
+  for (const inputTokens of [4, 4, 6])
+    fallback.emit('thread/tokenUsage/updated', { tokenUsage: { last: { inputTokens } } })
+  for (const lane of [empty, fallback]) lane.end('completed')
+  assert.equal((await empty.result).usageReliable, false)
+  assert.equal((await fallback.result).usage.inputTokens, 10)
+  const [mixed] = await lanes(t, [{ ...a, session: 'resume', previousUsage: { inputTokens: 80 } }])
+  for (const tokenUsage of [{ total: { inputTokens: 100 } }, { last: { inputTokens: 7 } },
+    { total: { inputTokens: 120 } }]) mixed.emit('thread/tokenUsage/updated', { tokenUsage })
+  mixed.end('completed')
+  assert.equal((await mixed.result).usage.inputTokens, 40)
+})
+
+test('unattributed tool activity leaves no replayable lane', async (t) => {
+  const { a } = fixture(t)
+  const [x] = await lanes(t, [a])
+  x.emit('item/started', { threadId: undefined, item: { type: 'mcpToolCall' } })
+  x.end('interrupted')
+  const out = await x.result
+  assert.ok(out.uncertain && out.possiblyExternal)
+  assert.match(out.externalEvidence, /Unattributed/)
+})

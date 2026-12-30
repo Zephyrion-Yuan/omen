@@ -1788,6 +1788,7 @@ async function inspectAttempt(row: any) {
         why
           ? 'Writer host failed with launch evidence: ' + why
           : 'Writer host exited without terminal result',
+        'host_lost',
       )
       schedule()
       return
@@ -1800,11 +1801,13 @@ async function inspectAttempt(row: any) {
       schedule()
       return
     }
-    const uncertain = Boolean(j.repo.network)
     const result: Outcome = {
       answer: '',
       fault: 'host_lost',
-      uncertain,
+      stopReason: 'host_lost',
+      uncertain: true,
+      possiblyExternal: true,
+      externalEvidence: 'Reader host exited without terminal result',
       reason: 'Reader host exited',
     }
     try {

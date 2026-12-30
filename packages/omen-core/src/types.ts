@@ -676,7 +676,26 @@ export type ContextEvidence = {
   bytesDelivered?: number
   truncated: boolean
 }
-export type Outcome = {
+export type AttemptDetails = {
+  stopReason?: 'deadline_exceeded' | 'user_cancelled' | 'engine_interrupted' | 'host_lost' | 'auth_failed' | 'completed'
+  possiblyExternal?: boolean
+  externalEvidence?: string
+  logFailed?: boolean
+  turnCompleted?: boolean
+  recoveryHint?: string
+  usageReliable?: boolean
+  billingUnconfirmed?: boolean
+  snapshotMissing?: boolean
+  activity?: {
+    stage?: 'reasoning' | 'tool' | 'drafting_final' | 'idle' | 'completed'
+    lastCommandAt?: number
+    lastTextDeltaAt?: number
+    finalMessageCompletedAt?: number
+    lastHeartbeatAt?: number
+    finalAnswerChars?: number
+  }
+}
+export type Outcome = AttemptDetails & {
   answer: string
   transcript?: string
   deniedOps?: number
