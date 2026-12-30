@@ -6,7 +6,7 @@ import { VERSION } from '../version.js'
 import { buildReaderProfile, readerSandboxMatches } from '../policy.js'
 import { quotaFor, units } from '../accounting.js'
 import { needsAttribution, routingId, toolEvent } from '../tool-events.js'
-import { classify, serverRequest } from './engines.js'
+import { classify, disconnectSignal, serverRequest } from './engines.js'
 type Frame = Record<string, any>
 type Counts = Record<string, number>
 
@@ -102,12 +102,13 @@ class AttemptUsage {
     const reset = total && prev && Object.keys(total).some((k) => total[k] < prev[k])
     const key = JSON.stringify({ total, last })
     const identified = eventId !== undefined
-    // Resume history can mimic a reset, and a retired snapshot can mimic new growth.
+    // Replayed totals can mimic a reset, and a retired snapshot can mimic new growth.
     if (
       !identified &&
       (this.retiredSeen.has(key) ||
         (total && this.matchesProjection(total, this.baselines)) ||
-        (total && this.matchesProjection(total, this.retiredTotals)))
+        (total && this.matchesProjection(total, this.retiredTotals)) ||
+        (reset && this.matchesProjection(total, this.segmentTotals)))
     ) {
       this.unconfirmedReset = true
       return
@@ -162,16 +163,13 @@ class AttemptUsage {
   }
 }
 
-const disconnect = /ECONNRESET|ECONNABORTED|EPIPE|ETIMEDOUT|socket hang up|stream closed|connection (?:reset|closed)|(?:http)?connection ?failed|network ?error|(?:(?:response)?stream ?)?disconnected|unexpected EOF/i
+const codexDisconnect = /(?:http)?connection ?failed|network ?error|disconnected/i
 
 function turnFailure(error: Frame): Partial<Outcome> {
   const failure = classify(error)
-  const e = error.error ?? error
-  const signal = disconnect.exec([e.code, e.errorCode, e.data?.code, e.message,
-    JSON.stringify(e.codexErrorInfo ?? e.data?.codexErrorInfo), e.additionalDetails,
-    e.data?.additionalDetails, failure.reason].join(' '))
+  const signal = disconnectSignal(error, codexDisconnect)
   if (!signal && failure.fault !== 'transport') return failure
-  const reason = signal && !disconnect.test(failure.reason ?? '') ? signal[0] + ' - ' + failure.reason : failure.reason
+  const reason = signal && !failure.reason?.includes(signal) ? signal + ' - ' + failure.reason : failure.reason
   return { ...failure, fault: 'transport', reason, uncertain: true }
 }
 
@@ -473,6 +471,15 @@ export class CodexMux {
     if (turn && !c.turn) {
       if (needsAttribution(x.method, a)) unattributed(c, x.method)
       return
+    }
+    if (x.method === 'turn/completed' && Array.isArray(a.turn?.items)) {
+      const scoped = a.turn.items.filter((item: Frame) =>
+        routingId(c.thread, item?.threadId, item?.thread?.id) !== null &&
+        routingId(c.turn, item?.turnId, item?.turn?.id) !== null)
+      if (scoped.length !== a.turn.items.length) {
+        unattributed(c, x.method)
+        a.turn.items = scoped
+      }
     }
     c.emit(x)
     activity(c, String(x.method), a)

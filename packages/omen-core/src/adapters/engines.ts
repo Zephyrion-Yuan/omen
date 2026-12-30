@@ -13,7 +13,8 @@ import { CodexMux } from './codex-mux.js'
 import { GeminiMux } from './gemini-mux.js'
 import { OpenCodeMux } from './opencode-mux.js'
 import { nativeRules, directoryScopes, agyPolicy } from '../policy.js'
-import { check, prepareFailure } from '../paths.js'
+import { check, err, prepareFailure } from '../paths.js'
+import { toolEvent } from '../tool-events.js'
 
 type Event = Record<string, any>
 type Emit = (e: Event) => void
@@ -111,14 +112,15 @@ export function classify(error: Event): Pick<Outcome, 'fault' | 'reason' | 'dela
 
 const disconnect = /\b(?:ECONNRESET|ECONNABORTED|ECONNREFUSED|EPIPE|ETIMEDOUT|socket hang up|stream closed|connection (?:reset|closed|aborted|terminated|refused)|unexpected EOF|(?:response)?stream ?disconnected)\b/i
 
-function disconnectSignal(error: Event) {
+export function disconnectSignal(error: Event, extra?: RegExp) {
   for (const e of [error, error?.error, error?.data, error?.error?.data]) {
     if (!e) continue
     const info = e.codexErrorInfo
-    const signal = disconnect.exec(typeof e === 'string' ? e : [
+    const detail = typeof e === 'string' ? e : [
       e.code, e.errorCode, e.type, e.name, e.status, e.reason, e.message, e.additionalDetails,
-      e.cause?.code, e.cause?.message, typeof info === 'object' ? Object.keys(info ?? {}) : info,
-    ].join(' '))
+      e.cause?.code, e.cause?.message, typeof info === 'object' ? JSON.stringify(info) : info,
+    ].join(' ')
+    const signal = disconnect.exec(detail) ?? extra?.exec(detail)
     if (signal) return signal[0]
   }
 }
@@ -261,6 +263,35 @@ export async function agy(p: ChildProcessWithoutNullStreams, j: Job, emit: Emit)
   throw Error('Agy ended before result')
 }
 export const rules = nativeRules
+
+async function rejectionDetail(resp: Response) {
+  const reader = resp.body?.getReader()
+  if (!reader) return ''
+  const buf = Buffer.alloc(4096)
+  let size = 0
+  try {
+    while (size < buf.length) {
+      const { done, value } = await reader.read()
+      if (done) break
+      const chunk = value.subarray(0, buf.length - size)
+      buf.set(chunk, size)
+      size += chunk.length
+    }
+  } catch (e) {
+    return 'OpenCode error stream closed: ' + err(e)
+  } finally {
+    await reader.cancel().catch(() => {})
+  }
+  const text = buf.toString('utf8', 0, size).trim()
+  try {
+    const data = JSON.parse(text)
+    return [data?.code, data?.message, data?.error?.code, data?.error?.message, data?.error]
+      .filter((v) => typeof v === 'string' || typeof v === 'number').join(' ') || text
+  } catch {
+    return text
+  }
+}
+
 export async function openCode(
   j: Job,
   emit: Emit,
@@ -279,8 +310,9 @@ export async function openCode(
     constructor(
       readonly status: number,
       readonly retryAfter: string | null,
+      detail: string,
     ) {
-      super('OpenCode request rejected')
+      super(detail || 'OpenCode request rejected (' + status + ')')
     }
   }
   async function api(route: string, body?: unknown, laneSignal?: AbortSignal) {
@@ -294,12 +326,9 @@ export async function openCode(
       signal: reqSignal,
       redirect: 'error',
     })
-    if (route.endsWith('/prompt') && [401, 429, 500, 502, 503, 504].includes(resp.status)) {
-      await resp.body?.cancel()
-      throw new ProviderRejection(resp.status, resp.headers.get('retry-after'))
-    }
+    if (!resp.ok)
+      throw new ProviderRejection(resp.status, resp.headers.get('retry-after'), await rejectionDetail(resp))
     const out: any = await resp.json()
-    check(resp.ok, 'OpenCode API ' + resp.status + ' ' + route)
     return out.data ?? out
   }
   const e = j.endpoint
@@ -360,8 +389,6 @@ export async function openCode(
           if (x.type === 'omen/unattributedEvent' && (!submitted || settled)) return
           if (x.type === 'omen.stream.closed') {
             disconnected = true
-            if (shared && !sawTerminal && (j.workspace.writer || j.repo?.network))
-              transportReason ??= 'Lost OpenCode stream'
             resolve()
             return
           }
@@ -408,27 +435,33 @@ export async function openCode(
     try {
       await api(path + '/prompt', { text: j.goal })
     } catch (e) {
+      settled = true
       if (!(e instanceof ProviderRejection)) throw e
       rejected = promptFailure(e)
-      if (disconnected) transportReason ??= 'Lost OpenCode stream'
       if (rejected.uncertain) transportReason ??= rejected.reason
-    } finally {
+    }
+    if (!rejected) {
+      await terminal
       settled = true
     }
-    if (!rejected) await terminal
     if (shared && disconnected && !sawTerminal && !deniedOps && !rejected)
       return {
         answer: '',
         fault: 'host_lost',
-        uncertain: Boolean(j.workspace.writer || j.repo?.network),
+        uncertain: true,
         reason: 'Lost OpenCode stream',
       }
     // Durable tool parts can outlive missed SSE notifications, even on a failed turn.
-    const failedTurn = !!(rejected || fault || deniedOps || interrupted)
-    const msgs: Event[] = disconnected && failedTurn ? [] : await api(path + '/message').catch((e) => {
-      if (failedTurn) return []
-      throw e
-    })
+    let msgs: Event[] = []
+    try {
+      const messages = await api(path + '/message')
+      check(Array.isArray(messages), 'Invalid OpenCode message list')
+      msgs = messages
+    } catch (e) {
+      const diagnostic = 'Durable message inspection failed: ' + err(e)
+      transportReason = [transportReason, diagnostic].filter(Boolean).join(' - ')
+      fault ??= { answer: '', fault: 'transport' }
+    }
     let toolDenied = false, idleFault: Outcome | undefined
     for (const m of msgs) {
       if (prior.has(m.id)) continue
@@ -440,13 +473,17 @@ export async function openCode(
       if (m.type !== 'assistant') continue
       for (const p of m.content ?? []) {
         if (p?.type !== 'tool') continue
+        const classified = toolEvent('session.tool.called', { item: p })
         emit({ type: 'session.tool.called', sessionID: sid, data: {
           tool: p.tool ?? p.name, callID: p.callID ?? p.id,
           ...(p.state?.status ? { status: p.state.status } : {}),
+          ...(classified?.external ? { remote: true } : {}),
         } })
         if (rejection(p.state?.error ?? p.error)) toolDenied = true
       }
     }
+    if (disconnected && (!sawTerminal || rejected || fault || idleFault || interrupted))
+      transportReason ??= 'Lost OpenCode stream'
     if (deniedOps > 0)
       return withTransportUncertainty({ answer: '', deniedOps, fault: 'policy' }, transportReason)
     if (interrupted) return interruption()
@@ -479,7 +516,7 @@ export async function openCode(
           const ev = last?.event ?? last
           if (!j.session && ev?.type === 'session.execution.interrupted') return interruption()
           if (!j.session && ev?.type === 'session.execution.failed')
-            return promptFailure(ev.data || {})
+            return withTransportUncertainty(promptFailure(ev.data || {}), transportReason)
         }
       } catch {}
       return {

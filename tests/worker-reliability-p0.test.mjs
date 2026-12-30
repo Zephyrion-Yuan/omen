@@ -400,7 +400,7 @@ function openCodeFixture(t, job = { endpoint: { model: 'm', provider: 'p' }, wor
     if (url.endsWith('/prompt')) {
       submitted = true
       for (const event of scenario.events ?? []) notify(event)
-      if (scenario.status) return new Response(null, { status: scenario.status })
+      if (scenario.status) return new Response(scenario.body, { status: scenario.status, headers: scenario.headers })
     }
     return Response.json(session)
   })
@@ -451,12 +451,30 @@ test('OpenCode journals only new durable tool identities before failed, denied a
     assert.equal(out.fault, fault)
     assert.deepEqual(tools, [
       { type: 'session.tool.called', sessionID: 's', data: { tool: 'read', callID: '1' } },
-      { type: 'session.tool.called', sessionID: 's', data: { tool: 'browser_open', callID: '2', status: 'completed' } },
+      { type: 'session.tool.called', sessionID: 's', data: { tool: 'browser_open', callID: '2', status: 'completed', remote: true } },
     ])
     const result = record.outcome(out)
     assert.ok(result.possiblyExternal && result.uncertain)
     assert.match(result.externalEvidence, /browser_open/)
   }
+})
+
+test('OpenCode preserves remote risk on a durable shell without exposing its arguments', async (t) => {
+  const { a, db, cfg } = fixture(t)
+  const job = { ...a, endpoint: { ...a.endpoint, engine: 'opencode' } }
+  const run = openCodeFixture(t, job), record = journal(job)
+  const part = { type: 'tool', name: 'shell', remote: true, id: 'c', input: 'private' }
+  const out = record.outcome(await run({
+    events: [executionFailed({ status: 503 })],
+    messages: [{ id: 'm', type: 'assistant', content: [part] }],
+  }, (event) => {
+    if (event.type === 'session.tool.called')
+      assert.deepEqual(event.data, { tool: 'shell', callID: 'c', remote: true })
+    record(event)
+  }))
+  assert.ok(out.possiblyExternal && out.uncertain)
+  db.finish(job, { ...out, measuredMicroUsd: 12 }, cfg)
+  assert.equal(db.task(job.task).phase, 'reconcile')
 })
 
 test('OpenCode prompt rejections preserve prior stream loss and stay retryable without it', async (t) => {
@@ -478,16 +496,71 @@ test('OpenCode prompt rejections preserve prior stream loss and stay retryable w
   }
 })
 
+test('OpenCode inspects bounded rejection bodies and preserves Retry-After', async (t) => {
+  const run = openCodeFixture(t)
+  const { a, b, db, cfg } = fixture(t)
+  const headers = { 'Retry-After': '7' }
+  const body = JSON.stringify({ error: { message: 'read ECONNRESET' } })
+  const lost = await run({ status: 503, body, headers })
+  assert.equal(lost.fault, 'overload')
+  assert.equal(lost.delay, 7000)
+  assert.ok(lost.uncertain)
+  assert.match(lost.reason, /read ECONNRESET/)
+  let cancelled = false
+  const oversized = new ReadableStream({
+    start(c) { c.enqueue(Buffer.from('busy'.padEnd(4096) + ' ECONNRESET')) },
+    cancel() { cancelled = true },
+  })
+  const busy = await run({ status: 503, body: oversized })
+  assert.ok(cancelled && !busy.uncertain)
+  assert.equal(busy.reason, 'busy')
+  for (const [job, out, phase] of [[a, lost, 'reconcile'], [b, busy, 'queued']]) {
+    db.finish(job, { ...out, measuredMicroUsd: 12 }, cfg)
+    assert.equal(db.task(job.task).phase, phase)
+  }
+})
+
+test('OpenCode failed executions reconcile on missing durable evidence or stream loss', async (t) => {
+  const run = openCodeFixture(t)
+  const { a, b, db, cfg } = fixture(t)
+  const failed = executionFailed({ status: 503 })
+  let reads = 0
+  const missing = await run({ events: [failed], after() { throw Error('read ECONNRESET') } })
+  const lost = await run({ events: [failed, closed], after: () => reads++ })
+  assert.equal(reads, 1)
+  assert.match(missing.reason, /Durable message inspection failed: read ECONNRESET/)
+  assert.match(lost.reason, /Lost OpenCode stream/)
+  for (const [job, out] of [[a, missing], [b, lost]]) {
+    assert.equal(out.fault, 'overload')
+    assert.ok(out.uncertain)
+    db.finish(job, { ...out, measuredMicroUsd: 12 }, cfg)
+    assert.equal(db.task(job.task).phase, 'reconcile')
+  }
+})
+
 test('OpenCode distinguishes a denied prompt losing its stream from closure after completion', async (t) => {
   const run = openCodeFixture(t)
   let reads = 0
   const out = await run({ events: [permission, closed], after: () => reads++ })
-  assert.equal(reads, 0)
+  assert.equal(reads, 1)
   assert.equal(out.fault, 'policy')
   assert.ok(out.uncertain)
   assert.match(out.reason, /Lost OpenCode stream/)
   const done = await run({ events: [permission, { type: 'session.execution.succeeded' }, closed] })
   assert.ok(!done.uncertain)
+})
+
+test('OpenCode keeps unattributed events after HTTP success until the terminal event', async (t) => {
+  const run = openCodeFixture(t), seen = []
+  let notify
+  const pending = run({ before(send) { notify = send } }, (event) => seen.push(event))
+  await tick()
+  const failed = executionFailed({ status: 503 })
+  notify(marker)
+  notify(failed)
+  notify(marker)
+  assert.equal((await pending).fault, 'overload')
+  assert.deepEqual(seen, [marker, failed])
 })
 
 test('OpenCode accepts unattributed markers only during the submitted prompt', async (t) => {
@@ -657,7 +730,7 @@ function testRetryableDisconnect(status, error, reason) {
 
 test('Codex disconnect details and error variants independently signal transport loss', async (t) => {
   const { a } = fixture(t)
-  for (const detail of [{ additionalDetails: reconnect.additionalDetails },
+  for (const detail of [{ code: 'ECONNREFUSED' }, { additionalDetails: reconnect.additionalDetails },
     { codexErrorInfo: JSON.stringify(reconnect.codexErrorInfo) },
     ...['responseStreamDisconnected', 'connectionFailed', 'httpConnectionFailed', 'streamDisconnected', 'networkError']
       .map(key => ({ codexErrorInfo: { [key]: {} } }))]) {
@@ -666,6 +739,23 @@ test('Codex disconnect details and error variants independently signal transport
     const out = await x.result
     assert.equal(out.fault, 'transport')
     assert.ok(out.uncertain)
+  }
+})
+
+test('Codex terminal disconnect signals override retryable statuses', async (t) => {
+  const { a, b, db, cfg } = fixture(t)
+  for (const [job, error] of [
+    [a, { status: 503, message: 'connection terminated' }],
+    [b, { status: 'UNAVAILABLE', message: 'connection aborted' }],
+  ]) {
+    const [x] = await lanes(t, [job])
+    x.usage(10, 2)
+    x.end('failed', error)
+    const out = await x.result
+    assert.ok(out.uncertain && out.fault === 'transport')
+    assert.equal(out.reason, error.message)
+    db.finish(job, out, cfg)
+    assert.equal(db.task(job.task).phase, 'reconcile')
   }
 })
 
@@ -764,6 +854,28 @@ test('completion-only answers supersede prior items and terminal item order wins
   assert.equal((await x.result).answer, 'corrected')
   assert.ok((await x.result).activity.finalMessageCompletedAt)
   assert.equal((await y.result).answer, 'terminal')
+})
+
+test('Codex rejects foreign and malformed terminal items only on the affected lane', async (t) => {
+  const { a, b, db, cfg } = fixture(t)
+  const item = { type: 'agentMessage', phase: 'final_answer', text: 'local' }
+  for (const scope of [{ threadId: 's1' }, { thread: { id: 42 } }, { turnId: '' }, { turn: { id: 'other' } }]) {
+    const [x, y] = await lanes(t, [a, b])
+    x.usage(10, 2)
+    x.emit('item/completed', { item })
+    x.end('completed', undefined, [{ ...item, ...scope, text: 'foreign' }, { type: 'reasoning' }])
+    y.end('completed', undefined, [{ ...item, thread: { id: 's1' }, turnId: 'turn', text: 'sibling' }])
+    const out = await x.result, sibling = await y.result
+    assert.equal(out.answer, 'local')
+    assert.ok(out.uncertain && out.logFailed)
+    assert.equal(out.externalEvidence, 'Unattributed event')
+    assert.equal(sibling.answer, 'sibling')
+    assert.ok(!sibling.uncertain)
+    if (scope.threadId) {
+      db.finish(a, out, cfg)
+      assert.equal(db.task(a.task).phase, 'reconcile')
+    }
+  }
 })
 
 test('first abort wins, independent engine interruption and auth remain distinguishable', async (t) => {
@@ -960,6 +1072,27 @@ test('retired Codex totals match replays without optional counters but allow new
   assert.deepEqual(replay.usage, { inputTokens: 15, outputTokens: 3, reasoningOutputTokens: 7 })
   assert.equal(fresh.usageReliable, true)
   assert.deepEqual(fresh.usage, { inputTokens: 121, outputTokens: 24, reasoningOutputTokens: 7 })
+})
+
+test('only a distinct ID confirms a decrease matching an earlier active segment projection', async (t) => {
+  const { a, b } = fixture(t)
+  const [x, y] = await lanes(t, [a, b])
+  const total = { inputTokens: 100, outputTokens: 20 }
+  const next = { inputTokens: 150, outputTokens: 30, reasoningOutputTokens: 8 }
+  for (const lane of [x, y]) {
+    const update = (id, total, last) =>
+      lane.emit('thread/tokenUsage/updated', { eventId: lane === y ? id : undefined, tokenUsage: { total, last } })
+    update(1, { ...total, reasoningOutputTokens: 7 })
+    update(2, next)
+    update(3, total, total)
+    lane.end('completed')
+  }
+  const replay = await x.result, fresh = await y.result
+  assert.equal(replay.usageReliable, false)
+  assert.deepEqual(replay.usageCumulative, next)
+  assert.deepEqual(replay.usage, next)
+  assert.equal(fresh.usageReliable, true)
+  assert.deepEqual(fresh.usage, { ...next, inputTokens: 250, outputTokens: 50 })
 })
 
 test('usage replays never double bill and event IDs survive resets', async (t) => {
