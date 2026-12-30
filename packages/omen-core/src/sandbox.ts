@@ -64,6 +64,7 @@ import { computeEnvFingerprint, detectDeps, detectToolDirs, resolveFacts } from 
 import { homedir } from 'node:os'
 import { finished } from 'node:stream/promises'
 import { startDarwinBox } from './sandbox-darwin.js'
+import { toolEvent } from './tool-events.js'
 import type { Engine, Job, Outcome } from './types.js'
 const dist = dirname(fileURLToPath(import.meta.url))
 export function resolveCodexNativeBinary(
@@ -2162,41 +2163,35 @@ export function journal(j: Job, log?: ReturnType<typeof openAppendLogStreamNonBl
     record.possiblyExternal = true
   }
   function record(event: any) {
-    const d = event?.data ?? event?.properties ?? event?.params ?? event
-    const a = event?.params?.item ?? event?.step_update?.tool_info ?? d?.part ??
-      (typeof d?.tool === 'object' ? d.tool : d)
+    const d = event?.data ?? event?.properties ?? event?.params ?? event?.step_update ?? event
     const operation = event?.method ?? event?.type ?? event?.step_update?.state ?? event?.event
-    const type = a?.type
     if (operation === 'omen/unattributedEvent') return record.fail('Unattributed Codex event')
     if ((!event?.step_update && (typeof operation !== 'string' || !operation)) ||
-        (/^item\/(started|completed)$/.test(operation) && (!type || typeof type !== 'string')))
+        (/^item\/(started|completed)$/.test(operation) && (!d.item?.type || typeof d.item.type !== 'string')))
       return record.fail('Missing or corrupt event')
-    // Discovery lists can contain external tool names without calling any tool.
-    if (/^(?:mcpServer|mcp)\/(?:startupStatus\/updated$|status\/updated$|list)/i.test(operation) &&
-        type !== 'mcpToolCall' && !d.toolCallID) return
     if (operation === 'turn/completed') {
       const turn = d.turn
       completed = !!(d.threadId ?? d.thread?.id) && !!turn?.id &&
         ['interrupted', 'completed', 'failed'].includes(turn.status)
       if (!completed) record.fail('Malformed turn completion')
+      if (Array.isArray(turn?.items)) {
+        for (const item of turn.items) record({ method: 'item/completed', params: { item } })
+      } else if (turn?.items !== undefined) record.fail('Malformed turn items')
       return
     }
-    if (operation === 'item/agentMessage/delta' || operation === 'thread/tokenUsage/updated') return
-    // Local commands cannot reach external hosts under kernel isolation. Inspect
-    // tool identities, never command arguments, message text or discovery payloads.
-    const fields = [type, a?.name, a?.toolName, a?.toolID, a?.tool, a?.tool?.name,
-      a?.function?.name, a?.action?.type, a?.action?.name]
-    const kind = fields.filter((v) => typeof v === 'string').join(' ')
-    const external = /mcp|browser|external|plugin|web[_.-]?(?:fetch|search)|read_url|search_web/i
-    const remote = type === 'mcpToolCall' || external.test(kind) || external.test(operation)
-    const action = /fileChange|tool|command|edit|shell|write|patch|search|read|glob|grep/i
-    if (!remote && !action.test(kind) && !action.test(operation)) return
-    const id = a?.id ?? a?.callID ?? d.callID ?? d.toolCallID ?? event.step_update?.step_index
+    if (operation === 'item/agentMessage/delta') {
+      if (typeof d.delta !== 'string') record.fail('Malformed item/agentMessage/delta')
+      return
+    }
+    if (operation === 'thread/tokenUsage/updated') return
+    const tool = toolEvent(String(operation ?? ''), d)
+    if (!tool) return
+    const id = tool.id ?? event.step_update?.step_index
     const evidence = {
-      seq: ++seq, operation: String(operation ?? '').slice(0, 120), kind: kind.slice(0, 160),
+      seq: ++seq, operation: String(operation ?? '').slice(0, 120), kind: tool.kind.slice(0, 160),
       id: typeof id === 'string' ? id.slice(0, 120) : typeof id === 'number' ? id : undefined,
     }
-    if (remote && j.repo.network) mark(evidence)
+    if (tool.external && j.repo.network) mark(evidence)
     const data = JSON.stringify({
       possiblyExternal: record.possiblyExternal,
       ...evidence,

@@ -5,6 +5,7 @@ import { prepareFailure, check } from '../paths.js'
 import { VERSION } from '../version.js'
 import { buildReaderProfile, readerSandboxMatches } from '../policy.js'
 import { quotaFor, units } from '../accounting.js'
+import { needsAttribution, toolEvent } from '../tool-events.js'
 import { classify, serverRequest } from './engines.js'
 type Frame = Record<string, any>
 type Counts = Record<string, number>
@@ -24,6 +25,7 @@ class AttemptUsage {
     return this.estimated ?? (this.watermark && this.cumulative)
   }
   reliable = false
+  private baselineMissing = false
   private seen = new Set<string>()
 
   update(snapshot: Frame, job: Job) {
@@ -33,6 +35,8 @@ class AttemptUsage {
       this.reliable = false
       return
     }
+    const prev = this.watermark ?? (job.session ? counts(job.previousUsage) : undefined)
+    if (total && prev && Object.keys(total).some((k) => total[k] < prev[k])) this.seen.clear()
     const key = JSON.stringify(total ? { total } : { last })
     if (this.seen.has(key)) return
     this.seen.add(key)
@@ -43,20 +47,29 @@ class AttemptUsage {
       for (const [k, n] of Object.entries(next)) this.estimated[k] = (this.estimated[k] ?? 0) + n
       return
     }
-    const first = !this.watermark
-    const prev = this.watermark ?? (job.session ? counts(job.previousUsage) : undefined)
-    const reset = prev && Object.keys(total).some((k) => total[k] < prev[k])
     this.estimated = undefined
-    this.reliable = true
     for (const [k, n] of Object.entries(total)) {
       // With no saved resume watermark, total - last is the pre-turn baseline.
-      const infer = first && job.session && prev?.[k] === undefined
-      const baseline = reset ? 0 : infer ? n - (last?.[k] ?? 0) : prev?.[k] ?? 0
-      this.cumulative[k] = (this.cumulative[k] ?? 0) + (n - Math.max(0, baseline))
-      if (baseline < 0 || (infer && last?.[k] == null)) this.reliable = false
+      const infer = job.session && prev?.[k] === undefined
+      const baseline = infer ? n - (last?.[k] ?? 0) : prev?.[k] ?? 0
+      if (baseline < 0 || (infer && last?.[k] == null)) this.baselineMissing = true
+      const delta = n < baseline ? n : n - Math.max(0, baseline)
+      this.cumulative[k] = (this.cumulative[k] ?? 0) + delta
     }
-    this.watermark = total
+    this.reliable = !this.baselineMissing
+    this.watermark = { ...prev, ...total }
   }
+}
+
+const disconnect = /ECONNRESET|ECONNABORTED|EPIPE|ETIMEDOUT|socket hang up|stream closed|connection (?:reset|closed)|network error|disconnected/i
+
+function turnFailure(error: Frame): Partial<Outcome> {
+  const failure = classify(error)
+  const e = error.error ?? error
+  const signal = disconnect.exec([e.code, e.errorCode, e.data?.code, e.message, failure.reason].join(' '))
+  if (!signal) return failure
+  const reason = disconnect.test(failure.reason ?? '') ? failure.reason : signal[0] + ' - ' + failure.reason
+  return { fault: 'transport', reason, uncertain: true }
 }
 
 type Call = {
@@ -69,39 +82,50 @@ type Call = {
   answer: string
   denied?: boolean
   callback?: ReturnType<typeof serverRequest>
-  fault?: ReturnType<typeof classify>
+  fault?: ReturnType<typeof turnFailure>
   tokens: AttemptUsage
   activity: NonNullable<Outcome['activity']>
-  finalItem?: string
+  activeFinalItemId?: string
+  finalItems?: Set<string>
   turnCompleted?: boolean
   quota?: Outcome['quota']
   cancelled?: boolean
   interrupting?: boolean
   turnSubmitted?: boolean
 }
+function startFinal(c: Call, id: string) {
+  // A phased delta can introduce an item before its start notification.
+  if (c.finalItems?.has(id)) return
+  c.finalItems ??= new Set()
+  c.finalItems.add(id)
+  c.activeFinalItemId = id
+  c.answer = ''
+  c.activity.finalAnswerChars = 0
+  c.activity.finalMessageCompletedAt = undefined
+  c.activity.stage = 'drafting_final'
+}
 function activity(c: Call, method: string, a: Frame) {
   const now = Date.now(), state = c.activity, item = a.item
   state.lastHeartbeatAt = now
-  if (/command|tool|webSearch|fileChange/i.test(item?.type ?? method)) {
+  if (method !== 'item/agentMessage/delta' && toolEvent(method, a)) {
     state.lastCommandAt = now
     state.stage = method === 'item/completed' ? 'reasoning' : 'tool'
   } else if (item?.type === 'reasoning' || method.includes('reasoning')) {
     state.stage = 'reasoning'
   } else if (item?.type === 'agentMessage' && method !== 'item/agentMessage/delta') {
-    if (method === 'item/started' && item.phase === 'final_answer') {
-      c.finalItem = item.id
-      state.finalMessageCompletedAt = undefined
-      state.stage = 'drafting_final'
-    }
-    if (method === 'item/completed' && typeof item.text === 'string' && item.phase !== 'commentary') {
+    if (method === 'item/started' && item.phase === 'final_answer') startFinal(c, item.id)
+    if (method === 'item/completed' && typeof item.text === 'string' && item.phase !== 'commentary' &&
+        (!c.activeFinalItemId || item.id === c.activeFinalItemId)) {
       c.answer = item.text
       state.finalMessageCompletedAt = now
     }
   } else if (method === 'item/agentMessage/delta' && typeof a.delta === 'string') {
     state.lastTextDeltaAt = now
-    if (a.phase === 'final_answer' || item?.phase === 'final_answer' ||
-        (c.finalItem && a.itemId === c.finalItem)) {
-      if (a.itemId !== c.finalItem) state.finalMessageCompletedAt = undefined
+    const id = a.itemId ?? item?.id
+    const final = a.phase === 'final_answer' || item?.phase === 'final_answer'
+    if (final && id) startFinal(c, id)
+    if (c.activeFinalItemId ? id === c.activeFinalItemId : final) {
+      state.finalMessageCompletedAt = undefined
       state.stage = 'drafting_final'
       state.finalAnswerChars = (state.finalAnswerChars ?? 0) + a.delta.length
     }
@@ -316,7 +340,7 @@ export class CodexMux {
     }
     if (!c) {
       // Never forward another thread's payload. Flag loss of attribution on active lanes.
-      if (!thread && (!x.method || /^(item\/|mcpToolCall|tool|action)/i.test(x.method)))
+      if (!thread && needsAttribution(x.method, a))
         for (const call of this.calls.values())
           if (call.turnSubmitted) call.emit({ method: 'omen/unattributedEvent' })
       return
@@ -324,18 +348,22 @@ export class CodexMux {
     if (turn && c.turn && this.turns.get(JSON.stringify([thread, turn])) !== c) return
     if (x.method === 'turn/started') this.bind(c, a.turn.id)
     if (turn && !c.turn) {
-      if (x.method?.startsWith('item/')) c.emit({ method: 'omen/unattributedEvent' })
+      if (needsAttribution(x.method, a)) c.emit({ method: 'omen/unattributedEvent' })
       return
     }
     c.emit(x)
     activity(c, String(x.method), a)
     if (x.method === 'thread/tokenUsage/updated') {
-      if (c.j.session && !c.turn && !turn) c.tokens.watermark = counts(a.tokenUsage?.total)
+      if (c.j.session && !c.turn && !turn)
+        c.tokens.watermark = { ...(c.tokens.watermark ?? counts(c.j.previousUsage)), ...counts(a.tokenUsage?.total) }
       else c.tokens.update(a.tokenUsage, c.j)
     }
-    if (x.method === 'error' && !a.willRetry) c.fault = classify(a.error || a)
+    if (x.method === 'error' && !a.willRetry && !c.fault?.uncertain) c.fault = turnFailure(a.error || a)
     if (x.method === 'turn/completed' && c.turn && c.turn === a.turn.id) {
       c.turnCompleted = ['completed', 'interrupted', 'failed'].includes(a.turn.status)
+      const failure = a.turn.error ? turnFailure(a.turn.error) : undefined
+      if (a.turn.status === 'failed' && (failure?.uncertain || c.fault?.uncertain))
+        return this.finish(c, failure?.uncertain ? failure : c.fault)
       if (a.turn.status === 'interrupted' || c.cancelled)
         return this.finish(c, {
           fault: 'task', reason: 'Codex turn interrupted',
@@ -344,7 +372,7 @@ export class CodexMux {
       if (a.turn.status !== 'completed')
         return this.finish(
           c,
-          c.fault ?? (c.callback ? { fault: c.callback.fault } : classify(a.turn.error || {})),
+          c.fault ?? (c.callback ? { fault: c.callback.fault } : failure ?? classify({})),
         )
       if (c.callback && (!c.answer || ['input', 'auth'].includes(c.callback.fault ?? '')))
         return this.finish(c, { fault: c.callback.fault })

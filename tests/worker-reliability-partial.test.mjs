@@ -45,16 +45,24 @@ function fixture(body, opts) {
 test('only monotonic, attributed final deltas survive gaps, duplicates and a hard kill', async () => {
   const r = await fixture(
     line(start('f'), 1) + line(delta('f', 'ok'), 2).repeat(2) + line(delta('f', 'ok'), 3) +
-    line(delta('f', 'foreign', { threadId: 'other' }), 4) +
-    line(delta('f', 'foreign', { turnId: 'other' }), 5) +
-    line(delta('missing', 'unknown', { phase: 'final_answer' }), 6) +
-    line(delta('f', 'comment', { phase: 'commentary' }), 7) +
     line(delta('f', '!'), 9) + line(delta('f', 'late'), 8) +
     'not json\n' + line(delta('f', '?'), 10) + '{"seq":11,"event":',
   )
   assert.equal(r.content, 'okok!?')
-  for (const flag of ['gapsDetected', 'outOfOrderDetected', 'identityAmbiguous', 'truncated'])
+  for (const flag of ['gapsDetected', 'outOfOrderDetected', 'truncated'])
     assert.equal(r[flag], true, flag)
+})
+
+test('competing turns or threads cannot export a draft chosen by event order', async () => {
+  for (const other of [{ turnId: 'other' }, { threadId: 'other' }]) {
+    const body = line(event('turn/started', other)) +
+      line(start('f', 'final_answer', 'agentMessage', other)) + line(delta('f', 'OTHER SESSION', other)) +
+      line(event('turn/started')) + line(start('f')) + line(delta('f', 'current'))
+    const r = await fixture(body)
+    unrecoverable(r, /identity/i)
+    assert.equal(r.identityAmbiguous, true)
+    assert.equal((await fixture(body, { threadId: 's', turnId: 't' })).content, 'current')
+  }
 })
 
 test('latest unfinished item wins, even with interleaved deltas and no sequence numbers', async () => {
@@ -69,7 +77,7 @@ test('latest unfinished item wins, even with interleaved deltas and no sequence 
   assert.equal(r.content, 'ok    \n\n\n\n|---||---|')
 })
 
-test('a turn start fences foreign starts and late text; only stable IDs suppress repeats', async () => {
+test('host binding fences foreign starts and late text; only stable IDs suppress repeats', async () => {
   const foreign = { threadId: 'x' }
   const r = await fixture(
     line(event('turn/started', { turn: { id: 't' } }), 0) +
@@ -79,9 +87,10 @@ test('a turn start fences foreign starts and late text; only stable IDs suppress
     line({ ...delta('f', 'ok'), eventId: 42 }, 5) +
     line(delta('f', 'ok'), 6) + line(event('turn/completed', { turn: { id: 't' } }), 7) +
     line(delta('f', 'late'), 8),
+    { threadId: 's', turnId: 't' },
   )
   assert.equal(r.content, 'okok')
-  assert.equal(r.identityAmbiguous, true)
+  assert.equal(r.identityAmbiguous, undefined)
   assert.equal(r.outOfOrderDetected, true)
   assert.equal(r.gapsDetected, undefined)
 })
@@ -93,6 +102,9 @@ test('missing, unsafe, ambiguous and non-final logs explain why no draft is avai
     line(start('c', null, 'commandExecution'))), /final_answer/)
   for (const body of [
     line(delta('f', 'unknown')),
+    ...[delta('f', 'foreign', { threadId: 'other' }), delta('f', 'foreign', { turnId: 'other' }),
+      delta('missing', 'unknown', { phase: 'final_answer' }), delta('f', 'comment', { phase: 'commentary' })]
+      .map(e => line(start('f')) + line(delta('f', 'draft')) + line(e)),
     line(start('f', null)) + line(delta('f', 'unknown')),
     line(start('f')) + line(delta('f', 'unknown', { turnId: undefined })),
     line(start('f')) + line(start('f', 'commentary')) + line(delta('f', 'conflict')),
@@ -240,7 +252,7 @@ test('MCP pages all 40,013 characters and leaves historical and reconcile attemp
     const r = await read({ ref: run, task: db.task(task).node.id, part: 'partial' })
     assert.equal(r.content, 'current')
     assert.equal(r.stopReason, 'engine_interrupted')
-    assert.equal(r.identityAmbiguous, true)
+    assert.equal(r.identityAmbiguous, undefined)
     assert.equal((await read({ ref: old.attempt, part: 'answer' })).content, 'original')
     assert.deepEqual(snapshot(), before)
     assert.equal(readFileSync(join(folder, 'answer'), 'utf8'), 'original')

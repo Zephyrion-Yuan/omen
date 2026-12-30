@@ -75,8 +75,10 @@ async function lanes(t, jobs) {
     const emit = (method, params) => send({
       method, params: { threadId: j.session ?? 's' + i, turnId: 'turn', ...params },
     })
-    const end = (status, error) => emit('turn/completed', { turn: { id: 'turn', status, error } })
-    return { emit, end, result, ctrl, interrupts, stdout }
+    const end = (status, error, items) => emit('turn/completed', { turn: { id: 'turn', status, error, items } })
+    const usage = (inputTokens, outputTokens) =>
+      emit('thread/tokenUsage/updated', { tokenUsage: { total: { inputTokens, outputTokens } } })
+    return { emit, end, usage, result, ctrl, interrupts, stdout }
   })
   await tick()
   return all
@@ -156,7 +158,17 @@ for (const risk of ['mcpToolCall', 'log', 'host_lost', 'snapshot', 'billing', 'm
     const task = db.task(a.task)
     assert.equal(task.phase, 'reconcile')
     assert.match(task.reason, new RegExp(risk, 'i'))
-    assert.match(task.externalEvidence, new RegExp(risk === 'mcpToolCall' ? 'first' : risk, 'i'))
+    if (risk === 'billing' || risk === 'snapshot') {
+      const cause = risk === 'billing' ? 'Unconfirmed billing' : 'Missing writer snapshot'
+      assert.equal(task.externalEvidence, undefined)
+      // Wait clients can also read tasks persisted before the evidence fix.
+      db.exec("UPDATE tasks SET data=json_set(data,'$.externalEvidence',?) WHERE id=?", cause, a.task)
+      for (const row of [db.query({ run: a.run, after: 0 }).ready[0],
+        queryBatch(db, { runs: [a.run] }).ready[0]]) {
+        assert.ok(row.reason.includes(cause))
+        assert.equal(row.externalEvidence, undefined)
+      }
+    } else assert.match(task.externalEvidence, new RegExp(risk === 'mcpToolCall' ? 'first' : risk, 'i'))
     assert.equal(db.row('SELECT amount FROM charges').amount, risk === 'billing' ? 500 : 12)
   })
 }
@@ -164,6 +176,10 @@ for (const risk of ['mcpToolCall', 'log', 'host_lost', 'snapshot', 'billing', 'm
 test('unknown remote tools and corrupt events are conservative, status alone is safe', (t) => {
   const { a } = fixture(t)
   for (const event of [null, {}, { method: 'item/started', params: {} },
+    { type: 'session.tool.called', data: { tool: 'send_email' } },
+    { method: 'plugin/status/updated', params: { item: { type: 'toolCall', name: 'send_email' } } },
+    { method: 'item/started', params: { item: { type: 'customCall', name: 'shell' } } },
+    { method: 'item/started', params: { item: { type: 'shell', tool: 'remote' } } },
     { type: 'session.tool.called', data: { tool: 'plugin_custom' } },
     { method: 'item/started', params: { item: { type: 'toolCall', name: 'web_fetch' } } }]) {
     const record = journal(a)
@@ -171,6 +187,96 @@ test('unknown remote tools and corrupt events are conservative, status alone is 
     assert.equal(record.possiblyExternal, false)
     record(event)
     assert.ok(record.possiblyExternal && record.firstExternalEvidence)
+  }
+})
+
+test('a failed turn cannot replay dynamic calls or calls reported only in turn items', async (t) => {
+  const { a, b, db, cfg } = fixture(t)
+  const [x, y] = await lanes(t, [a, b])
+  x.emit('item/started', { item: { type: 'dynamicToolCall', tool: 'send_email' } })
+  x.usage(10, 2)
+  x.end('failed', { status: 429 })
+  y.usage(10, 2)
+  y.end('failed', { status: 429 }, [
+    { type: 'commandExecution' }, { type: 'mcpToolCall', status: 'completed', id: 'missed' },
+  ])
+  for (const [lane, job, evidence] of [[x, a, /send_email/], [y, b, /missed/]]) {
+    const out = await lane.result
+    assert.equal(out.fault, 'limit')
+    assert.ok(out.possiblyExternal && out.uncertain)
+    assert.match(out.externalEvidence, evidence)
+    db.finish(job, out, cfg)
+    assert.equal(db.task(job.task).phase, 'reconcile')
+  }
+})
+
+test('status and discovery alone allow retry without tool activity', async (t) => {
+  const { a, db, cfg } = fixture(t)
+  const [x] = await lanes(t, [a])
+  for (const method of ['plugin/status/updated', 'mcpServer/startupStatus/updated', 'plugin/startupStatus/ready',
+    'mcp/listResources', 'mcp/listPrompts', 'mcp/listTools'])
+    x.emit(method, { tools: [{ name: 'send_email' }] })
+  x.usage(10, 2)
+  x.end('failed', { status: 429 })
+  const out = await x.result
+  assert.equal(out.possiblyExternal, false)
+  assert.equal(out.activity.lastCommandAt, undefined)
+  assert.equal(out.activity.stage, 'reasoning')
+  db.finish(a, out, cfg)
+  assert.equal(db.task(a.task).phase, 'queued')
+})
+
+test('a provider disconnect after submission reconciles even with reliable usage', async (t) => {
+  const { a, b, db, cfg } = fixture(t)
+  const [x, y] = await lanes(t, [a, b])
+  x.usage(10, 2)
+  x.end('failed', { message: 'stream closed: ECONNRESET' })
+  y.usage(10, 2)
+  y.emit('error', { error: { code: 'EPIPE', message: 'write failed' } })
+  y.end('failed', { status: 429 })
+  for (const [lane, job, reason] of [[x, a, /stream closed: ECONNRESET/], [y, b, /EPIPE/]]) {
+    const out = await lane.result
+    assert.equal(out.fault, 'transport')
+    assert.ok(out.usageReliable && out.uncertain)
+    db.finish(job, out, cfg)
+    assert.equal(db.task(job.task).phase, 'reconcile')
+    assert.match(db.task(job.task).reason, reason)
+    assert.equal(db.row('SELECT spent FROM funds WHERE k=?', 'usd:task:' + job.task).spent, 12)
+  }
+})
+
+test('a malformed delta prevents clean deadline settlement', async (t) => {
+  const { a, db, cfg } = fixture(t)
+  const [x] = await lanes(t, [a])
+  x.usage(10, 2)
+  x.emit('item/agentMessage/delta', { itemId: 'f', delta: 42 })
+  x.ctrl.abort(new DOMException('deadline', 'TimeoutError'))
+  x.end('interrupted')
+  const out = await x.result
+  assert.equal(out.stopReason, 'deadline_exceeded')
+  assert.ok(out.uncertain)
+  assert.match(out.externalEvidence, /delta/)
+  db.finish(a, out, cfg)
+  assert.equal(db.task(a.task).phase, 'reconcile')
+})
+
+test('late completion of an older final item leaves the latest draft unfinished', async (t) => {
+  const { a, b } = fixture(t)
+  const [x, y] = await lanes(t, [a, b])
+  const item = { type: 'agentMessage', phase: 'final_answer' }
+  for (const lane of [x, y]) {
+    lane.emit('item/started', { item: { ...item, id: 'A' } })
+    if (lane === x) lane.emit('item/started', { item: { ...item, id: 'B' } })
+    lane.emit('item/agentMessage/delta', { itemId: 'B', delta: 'draft', phase: item.phase })
+    lane.emit('item/agentMessage/delta', { itemId: 'A', delta: 'late', phase: item.phase })
+    lane.emit('item/completed', { item: { ...item, id: 'A', text: 'old' } })
+    lane.end('interrupted')
+    const out = await lane.result
+    assert.equal(out.activity.finalMessageCompletedAt, undefined)
+    assert.equal(out.activity.finalAnswerChars, 5)
+    assert.equal(out.activity.stage, 'drafting_final')
+    assert.equal(out.answer, '')
+    assert.match(out.recoveryHint, /partial/)
   }
 })
 
@@ -214,12 +320,38 @@ test('Codex usage subtracts resume history, deduplicates snapshots and counts re
   assert.equal((await mixed.result).usage.inputTokens, 40)
 })
 
-test('unattributed tool activity leaves no replayable lane', async (t) => {
+test('resume without a baseline stays unreliable after later totals', async (t) => {
   const { a } = fixture(t)
-  const [x] = await lanes(t, [a])
-  x.emit('item/started', { threadId: undefined, item: { type: 'mcpToolCall' } })
-  x.end('interrupted')
-  const out = await x.result
-  assert.ok(out.uncertain && out.possiblyExternal)
-  assert.match(out.externalEvidence, /Unattributed/)
+  const [x] = await lanes(t, [{ ...a, session: 'resume' }])
+  x.usage(100, 20)
+  x.usage(120, 25)
+  x.end('completed')
+  assert.equal((await x.result).usageReliable, false)
+})
+
+test('usage dedup restarts at resets and missing fields retain their watermarks', async (t) => {
+  const { a, b } = fixture(t)
+  const [x, y] = await lanes(t, [a, b])
+  for (const pair of [[10, 2], [20, 4], [5, 1], [10, 2]]) x.usage(...pair)
+  for (const pair of [[100, 20], [110], [120, 25]]) y.usage(...pair)
+  x.end('completed')
+  y.end('completed')
+  assert.deepEqual((await x.result).usage, { inputTokens: 30, outputTokens: 6 })
+  assert.deepEqual((await y.result).usage, { inputTokens: 120, outputTokens: 25 })
+})
+
+test('unattributed tool activity leaves no replayable lane', async (t) => {
+  const { a, b } = fixture(t)
+  for (const method of ['item/started', 'webSearch/started']) {
+    const active = await lanes(t, [a, b])
+    active[0].emit(method, { threadId: undefined, turnId: undefined,
+      item: method === 'item/started' ? { type: 'mcpToolCall' } : undefined })
+    for (const lane of active) {
+      lane.usage(10, 2)
+      lane.end('interrupted')
+      const out = await lane.result
+      assert.ok(out.uncertain && out.possiblyExternal)
+      assert.match(out.externalEvidence, /Unattributed/)
+    }
+  }
 })

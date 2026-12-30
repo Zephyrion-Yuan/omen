@@ -55,7 +55,7 @@ export async function readPartial(opts: Options) {
   })
   const thread = opts.threadId || saved.threadId
   let activeThread = thread, activeTurn = opts.turnId
-  let bound = !!(thread && activeTurn), conflict = false, ended = false, seq = -1
+  let ended = false, seq = -1
   // Map order is start order. Only live final messages get a page window.
   const items = new Map<string, Item>()
   function accept(row: any) {
@@ -90,25 +90,22 @@ export async function readPartial(opts: Options) {
       flags.identityAmbiguous = true
       return
     }
+    // Only an authoritative binding can exclude a different lane. A start
+    // observed in the event file cannot resolve competing identities.
+    if ((thread && sid !== thread) || (opts.turnId && tid !== opts.turnId)) return
     if ((activeThread && sid !== activeThread) || (activeTurn && tid !== activeTurn)) {
       flags.identityAmbiguous = true
-      // A host binding or turn start can rule out other lanes. Without one,
-      // competing starts in an attempt file make attribution unsafe.
-      if (!bound && (!thread || thread === sid) && (turn || method === 'item/started')) conflict = true
       return
     }
     if (ended) {
       flags.outOfOrderDetected = true
       return
     }
-    if (turn || method === 'item/started') {
-      activeThread = sid
-      activeTurn = tid
-      if (turn) {
-        bound = true
-        ended = method === 'turn/completed'
-        return
-      }
+    activeThread ??= sid
+    activeTurn ??= tid
+    if (turn) {
+      ended = method === 'turn/completed'
+      return
     }
     const key = delta ? p.itemId : item?.id
     if (!id(key) || (item?.id !== undefined && item.id !== key) ||
@@ -219,7 +216,7 @@ export async function readPartial(opts: Options) {
       itemId = key
     }
   }
-  if (conflict || (!latest?.chars && flags.identityAmbiguous))
+  if (flags.identityAmbiguous)
     return empty('Ambiguous thread, turn or final_answer item identity')
   if (!latest?.chars)
     return empty(flags.gapsDetected ? 'Corrupt or truncated events' : 'No incomplete final_answer deltas')

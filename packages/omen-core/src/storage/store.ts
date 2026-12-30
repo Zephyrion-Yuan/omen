@@ -240,16 +240,19 @@ function settlementOutcome(job: Job, out: Outcome): Outcome {
   const snapshotMissing = job.workspace.writer && (!out.checkpoint || !!out.checkpointCorrupt)
   const billingUnconfirmed = charge(job.endpoint, out).method === 'unconfirmed'
   const fault = out.fault ?? (interrupted ? 'task' : undefined)
-  const reasons = [
+  const integrity = [
     lost && 'host_lost',
     out.logFailed && 'Event log incomplete',
     missing && 'Missing turn completion',
+  ].filter((reason): reason is string => !!reason)
+  const reasons = [
+    ...integrity,
     snapshotMissing && 'Missing writer snapshot',
     billingUnconfirmed && (stop || fault || out.uncertain) && 'Unconfirmed billing',
     possiblyExternal && fault && 'Possible external action',
   ].filter(Boolean)
   const uncertain = !!(out.uncertain || reasons.length)
-  const externalEvidence = out.externalEvidence ?? (uncertain ? String(reasons[0] || out.reason || 'Unknown outcome') : undefined)
+  const externalEvidence = possiblyExternal ? out.externalEvidence ?? integrity[0] : undefined
   const reason = uncertain
     ? [...new Set([...reasons, externalEvidence, out.reason].filter(Boolean))].join(' - ')
     : out.reason
@@ -6975,8 +6978,8 @@ export class Store {
       ) {
         t.ref = job.attempt
         t.stopReason = stopReason
-        t.externalEvidence = reason
-        if (stopReason === 'host_lost') t.possiblyExternal = true
+        t.possiblyExternal = stopReason === 'host_lost'
+        t.externalEvidence = t.possiblyExternal ? reason : undefined
         t.recoveryHint = 'Check the attempt and workspace before reconciling.'
         if (this.isDependentAttemptStaleInTx(t, job)) this.clearObsoleteReviewFields(t, true)
         this.exec(
@@ -8395,7 +8398,7 @@ export class Store {
         ref: t.ref,
         ...(!good(t) && t.stopReason ? { stopReason: t.stopReason } : {}),
         ...(!good(t) && t.recoveryHint ? { recoveryHint: t.recoveryHint } : {}),
-        ...(t.externalEvidence && !good(t) ? { externalEvidence: t.externalEvidence } : {}),
+        ...(t.possiblyExternal && t.externalEvidence && !good(t) ? { externalEvidence: t.externalEvidence } : {}),
         ...(t.resumable === false ? { resumable: false } : {}),
         summary: summaries[i],
       })),

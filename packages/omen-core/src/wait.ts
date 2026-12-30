@@ -68,7 +68,8 @@ export function queryBatch(db: Store, a: BatchWait, force = false) {
         json_extract(t.data,'$.ref') AS ref,substr(json_extract(t.data,'$.reason'),1,256) AS reason,
         json_extract(t.data,'$.stopReason') AS stopReason,
         json_extract(t.data,'$.recoveryHint') AS recoveryHint,
-        json_extract(t.data,'$.externalEvidence') AS externalEvidence,
+        CASE WHEN json_extract(t.data,'$.possiblyExternal')
+          THEN json_extract(t.data,'$.externalEvidence') END AS externalEvidence,
         json_extract(t.data,'$.summary') AS summary
       FROM hits h JOIN tasks t ON t.id=h.task JOIN events e ON e.seq=h.seq
       JOIN runs r ON r.id=h.run ORDER BY h.seq`,
