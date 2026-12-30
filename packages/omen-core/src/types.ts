@@ -659,6 +659,11 @@ export type ContextEvidence = {
   gitDiffSha256?: string
   gitDiffSource?: string
   frozenWriterDigest?: string
+  expectedFiles?: number
+  sentFiles?: number
+  unchangedFiles?: number
+  bundleBytes?: number
+  inlinedFiles?: number
   inlineEncodedBytes?: number
   uploadedFiles?: number
   filesDelivered?: number

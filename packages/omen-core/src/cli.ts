@@ -427,7 +427,7 @@ async function main() {
     if (arg === 'import') return print(await finalizeImport(scope, identity, provider))
     check(
       identity.engine !== 'gemini',
-      'Gemini Web auth requires interactive host Chromium CDP; run `gemini-run-mcp auth login` (or `gemini-run-mcp auth refresh`) on the host, then run `omen auth import gemini`.',
+      'Gemini Web uses local browser cookies. Run `gemini-run-mcp auth login` (or `gemini-run-mcp auth refresh`) on the host, then run `omen auth import gemini`.',
     )
     const argv =
       identity.engine === 'opencode'

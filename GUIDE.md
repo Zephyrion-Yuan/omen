@@ -29,7 +29,7 @@
 - Node.js `22.13+`（22.x）或 `23.5+` / `24.x` / `25.x` / `26.x`（Node 路径取自 `process.execPath`）
 - 必需系统命令：`bwrap`、`flock`、`git`、`diff`、`systemd-run`
 - 底层引擎按需安装：`codex`、`opencode`、`agy`、`gemini-run-mcp`
-- **Gemini Web（`gemini-run-mcp`）额外要求**：需要支持 `http.setGlobalProxyFromEnv` 的 **Node.js `>= 24.14.0` 或 `>= 25.4.0`**，可通过环境变量 `OMEN_GEMINI_NODE` 指定该 Node 二进制路径，或将其安装在 `PATH` 中；既有的 `codex` / `opencode` / `agy` 三大引擎与 Omen 主进程继续在 Node 22 上正常运行，无需强升全局默认 Node。
+- **Gemini Web** 的 Node 可通过 `OMEN_GEMINI_NODE` 指定或从 `PATH` 选择。新版 `gemini-run-mcp` 检查代理 API 是否存在，要求满足包的 `engines.node`（当前为 `>=24.14.0`）并支持 `NODE_USE_ENV_PROXY=1`，包括 Node 25.0–25.4。直接调用 `http.setGlobalProxyFromEnv` 的旧版仍需该 API。Omen 主进程与其他引擎可继续使用 Node 22。
 
 ```bash
 # 推荐：直接通过 npm 全局安装
@@ -80,7 +80,7 @@ Omen 3.1 原生支持 macOS（Apple Silicon & Intel），使用 macOS 内置 **A
 系统要求：
 - macOS（自带 `/usr/bin/sandbox-exec`、`/usr/bin/python3`、`/usr/sbin/lsof`、`/usr/bin/vm_stat`、`launchctl`）
 - Node.js `22.13+`（22.x）或 `23.5+` / `24.x` / `25.x` / `26.x`（例如 Homebrew `brew install node`）
-- 底层引擎按需安装：`codex`、`opencode`、`agy`、`gemini-run-mcp`（启用 `gemini-run-mcp` 时需在 `OMEN_GEMINI_NODE` 或 `PATH` 中提供 Node.js `>= 24.14.0` 或 `>= 25.4.0`；其余三引擎继续兼容 Node 22）
+- 底层引擎按需安装：`codex`、`opencode`、`agy`、`gemini-run-mcp`（Gemini 的 Node 版本及代理要求同 1.1 节）
 
 ```bash
 # 推荐：直接通过 npm 全局安装
@@ -808,9 +808,11 @@ omen auto off
 
 云端只读引擎（如 Gemini Web / `gemini-run-mcp`）无法直接读取本地磁盘文件。`omen_run` 与自定义 DAG 中的 `nodes[i]` 均支持显式传入 `context` 对象，由 Omen 在宿主机侧完成路径安全校验与内容打包后投递给模型：
 
-- `files`：相对仓库根目录的常规文件路径数组（最多 64 个文件、合计 32 MiB；拒绝绝对路径、`..` 目录穿越及指向仓库外的符号链接）。
-- `gitDiff`：支持 `"working"`、`"staged"`，或对象 `{"mode": "working" | "staged" | "ref", "ref": "<git-ref>"}`（上限 16 MiB，强制 `--no-ext-diff --no-textconv`）。
+- `files`：相对仓库根目录的常规文件路径数组（按字面路径处理，最多 64 个文件；拒绝绝对路径、`..` 目录穿越及指向仓库外的符号链接）。
+- `gitDiff`：支持 `"working"`、`"staged"`，或对象 `{"mode": "working" | "staged" | "ref", "ref": "<git-ref>"}`（本地上限 16 MiB，强制 `--no-ext-diff --no-textconv`）。
 - `includeWriterDiff`：设为 `true` 时，自动附加上游冻结写手快照的差异摘要，供写手完成后的独立审计节点使用。
+
+Omen 本地收集的文件与 diff 合计上限为 32 MiB。`gemini-run-mcp` 另按加入清单、行号等格式后的文本大小检查 `maxBundleBytes`，默认上限为 2.5 MiB（2,621,440 字节）。超限时任务在上传前即失败，请缩小范围或分批审查。
 
 **防虚假审查（Anti-Fake-Review）硬约束**：
 - 当 `strict_auditor`、`sanitized_auditor` 或依赖写手产出的后续审查节点调度到 `gemini` 时，**必须**提供非空的 `context.files`、`context.gitDiff` 或 `context.includeWriterDiff`，否则准入直接报错 `GEMINI_CONTEXT_REQUIRED`；

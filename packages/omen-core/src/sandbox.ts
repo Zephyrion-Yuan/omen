@@ -135,12 +135,16 @@ export function nodeSupportsGlobalProxy(nodeBin: string): boolean {
   return ok
 }
 
+function readGeminiPackage(pkgDir: string) {
+  const pkgPath = join(pkgDir, 'package.json')
+  const st = lstatSync(pkgPath, { throwIfNoEntry: false })
+  if (!st?.isFile() || st.size > 262144) return
+  return JSON.parse(readFileSync(pkgPath, 'utf8'))
+}
+
 function packageJsonDeclaresEntry(pkgDir: string, entryPath: string): boolean {
   try {
-    const pkgPath = join(pkgDir, 'package.json')
-    const st = lstatSync(pkgPath, { throwIfNoEntry: false })
-    if (!st || !st.isFile() || st.isSymbolicLink() || st.size > 262144) return false
-    const parsed = JSON.parse(readFileSync(pkgPath, 'utf8'))
+    const parsed = readGeminiPackage(pkgDir)
     if (!parsed || typeof parsed !== 'object') return false
     let resolvedEntry = entryPath
     try {
@@ -209,7 +213,8 @@ export function findGeminiPackageRoot(entryPath: string): {
   return { packageDir, entryRel }
 }
 
-export function packageRequiresGlobalProxy(entryPath: string): boolean {
+function geminiProxyMode(entryPath: string): 'global' | 'env' | 'none' {
+  let guarded = false
   try {
     let resolvedEntry = entryPath
     try {
@@ -230,16 +235,55 @@ export function packageRequiresGlobalProxy(entryPath: string): boolean {
     for (const transportPath of candidates) {
       const st = lstatSync(transportPath, { throwIfNoEntry: false })
       if (!st || !st.isFile()) continue
-      if (readFileSync(transportPath, 'utf8').includes('setGlobalProxyFromEnv')) return true
+      const src = readFileSync(transportPath, 'utf8')
+      if (!src.includes('setGlobalProxyFromEnv')) continue
+      // Only exempt the guarded call. Any additional unguarded use still needs the API.
+      const guard = /if\s*\(\s*(?:raw\s*&&\s*)?typeof\s+http\.setGlobalProxyFromEnv\s*===\s*['"]function['"]\s*\)\s*\{[^{}]*?http\.setGlobalProxyFromEnv\s*\(/
+      if (src.replace(guard, '').includes('setGlobalProxyFromEnv')) return 'global'
+      guarded = true
     }
-    return false
+    return guarded ? 'env' : 'none'
   } catch {
-    return false
+    return 'global'
+  }
+}
+
+export function packageRequiresGlobalProxy(entryPath: string): boolean {
+  return geminiProxyMode(entryPath) === 'global'
+}
+
+function geminiNodeRequirement(entryPath: string, mode: ReturnType<typeof geminiProxyMode>) {
+  if (mode === 'none') return
+  if (mode === 'global') return { description: 'http.setGlobalProxyFromEnv', supports: nodeSupportsGlobalProxy }
+
+  const { packageDir } = findGeminiPackageRoot(realpathSync(entryPath))
+  const range = readGeminiPackage(packageDir)?.engines?.node
+  const min = typeof range === 'string' && /^>=\s*(\d+)\.(\d+)\.(\d+)$/.exec(range.trim())
+  check(min, 'Unsupported gemini-run-mcp engines.node requirement: ' + range)
+  const probe = `
+    if (!process.allowedNodeEnvironmentFlags.has('--use-env-proxy')) process.exit(1)
+    const version = process.versions.node.split('.').map(Number)
+    const min = ${JSON.stringify(min.slice(1).map(Number))}
+    if (!/^\\d+\\.\\d+\\.\\d+$/.test(process.versions.node)) process.exit(1)
+    for (let i = 0; i < 3; i++) {
+      if (version[i] !== min[i]) process.exit(version[i] > min[i] ? 0 : 1)
+    }
+  `
+  return {
+    description: 'Node.js ' + range + ' with NODE_USE_ENV_PROXY=1 support',
+    supports(node: string) {
+      const result = spawnSync(node, ['-e', probe], { stdio: 'ignore', timeout: 5000 })
+      return !result.error && result.status === 0
+    },
   }
 }
 
 export function resolveGeminiNode(entryPath: string): string {
-  const requiresGlobalProxy = packageRequiresGlobalProxy(entryPath)
+  return selectGeminiNode(entryPath, geminiProxyMode(entryPath))
+}
+
+function selectGeminiNode(entryPath: string, mode: ReturnType<typeof geminiProxyMode>): string {
+  const requirement = geminiNodeRequirement(entryPath, mode)
   const envNode = process.env.OMEN_GEMINI_NODE?.trim()
   if (envNode) {
     let cand: string
@@ -257,15 +301,12 @@ export function resolveGeminiNode(entryPath: string): string {
     } catch {
       throw Error('OMEN_GEMINI_NODE is not executable: ' + envNode)
     }
-    if (requiresGlobalProxy && !nodeSupportsGlobalProxy(cand)) {
-      throw Error(
-        'OMEN_GEMINI_NODE does not support http.setGlobalProxyFromEnv (requires Node >=24.14.0 or >=25.4.0): ' +
-          envNode,
-      )
+    if (requirement && !requirement.supports(cand)) {
+      throw Error('OMEN_GEMINI_NODE requires ' + requirement.description + ': ' + envNode)
     }
     return cand
   }
-  if (!requiresGlobalProxy) return realpathSync(process.execPath)
+  if (!requirement) return realpathSync(process.execPath)
   const rawCandidates: string[] = [process.execPath]
   for (const dirEntry of process.env.PATH?.split(':') ?? []) {
     if (dirEntry.startsWith('/')) rawCandidates.push(join(dirEntry, 'node'))
@@ -283,10 +324,10 @@ export function resolveGeminiNode(entryPath: string): string {
     }
     if (seen.has(cand)) continue
     seen.add(cand)
-    if (nodeSupportsGlobalProxy(cand)) return cand
+    if (requirement.supports(cand)) return cand
   }
   throw Error(
-    'Gemini engine requires Node.js with http.setGlobalProxyFromEnv (Node >=24.14.0 or >=25.4.0); set OMEN_GEMINI_NODE or install Node 24.14+ on PATH',
+    'Gemini engine requires ' + requirement.description + '. Set OMEN_GEMINI_NODE or install a compatible Node on PATH',
   )
 }
 
@@ -295,21 +336,23 @@ export function inspectGeminiRuntime(): {
   binary?: string
   node?: string
   requiresGlobalProxy?: boolean
+  requiresEnvProxy?: boolean
   reason?: string
 } {
   let entryPath: string | undefined
-  let requiresGlobalProxy: boolean | undefined
+  let requirements = {}
   try {
     entryPath = binary('gemini')
     findGeminiPackageRoot(entryPath)
-    requiresGlobalProxy = packageRequiresGlobalProxy(entryPath)
-    const node = resolveGeminiNode(entryPath)
-    return { available: true, binary: entryPath, node, requiresGlobalProxy }
+    const mode = geminiProxyMode(entryPath)
+    requirements = { requiresGlobalProxy: mode === 'global', requiresEnvProxy: mode === 'env' }
+    const node = selectGeminiNode(entryPath, mode)
+    return { available: true, binary: entryPath, node, ...requirements }
   } catch (e) {
     return {
       available: false,
       ...(entryPath ? { binary: entryPath } : {}),
-      ...(requiresGlobalProxy !== undefined ? { requiresGlobalProxy } : {}),
+      ...requirements,
       reason: err(e),
     }
   }

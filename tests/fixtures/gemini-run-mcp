@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Test-only executable mock matching real WncFht/gemini-run-mcp v1.1.0 MCP stdio & CLI wire protocol.
+// Test-only executable mock of WncFht/gemini-run-mcp@a2b7dd1 MCP stdio & CLI.
 // No provider connection or real credentials.
 'use strict'
 
@@ -27,7 +27,11 @@ function loadConfig() {
     maxConcurrent: 3,
     dataDir: defaultDataDir(),
     maxInlineOutputChars: 12000,
-    defaultWaitMs: 30000,
+    defaultWaitMs: 120000,
+    maxWaitMs: 150000,
+    maxTimeoutMs: 7200000,
+    maxInlineBytes: 49152,
+    maxBundleBytes: 2621440,
   }
   const raw = process.env.GEMINI_MCP_CONFIG
   if (!raw || !raw.trim()) return fallback
@@ -39,6 +43,10 @@ function loadConfig() {
         ? JSON.parse(fs.readFileSync(trimmed, 'utf8'))
         : {}
     return {
+      maxWaitMs: parsed.maxWaitMs ?? fallback.maxWaitMs,
+      maxTimeoutMs: parsed.maxTimeoutMs ?? fallback.maxTimeoutMs,
+      maxInlineBytes: parsed.maxInlineBytes ?? fallback.maxInlineBytes,
+      maxBundleBytes: parsed.maxBundleBytes ?? fallback.maxBundleBytes,
       maxConcurrent:
         typeof parsed.maxConcurrent === 'number' && parsed.maxConcurrent > 0
           ? Math.floor(parsed.maxConcurrent)
@@ -112,8 +120,17 @@ function egressOk() {
   )
 }
 
+// As in server.mjs, Node can misidentify socket-backed stdio in a sandbox.
+function stdio(fd, stream) {
+  const { Socket } = loadBuiltin('node:net')
+  if (stream instanceof Socket || !fs.fstatSync(fd).isSocket()) return stream
+  const { Pipe, constants } = process.binding('pipe_wrap')
+  const handle = new Pipe(constants.SOCKET)
+  return handle.open(fd) === 0 ? new Socket({ handle, readable: fd === 0, writable: fd === 1 }) : stream
+}
+const output = stdio(1, process.stdout)
 function send(frame) {
-  process.stdout.write(JSON.stringify(frame) + '\n')
+  output.write(JSON.stringify(frame) + '\n')
 }
 function sendResult(id, result) {
   if (id === undefined) return
@@ -182,6 +199,7 @@ function loadExistingSessions() {
         const st = JSON.parse(fs.readFileSync(path.join(dir, name), 'utf8'))
         if (st?.sessionId && st?.conversationId) {
           cloudToLocal.set(st.conversationId, st.sessionId)
+          latestBySession.set(st.sessionId, st)
         }
       } catch {}
     }
@@ -200,6 +218,8 @@ function persistSession(run) {
         requestId: run.requestId,
         responseId: run.responseId,
         status: run.status,
+        cloudStopped: run.cloudStopped,
+        syncedFiles: run.syncedFiles,
         phase: run.phase,
         webUrl: run.webUrl,
         outputPath: run.outputPath,
@@ -239,6 +259,7 @@ function projectItem(run, includeOutput) {
       : {}),
     ...(run.error ? { error: run.error } : {}),
     ...(run.errorCode ? { errorCode: run.errorCode } : {}),
+    ...(typeof run.cloudStopped === 'boolean' ? { cloudStopped: run.cloudStopped } : {}),
   }
   if (includeOutput && run.finishedAt) {
     item.output = run.inlineOutput ?? ''
@@ -318,6 +339,18 @@ function completeRun(run) {
     inlineOutput = ''
     errorCode = 'RESOURCE_EXHAUSTED'
     error = 'Upstream request rejected'
+  } else if (prompt.includes('[WAIT_TIMEOUT]') || prompt.includes('[WAIT_CANCELLED]')) {
+    status = prompt.includes('[WAIT_TIMEOUT]') ? 'timeout' : 'cancelled'
+    run.cloudStopped = !prompt.includes('[CANCEL_UNCONFIRMED]')
+    errorCode = status === 'timeout' ? 'timeout' : ''
+    error = status === 'timeout' ? 'Timed out.' : 'Stopped on Gemini cloud.'
+    fullText = inlineOutput = ''
+  } else if (/\[RPC:\d+\]/.test(prompt)) {
+    status = 'failed'
+    errorCode = prompt.match(/\[RPC:(\d+)\]/)[1]
+    error = 'Gemini RPC error (' + errorCode + ').'
+    run.cloudStopped = false
+    fullText = inlineOutput = ''
   } else if (prompt.includes('[STALE]')) {
     status = 'stale'
     fullText = ''
@@ -354,6 +387,8 @@ function completeRun(run) {
     truncated = true
   } else if (prompt.includes('[ECHO_ARGS]')) {
     fullText = JSON.stringify({
+      prompt,
+      gitEnv: Object.keys(process.env).filter((key) => key.startsWith('GIT_')),
       model: args.model,
       reasoningEffort: args.reasoningEffort,
       cwd: args.cwd,
@@ -387,13 +422,123 @@ function completeRun(run) {
   wake()
 }
 
+const object = (properties, required = []) => ({ type: 'object', properties, required, additionalProperties: false })
+const string = (minLength = 0, maxLength) => ({ type: 'string', minLength, maxLength })
+const integer = (minimum, maximum) => ({ type: 'integer', minimum, maximum })
+const array = (items, minItems = 0, uniqueItems = true) => ({ type: 'array', items, minItems, uniqueItems })
+const sid = { ...string(), pattern: '^g_[0-9a-f]{16}$' }
+const target = object({ sessionId: sid, runId: { ...string(), pattern: '^run_[0-9a-f]{16}$' } }, ['sessionId', 'runId'])
+const waitMs = integer(0, config.maxWaitMs)
+const ref = string(1, 200)
 const TOOLS = [
-  { name: 'gemini_run', description: 'Start or resume an async Gemini Web turn', inputSchema: { type: 'object', properties: { prompt: { type: 'string' } }, required: ['prompt'] } },
-  { name: 'gemini_wait', description: 'Snapshot or wait for runs', inputSchema: { type: 'object', properties: { targets: { type: 'array' }, sessionIds: { type: 'array' }, mode: { type: 'string' }, waitMs: { type: 'integer' }, includeOutput: { type: 'boolean' } } } },
-  { name: 'gemini_cancel', description: 'Stop active runs', inputSchema: { type: 'object', properties: { sessionIds: { type: 'array' } }, required: ['sessionIds'] } },
+  { name: 'gemini_run', inputSchema: object({
+    prompt: string(1), cwd: string(), files: array(string(1, 1024), 0, false),
+    gitDiff: { oneOf: [ref, object({ mode: { ...string(), enum: ['working', 'staged', 'ref'] }, ref }, ['mode'])] },
+    model: string(1, 80), reasoningEffort: { ...string(), enum: ['low', 'medium', 'high', 'auto'] },
+    sessionId: { ...string(), pattern: '^(g_[0-9a-f]{16}|c_[A-Za-z0-9_-]{6,128})$' },
+    label: string(0, 80), waitMs, timeoutMs: integer(1, config.maxTimeoutMs),
+  }, ['prompt']) },
+  { name: 'gemini_wait', inputSchema: {
+    ...object({ targets: array(target, 1), sessionIds: array(sid), mode: { ...string(), enum: ['any', 'all'] },
+      waitMs, includeOutput: { type: 'boolean' }, recent: integer(0, 20) }),
+    not: { anyOf: [{ required: ['targets', 'sessionIds'] }, { required: ['targets', 'recent'] }] },
+  } },
+  { name: 'gemini_cancel', inputSchema: object({ sessionIds: array(sid, 1) }, ['sessionIds']) },
 ]
 
+function valid(value, schema) {
+  if (schema.oneOf) return schema.oneOf.some((s) => valid(value, s))
+  if (schema.type === 'object') {
+    return value && typeof value === 'object' && !Array.isArray(value) &&
+      schema.required.every((k) => Object.hasOwn(value, k)) &&
+      !schema.not?.anyOf.some((s) => s.required.every((k) => Object.hasOwn(value, k))) &&
+      Object.keys(value).every((k) => Object.hasOwn(schema.properties, k) && valid(value[k], schema.properties[k]))
+  }
+  if (schema.type === 'array') {
+    return Array.isArray(value) && value.length >= schema.minItems && value.every((v) => valid(v, schema.items)) &&
+      (!schema.uniqueItems || new Set(value.map((v) => typeof v === 'string' ? v : v.sessionId + ':' + v.runId)).size === value.length)
+  }
+  if (schema.type === 'integer') return Number.isSafeInteger(value) && value >= schema.minimum && value <= schema.maximum
+  if (schema.type === 'boolean') return typeof value === 'boolean'
+  return typeof value === 'string' && value.length >= schema.minLength && value.length <= (schema.maxLength ?? Infinity) &&
+    (!schema.enum || schema.enum.includes(value)) && (!schema.pattern || new RegExp(schema.pattern).test(value))
+}
+
 const pendingDelayedRuns = new Map()
+
+// Model the text manifest, line numbers and resume hashes for Omen's sealed inputs.
+function prepareContext(args, previous) {
+  if (args.cwd !== undefined && !path.isAbsolute(args.cwd)) throw Error('cwd must be an absolute path.')
+  const cwd = fs.realpathSync(args.cwd ?? process.cwd())
+  if (!fs.statSync(cwd).isDirectory()) throw Error('cwd must be an existing directory.')
+  const ref = typeof args.gitDiff === 'string' ? args.gitDiff : args.gitDiff?.mode === 'ref' ? args.gitDiff.ref ?? '' : null
+  if (ref !== null && (!ref.trim() || ref.trim().startsWith('-'))) throw Error('Invalid gitDiff ref')
+  const files = new Set()
+  for (const raw of args.files ?? []) {
+    const name = raw.trim()
+    if (!name) continue
+    if (name.startsWith('!')) {
+      const pattern = name.slice(1).trim()
+      for (const f of files) if (path.matchesGlob(f, pattern) || f.startsWith(pattern + '/')) files.delete(f)
+    } else if (/[*?[\]{}]/.test(name)) {
+      if (path.isAbsolute(name) || name.split('/').includes('..')) throw Error('File pattern escapes cwd boundary')
+      for (const f of fs.globSync(name, { cwd })) if (fs.statSync(path.join(cwd, f)).isFile()) files.add(f)
+    } else files.add(name)
+  }
+  if (args.prompt.includes('[ZERO_RUN_CONTEXT]')) files.clear()
+  if (args.prompt.includes('[DROP_LAST_FILE]')) files.delete([...files].at(-1))
+  const syncedFiles = new Map(Object.entries(previous?.syncedFiles ?? {}))
+  const sent = [], unchanged = []
+  for (const name of files) {
+    const file = fs.realpathSync(path.resolve(cwd, name))
+    if (!file.startsWith(cwd + path.sep)) throw Error('File escapes cwd boundary: ' + name)
+    const buf = fs.readFileSync(file)
+    const hash = crypto.createHash('sha256').update(buf).digest('hex').slice(0, 16)
+    if (syncedFiles.get(name) === hash) {
+      unchanged.push(name)
+      continue
+    }
+    syncedFiles.set(name, hash)
+    const lines = buf.toString().split(/\r?\n/)
+    if (!lines.at(-1)) lines.pop()
+    sent.push({ name, bytes: buf.length, lines })
+  }
+  const manifest = ['=== CONTEXT MANIFEST ===']
+  if (sent.length) manifest.push('Sent files (' + sent.length + '):')
+  const sections = []
+  for (const { name, bytes, lines } of sent) {
+    manifest.push('- ' + name + ' (' + lines.length + ' lines, ' + bytes + ' bytes)')
+    const numbered = lines.map((line, i) => (i + 1) + '| ' + line).join('\n')
+    sections.push('=== FILE: ' + name + ' (' + lines.length + ' lines) ===\n' + numbered + '\n')
+  }
+  if (unchanged.length) {
+    const more = unchanged.length > 20 ? ', ... (+' + (unchanged.length - 20) + ' more)' : ''
+    manifest.push('Unchanged since earlier turn in this session (' + unchanged.length + ' files skipped): ' +
+      unchanged.slice(0, 20).join(', ') + more)
+  }
+  if (files.size) sections.unshift(manifest.join('\n') + '\n')
+  const text = sections.join('\n')
+  const bundleBytes = Buffer.byteLength(text)
+  if (config.maxBundleBytes > 0 && bundleBytes > config.maxBundleBytes) {
+    const mb = (n) => (n / 1048576).toFixed(2) + ' MB'
+    const largest = sent.sort((a, b) => b.bytes - a.bytes).slice(0, 5)
+    throw Error('Context bundle is ' + mb(bundleBytes) + ' (exceeds maxBundleBytes ' + mb(config.maxBundleBytes) +
+      '; Gemini Web truncates >3.3 MB).\nLargest files:\n' +
+      largest.map((f) => '  - ' + f.name + ': ' + (f.bytes / 1024).toFixed(1) + ' KB').join('\n') +
+      '\nExclude bulky paths with !pattern or split across parallel gemini_run calls.')
+  }
+  const encoded = encodeURIComponent(text).length
+  const inline = encoded > 0 && encoded <= config.maxInlineBytes
+  return {
+    syncedFiles: Object.fromEntries(syncedFiles),
+    stats: {
+      mode: !text ? 'none' : inline ? 'inline' : 'bundle',
+      sentFiles: sent.length, unchangedFiles: unchanged.length, bundleBytes,
+      inlinedFiles: inline ? sent.length : 0, inlineEncodedBytes: inline ? encoded : 0,
+      uploadedFiles: text && !inline ? 1 : 0,
+    },
+  }
+}
 
 function handleGeminiRun(id, args) {
   const prompt = typeof args.prompt === 'string' ? args.prompt : ''
@@ -442,6 +587,17 @@ function handleGeminiRunNow(id, args) {
     return toolReply(id, { ok: false, code: 'session-busy', error: 'Session is already running.', sessionId })
   }
 
+  const previous = latestBySession.get(sessionId)
+  if (previous?.cloudStopped === false) {
+    return toolReply(id, { ok: false, code: 'pending-cloud-stop', sessionId, activeRunId: previous.runId,
+      error: 'Previous turn could not be confirmed stopped on Gemini cloud; retry or call gemini_cancel before reusing this session.' })
+  }
+  let context
+  try {
+    context = prepareContext(args, previous)
+  } catch (e) {
+    return toolReply(id, { ok: false, code: 'tool-error', error: e.message })
+  }
   const runId = `run_${randHex16()}`
   const model = typeof args.model === 'string' && args.model ? args.model : 'neon'
   const effort = typeof args.reasoningEffort === 'string' && args.reasoningEffort ? args.reasoningEffort : 'high'
@@ -450,6 +606,7 @@ function handleGeminiRunNow(id, args) {
   const delayMs = slowMatch ? Number(slowMatch[1]) : 10
 
   const run = {
+    syncedFiles: context.syncedFiles,
     sessionId,
     runId,
     conversationId,
@@ -476,7 +633,6 @@ function handleGeminiRunNow(id, args) {
   run.timer = setTimeout(() => completeRun(run), delayMs)
 
   const lateCid = prompt.includes('[LATE_CID]')
-  const files = Array.isArray(args.files) && !prompt.includes('[ZERO_RUN_CONTEXT]') ? args.files : []
   return toolReply(id, {
     ok: true,
     status: 'running',
@@ -488,11 +644,7 @@ function handleGeminiRunNow(id, args) {
       modeCategory: inferModeCategory(model),
       reasoningEffort: effort,
       timeoutMs: args.timeoutMs || 600000,
-      context: prompt.includes('[NO_CONTEXT_TELEMETRY]') ? undefined : {
-        inlineEncodedBytes: files.reduce((sum, file) => sum + fs.statSync(path.join(args.cwd, file)).size, 0),
-        inlinedFiles: files.length,
-        uploadedFiles: 0,
-      },
+      context: prompt.includes('[NO_CONTEXT_TELEMETRY]') ? undefined : context.stats,
     },
     slots: slotSummary(),
   })
@@ -558,6 +710,10 @@ function handleGeminiCancel(id, args) {
   const items = sids.map((sid) => {
     const run = latestBySession.get(sid)
     if (!run) return { sessionId: sid, status: 'not-found' }
+    if (run.status === 'running' && run.prompt?.includes('[COMPLETE_ON_CANCEL]')) {
+      clearTimeout(run.timer)
+      completeRun(run)
+    }
     if (run.status !== 'running') {
       return { sessionId: sid, runId: run.runId, status: 'already-terminal', webUrl: run.webUrl }
     }
@@ -566,7 +722,8 @@ function handleGeminiCancel(id, args) {
       run.timer = undefined
     }
     releaseLane(run)
-    const cloudStopped = !run.prompt.includes('[CANCEL_UNCONFIRMED]')
+    const cloudStopped = !run.prompt?.includes('[CANCEL_UNCONFIRMED]')
+    run.cloudStopped = cloudStopped
     run.status = 'cancelled'
     run.phase = 'cancelled'
     run.error = 'Cancelled by user.'
@@ -584,7 +741,7 @@ function handleGeminiCancel(id, args) {
   return toolReply(id, { ok: true, slots: slotSummary(), items })
 }
 
-const rl = createInterface({ input: process.stdin, crlfDelay: Infinity })
+const rl = createInterface({ input: stdio(0, process.stdin), crlfDelay: Infinity })
 rl.on('line', (line) => {
   if (!line || !line.trim()) return
   let msg
@@ -616,7 +773,11 @@ rl.on('line', (line) => {
   if (method === 'tools/list') return sendResult(id, { tools: TOOLS })
   if (method === 'tools/call') {
     const name = params && params.name
-    const args = (params && params.arguments) || {}
+    const args = params?.arguments === undefined ? {} : params.arguments
+    const tool = TOOLS.find((t) => t.name === name)
+    if (tool && !valid(args, tool.inputSchema)) {
+      return toolReply(id, { ok: false, code: 'tool-error', error: name + ': invalid arguments' })
+    }
     if (name === 'gemini_run') return handleGeminiRun(id, args)
     if (name === 'gemini_wait') return handleGeminiWait(id, args)
     if (name === 'gemini_cancel') return handleGeminiCancel(id, args)

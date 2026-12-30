@@ -42,7 +42,9 @@ Reproduce from source with `npm ci --ignore-scripts`, `npm run build` and `node 
 
 ## First review
 
-Install Node.js 22.13+ on 22.x or 23.5+, Git and a supported engine CLI (Gemini Web via `gemini-run-mcp` additionally requires Node.js >=24.14.0 or >=25.4.0 via `OMEN_GEMINI_NODE` or `PATH`; existing engines continue working on Node 22). Linux uses bubblewrap and systemd by default. macOS uses Seatbelt and launchd. Download the tarball and checksum from [Releases](https://github.com/Zephyrion-Yuan/omen/releases/tag/v3.1.0).
+Install Node.js 22.13+ on 22.x or 23.5+, Git and a supported engine CLI. Linux uses bubblewrap and systemd by default. macOS uses Seatbelt and launchd. For Gemini Web, select Node via `OMEN_GEMINI_NODE` or `PATH`. Current `gemini-run-mcp` builds check for the proxy API and require Node >=24.14.0 with `NODE_USE_ENV_PROXY=1` support, including Node 25.0–25.4. Older builds that call `http.setGlobalProxyFromEnv` unconditionally still require that API.
+
+Download the tarball and checksum from [Releases](https://github.com/Zephyrion-Yuan/omen/releases/tag/v3.1.0).
 
 ```bash
 shasum -a 256 -c SHA256SUMS.txt

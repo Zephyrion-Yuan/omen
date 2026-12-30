@@ -334,8 +334,12 @@ export function classifyGeminiError(obj: any): Pick<Outcome, 'fault' | 'reason' 
     .filter((v) => v !== undefined && v !== null && String(v) !== '')
     .join(' ')
 
+  // Other numeric Gemini RPC codes (e.g. 1061) are not HTTP statuses.
+  const rpcCode = typeof obj?.errorCode === 'number' ? String(obj.errorCode) : obj?.errorCode
   if (
     status === 429 ||
+    rpcCode === '429' ||
+    /\bGemini RPC error \(429\)/.test(message) ||
     /\bHTTP\s*429\b|\bRESOURCE_EXHAUSTED\b|rate[\s_-]?limit/i.test(combined)
   ) {
     return { fault: 'limit', reason, ...(delay ? { delay } : {}) }
@@ -344,6 +348,8 @@ export function classifyGeminiError(obj: any): Pick<Outcome, 'fault' | 'reason' 
     status === 502 ||
     status === 503 ||
     status === 504 ||
+    ['502', '503', '504'].includes(rpcCode) ||
+    /\bGemini RPC error \(50[234]\)/.test(message) ||
     /\bHTTP\s*(?:502|503|504)\b|\bUNAVAILABLE\b|\bOVERLOADED\b/i.test(combined)
   ) {
     return { fault: 'overload', reason, ...(delay ? { delay } : {}) }
@@ -388,21 +394,25 @@ type Call = {
   webUrl?: string
   contextEvidence?: ContextEvidence
   cancelPromise?: Promise<void>
+  lookupTerminal?: () => Promise<void>
   cleanupAbort?: () => void
 }
 
 const bestSession = (c: Call) => c.conversationId || c.sessionId
 
 function recordContextDelivery(ev: ContextEvidence, response: Frame) {
-  const context = response.context ?? response.resolved?.context
+  const context = response.resolved?.context ?? response.context
   const delivery =
     response.contextDelivery ?? response.resolved?.contextDelivery ?? context?.contextDelivery
   // The wait item's own 'truncated' flag describes output, not input context.
   if (context?.truncated || delivery?.truncated) ev.truncated = true
   for (const stats of [response, context, delivery]) {
     if (!stats) continue
-    if (typeof stats.inlineEncodedBytes === 'number') ev.inlineEncodedBytes = stats.inlineEncodedBytes
-    if (typeof stats.uploadedFiles === 'number') ev.uploadedFiles = stats.uploadedFiles
+    for (const key of [
+      'sentFiles', 'unchangedFiles', 'bundleBytes', 'inlinedFiles', 'inlineEncodedBytes', 'uploadedFiles',
+    ] as const) {
+      if (typeof stats[key] === 'number') ev[key] = stats[key]
+    }
     const files = stats.filesDelivered ?? stats.delivered?.files
     const bytes = stats.bytesDelivered ?? stats.delivered?.bytes
     if (typeof files === 'number') ev.filesDelivered = files
@@ -505,61 +515,55 @@ export class GeminiMux {
     c.resolve(session && !outcome.session ? { ...outcome, session } : outcome)
   }
 
-  private sendCancelRpc(c: Call): Promise<void> {
+  private async callTool(name: string, args: Frame, bounded = false) {
+    const { id, promise } = this.rpcWithId('tools/call', { name, arguments: args })
+    if (!bounded) return promise
+    let timer: NodeJS.Timeout | undefined
+    try {
+      return await Promise.race([
+        promise,
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(Error(name + ' timed out')), CANCEL_TIMEOUT_MS)
+          timer.unref?.()
+        }),
+      ])
+    } finally {
+      if (timer) clearTimeout(timer)
+      this.pendingRpc.delete(id)
+    }
+  }
+
+  private async sendCancelRpc(c: Call) {
     const sid = c.sessionId
-    if (!sid || this.dead) return Promise.resolve()
-    return (async () => {
-      let timer: NodeJS.Timeout | undefined
-      try {
-        const rpcPromise = this.rpc('tools/call', {
-          name: 'gemini_cancel',
-          arguments: { sessionIds: [sid] },
-        })
-        rpcPromise.catch(() => {})
-        const resp = await Promise.race([
-          rpcPromise,
-          new Promise<never>((_, reject) => {
-            timer = setTimeout(() => reject(Error('Gemini cancel timed out')), CANCEL_TIMEOUT_MS)
-            timer.unref?.()
-          }),
-        ])
-        const payload = parseToolPayload(resp)
-        if (payload.ok !== false && Array.isArray(payload.items)) {
-          const item = payload.items.find(
-            (it: any) =>
-              it?.sessionId === sid &&
-              typeof c.runId === 'string' &&
-              c.runId.length > 0 &&
-              it?.runId === c.runId,
-          )
-          if (item?.cloudStopped === true) {
-            c.cloudStoppedConfirmed = true
-          }
-          if (typeof item?.webUrl === 'string' && item.webUrl && !c.webUrl) {
-            c.webUrl = item.webUrl
-          }
-        }
-      } catch {
-        // Leave c.cloudStoppedConfirmed = false so outcome is marked uncertain: true.
-      } finally {
-        if (timer) clearTimeout(timer)
+    if (!sid || this.dead) return
+    try {
+      const resp = await this.callTool('gemini_cancel', { sessionIds: [sid] }, true)
+      const payload = parseToolPayload(resp)
+      if (c.settled || payload.ok === false || !Array.isArray(payload.items)) return
+      const item = payload.items.find((it: Frame) => it?.sessionId === sid && it.runId === c.runId)
+      if (c.runId && item?.cloudStopped === true) c.cloudStoppedConfirmed = true
+      if (typeof item?.webUrl === 'string' && item.webUrl && !c.webUrl) c.webUrl = item.webUrl
+      // A session-level signal warrants a snapshot. Only an exact pair can supply the answer.
+      if (payload.items.some((it: Frame) => it?.sessionId === sid && it.status === 'already-terminal')) {
+        await c.lookupTerminal?.()
       }
-    })()
+    } catch {
+      // A failed cancellation or snapshot cannot confirm a cloud stop.
+    }
   }
 
   private requestCancel(
     c: Call,
     reason = 'Gemini turn cancelled',
     fault: Outcome['fault'] = 'task',
-    forceUncertain = false,
   ): Promise<void> {
     if (c.cancelPromise) return c.cancelPromise
     c.cancelPromise = (async () => {
       await this.sendCancelRpc(c)
       this.settle(c, {
         answer: '',
-        fault,
-        uncertain: forceUncertain ? true : !c.cloudStoppedConfirmed,
+        fault: c.cloudStoppedConfirmed ? 'task' : fault,
+        uncertain: !c.cloudStoppedConfirmed,
         reason,
         ...(c.webUrl ? { webUrl: c.webUrl } : {}),
         ...(bestSession(c) ? { session: bestSession(c) } : {}),
@@ -741,7 +745,7 @@ export class GeminiMux {
             Math.max(1000, Number.isFinite(j.timeout) ? j.timeout : 60000),
           )
           const runArgs: Record<string, any> = {
-            prompt: j.goal,
+            prompt: (prepared.extraPromptPrefix ?? '') + j.goal,
             cwd: useBundle ? prepared.bundleDir : this.cwd,
             model: j.endpoint.model,
             ...(j.endpoint.effort ? { reasoningEffort: j.endpoint.effort } : {}),
@@ -818,6 +822,21 @@ export class GeminiMux {
             const hasAnyAcceptedCoords = Boolean(
               payload.sessionId || payload.runId || payload.conversationId || payload.status,
             )
+            // Both checks precede run creation. activeRunId identifies the previous turn.
+            const overBudget =
+              payload.code === 'tool-error' &&
+              !hasAnyAcceptedCoords &&
+              typeof payload.error === 'string' &&
+              /^Context bundle is \d+\.\d+ MB \(exceeds maxBundleBytes \d+\.\d+ MB[;)]/.test(payload.error)
+            const pendingStop = payload.code === 'pending-cloud-stop' && !hasRunEvidence
+            if (overBudget || pendingStop) {
+              this.settle(c, {
+                ...prepareFailure(payload.error || 'Previous Gemini turn still pending cloud stop'),
+                uncertain: false,
+                contextEvidence,
+              })
+              return
+            }
             if (
               payload.code === 'auth_expired' &&
               !payload._envelopeRpcError &&
@@ -942,43 +961,20 @@ export class GeminiMux {
 
           recordContextDelivery(contextEvidence, payload)
 
-          emit({
-            type: 'gemini.routed',
-            sessionId,
-            runId,
-            conversationId,
-            webUrl,
-          })
-
-          if (c.cancelled || signal?.aborted) {
-            await this.requestCancel(c)
-            return
-          }
-
-          const deadline = Date.now() + runTimeoutMs
-          while (!c.settled && !this.dead) {
-            if (c.cancelled || signal?.aborted) {
-              await this.requestCancel(c)
-              return
-            }
-            const remainingMs = deadline - Date.now()
-            if (remainingMs <= 0) {
-              await this.requestCancel(c, 'Gemini turn timed out', 'transport', true)
-              return
-            }
-
-            const waitResp = await this.rpc('tools/call', {
-              name: 'gemini_wait',
-              arguments: {
-                targets: [{ sessionId, runId }],
-                mode: 'all',
-                waitMs: Math.min(25000, Math.max(1000, remainingMs)),
-                includeOutput: true,
-              },
-            })
+          const poll = async (waitMs: number) => {
+            const snapshot = waitMs === 0
+            const waitResp = await this.callTool('gemini_wait', {
+              targets: [{ sessionId, runId }],
+              mode: 'all',
+              waitMs,
+              includeOutput: true,
+            }, snapshot)
             if (c.settled) return
 
             const waitPayload = parseToolPayload(waitResp)
+            const items = Array.isArray(waitPayload.items) ? waitPayload.items : []
+            const item = items.find((it: Frame) => it?.sessionId === sessionId && it.runId === runId)
+            if (snapshot && (waitPayload.ok === false || !TERMINAL_STATUSES.has(item?.status))) return
             if (waitPayload.ok === false) {
               if (c.cancelPromise) {
                 await c.cancelPromise
@@ -1006,9 +1002,6 @@ export class GeminiMux {
               })
               return
             }
-
-            const items = Array.isArray(waitPayload.items) ? waitPayload.items : []
-            const item = items.find((it: any) => it?.sessionId === sessionId && it?.runId === runId)
 
             if (!item) {
               if (c.cancelPromise) {
@@ -1077,13 +1070,17 @@ export class GeminiMux {
                   t.unref?.()
                 })
               }
-              continue
+              return
             }
 
-            if (c.cancelPromise) {
-              await c.cancelPromise
-              if (c.settled) return
-            }
+            // A published terminal result wins a same-tick cancel. An unconfirmed
+            // stop can still be confirmed by an outstanding exact-pair cancellation.
+            c.lookupTerminal = undefined
+            const stopped = item.cloudStopped === true || c.cloudStoppedConfirmed
+            if (
+              !snapshot && !stopped && c.cancelPromise &&
+              (item.status === 'cancelled' || item.status === 'timeout')
+            ) return c.cancelPromise
 
             const itemWebUrl = c.webUrl || item.webUrl || webUrl
             const actual = item.actual as ActualAttribution | undefined
@@ -1116,6 +1113,7 @@ export class GeminiMux {
               recordContextDelivery(contextEvidence, item)
               const outcome: Outcome = {
                 answer: fullText,
+                uncertain: false,
                 session: c.conversationId || item.conversationId || sessionId,
                 model: j.endpoint.model,
                 resumable: Boolean(c.conversationId || item.conversationId),
@@ -1131,6 +1129,7 @@ export class GeminiMux {
               this.settle(c, {
                 answer: '',
                 fault: 'input',
+                uncertain: false,
                 reason:
                   (item.blockingCard?.summary || 'Gemini requires user input') +
                   (itemWebUrl ? ' (' + itemWebUrl + ')' : ''),
@@ -1146,7 +1145,7 @@ export class GeminiMux {
               this.settle(c, {
                 answer: '',
                 fault: 'task',
-                uncertain: !c.cloudStoppedConfirmed,
+                uncertain: !stopped,
                 reason: 'Gemini turn cancelled',
                 ...(itemWebUrl ? { webUrl: itemWebUrl } : {}),
                 ...(bestSession(c) ? { session: bestSession(c) } : {}),
@@ -1156,10 +1155,11 @@ export class GeminiMux {
             }
 
             if (item.status === 'timeout' || item.status === 'stale') {
+              const confirmedTimeout = item.status === 'timeout' && stopped
               this.settle(c, {
                 answer: '',
-                fault: 'transport',
-                uncertain: true,
+                fault: confirmedTimeout ? 'task' : 'transport',
+                uncertain: !confirmedTimeout,
                 reason:
                   item.error ||
                   (item.status === 'stale' ? 'Gemini turn became stale' : 'Gemini turn timed out'),
@@ -1206,6 +1206,29 @@ export class GeminiMux {
               contextEvidence,
             })
             return
+          }
+          c.lookupTerminal = () => poll(0)
+          emit({
+            type: 'gemini.routed',
+            sessionId,
+            runId,
+            conversationId,
+            webUrl,
+          })
+
+          const deadline = Date.now() + runTimeoutMs
+          while (!c.settled && !this.dead) {
+            if (c.cancelled || signal?.aborted) {
+              await this.requestCancel(c)
+              return
+            }
+            const remainingMs = deadline - Date.now()
+            if (remainingMs <= 0) {
+              await this.requestCancel(c, 'Gemini turn timed out', 'transport')
+              return
+            }
+
+            await poll(Math.min(25000, Math.max(1000, remainingMs)))
           }
         } catch (e) {
           if (c.settled) return

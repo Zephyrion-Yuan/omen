@@ -55,6 +55,33 @@ test('isCodeReviewRole identifies strict_auditor and sanitized_auditor only', ()
   assert.equal(isCodeReviewRole(''), false)
 })
 
+test('GEM-01: seal literal paths without glob expansion or collisions with declared roots', (t) => {
+  const bundles = []
+  t.after(() => bundles.forEach(cleanupSealedBundleDir))
+  const cwd = makeTempDir(t)
+  mkdirSync(join(cwd, 'pages'))
+  const files = ['pages/[id].tsx', '!foo.ts', 'a*b', 'a?b', '{a,b}', 'a]', 'x ', 'a\\b', '.omen-literal', 'pages/id.tsx']
+  for (const file of files) writeFileSync(join(cwd, file), file)
+  const prepare = (attempt) => {
+    const bundleDir = join(cwd, attempt)
+    const result = prepareGeminiContext({ cwd, context: { files: [...files, '!foo.ts'] }, bundleDir })
+    bundles.push(bundleDir)
+    return result
+  }
+  const first = prepare('first')
+  assert.deepEqual(first.bundleFiles, prepare('second').bundleFiles)
+  assert.deepEqual(first.files, files)
+  assert.equal(first.evidence.expectedFiles, files.length)
+  assert.deepEqual(first.bundleFiles.slice(-2), files.slice(-2))
+  const map = JSON.parse(first.extraPromptPrefix.slice(first.extraPromptPrefix.indexOf('{')))
+  first.bundleFiles.forEach((name, i) => {
+    assert.doesNotMatch(name, /^!|[*?[\]{}\\]|\s$/)
+    assert.equal(map[name] ?? name, files[i])
+    assert.equal(readFileSync(join(first.bundleDir, name), 'utf8'), files[i])
+    assert.equal(first.evidence.files[i].path, files[i])
+  })
+})
+
 test('prepareGeminiContext validates files, deduplicates, and computes sha256 evidence', (t) => {
   const root = makeTempDir(t)
   mkdirSync(join(root, 'src'), { recursive: true })
@@ -303,14 +330,20 @@ test('R5-03: required Gemini context needs source bytes, including when a file i
 
   const patch = join(cwd, 'review.diff')
   writeFileSync(patch, '+export const value = 1\n')
-  const { evidence } = prepareGeminiContext({
+  const { evidence, bundleFiles, bundleDir } = prepareGeminiContext({
     cwd,
     context,
+    bundleDir: join(cwd, 'sealed'),
     role: 'strict_auditor',
     preparedDiff: { path: patch },
   })
+  cleanupSealedBundleDir(bundleDir)
+  assert.deepEqual(bundleFiles, ['empty.ts', '.omen-context.diff'])
   assert.equal(evidence.totalBytes, 0)
   assert.ok(evidence.gitDiffBytes > 0)
+  assert.equal(evidence.expectedFiles, 2)
+  assert.equal(hasVerifiedContextEvidence({ ...evidence, sentFiles: 1 }), true)
+  assert.equal(hasVerifiedContextEvidence({ ...evidence, sentFiles: 0, unchangedFiles: 2 }), true)
   assert.equal(hasVerifiedContextEvidence(evidence), true)
   assert.equal(hasVerifiedContextEvidence({ ...evidence, inlineEncodedBytes: 0 }), true)
   assert.equal(hasVerifiedContextEvidence({ ...evidence, inlineEncodedBytes: 0, uploadedFiles: 1 }), true)
@@ -319,6 +352,7 @@ test('R5-03: required Gemini context needs source bytes, including when a file i
   for (const contextEvidence of [
     empty,
     { ...evidence, truncated: true },
+    { ...evidence, sentFiles: 1, unchangedFiles: 0, inlineEncodedBytes: 100 },
     { ...evidence, inlineEncodedBytes: 0, uploadedFiles: 0 },
     { ...evidence, filesDelivered: 0, bytesDelivered: 0 },
   ]) {
@@ -382,7 +416,7 @@ test('readBoundedGeminiOutput enforces boundary, symlink, hardlink, size, and mi
   )
 })
 
-test('gemini-run-mcp fixture matches real v1.1.0 MCP wire protocol (targets/sessionIds/items)', async (t) => {
+test('gemini-run-mcp fixture reports CLI auth status', (t) => {
   const fixturePath = resolve('tests/fixtures/gemini-run-mcp')
   const dataDir = makeTempDir(t, 'omen-gemini-fixture-')
 
@@ -403,7 +437,11 @@ test('gemini-run-mcp fixture matches real v1.1.0 MCP wire protocol (targets/sess
   })
   assert.match(statusOut, /dev@example\.com/)
   assert.match(statusOut, /Status: ok/)
+})
 
+test('gemini-run-mcp fixture matches a2b7dd1 MCP wire protocol (targets/sessionIds/items)', async (t) => {
+  const fixturePath = resolve('tests/fixtures/gemini-run-mcp')
+  const dataDir = makeTempDir(t, 'omen-gemini-fixture-')
   const child = spawn(fixturePath, [], {
     env: {
       ...process.env,
@@ -453,13 +491,25 @@ test('gemini-run-mcp fixture matches real v1.1.0 MCP wire protocol (targets/sess
     ['gemini_run', 'gemini_wait', 'gemini_cancel'],
   )
 
+  for (const [name, args] of [
+    ['gemini_run', { prompt: 'x', effort: 'low' }],
+    ['gemini_run', { prompt: 'x', reasoningEffort: 'xhigh' }],
+    ['gemini_wait', { targets: [{ sessionId: 'bad' }] }],
+    ['gemini_cancel', { sessionIds: [] }],
+  ]) assert.equal((await callTool(name, args)).code, 'tool-error')
+
   const slow = await callTool('gemini_run', { prompt: '[SLOW_MS:5000] slow task', model: 'neon' })
   assert.equal(slow.ok, true)
   assert.match(slow.sessionId, /^g_[0-9a-f]{16}$/)
   assert.match(slow.runId, /^run_[0-9a-f]{16}$/)
 
-  const fast = await callTool('gemini_run', { prompt: '[TRUNCATED:1500]', model: 'neon', reasoningEffort: 'high' })
+  writeFileSync(join(dataDir, 'context.ts'), 'x'.repeat(49152))
+  const fast = await callTool('gemini_run', {
+    prompt: '[TRUNCATED:1500]', model: 'neon', reasoningEffort: 'high', cwd: dataDir, files: ['context.ts'],
+  })
   assert.equal(fast.ok, true)
+  assert.equal(fast.resolved.context.mode, 'bundle')
+  assert.equal(fast.resolved.context.uploadedFiles, 1)
 
   const overCap = await callTool('gemini_run', { prompt: 'third lane' })
   assert.equal(overCap.ok, false)
@@ -480,6 +530,10 @@ test('gemini-run-mcp fixture matches real v1.1.0 MCP wire protocol (targets/sess
   const cancelled = await callTool('gemini_cancel', { sessionIds: [slow.sessionId] })
   assert.equal(cancelled.items[0].status, 'cancelled')
   assert.equal(cancelled.items[0].cloudStopped, true)
+  const stopped = await callTool('gemini_wait', { sessionIds: [slow.sessionId], waitMs: 0 })
+  assert.equal(stopped.items[0].cloudStopped, true)
+  const late = await callTool('gemini_cancel', { sessionIds: [fast.sessionId] })
+  assert.equal(late.items[0].status, 'already-terminal')
 
   const seedRun = await callTool('gemini_run', { prompt: '[SESSION_SEED] hello' })
   const seedDone = await callTool('gemini_wait', {

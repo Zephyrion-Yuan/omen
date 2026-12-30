@@ -3338,6 +3338,28 @@ export class Store {
       fundsDelta,
     }
   }
+  // A cold resume restores an older archive that cannot report a pending cloud stop.
+  // The task phase survives lease release. Check the reported and routed IDs as well
+  // as the frozen resume binding, since cancellation may return only a local g_ ID.
+  private geminiSessionInReconcile(session: string): boolean {
+    return Boolean(
+      this.row(
+        `SELECT 1 FROM tasks t
+         JOIN dispatch_outbox o ON o.attempt_id=json_extract(t.data, '$.ref')
+         LEFT JOIN host_attempts h ON h.attempt=o.attempt_id
+         JOIN run_specs s ON s.run=t.run
+         WHERE t.phase='reconcile' AND json_extract(o.job, '$.endpoint.engine')='gemini'
+           AND ? IN (
+             json_extract(t.data, '$.session'), h.session, json_extract(o.job, '$.session'),
+             coalesce(json_extract(t.data, '$.resumeSession'), json_extract(s.spec, '$.resumeSession'),
+               (SELECT json_extract(p.data, '$.session') FROM tasks p
+                WHERE p.id=json_extract(s.spec, '$.resume')))
+           )
+         LIMIT 1`,
+        session,
+      ),
+    )
+  }
   private isEndpointOpen(
     repo: Repo,
     e: Endpoint,
@@ -3351,6 +3373,8 @@ export class Store {
       (this.row('SELECT used FROM slot_counts WHERE bucket=?', 'endpoint:' + key + ':')?.used ?? 0) +
       (simReserve?.endpointKey === key ? 1 : 0)
     if (epUsed >= e.limit) return false
+    if (e.engine === 'gemini' && resumeSession && this.geminiSessionInReconcile(resumeSession))
+      return false
     if (
       resumeSession &&
       (this.row(
@@ -6154,6 +6178,15 @@ export class Store {
         if (!route.original) {
           this.persist(t, 'blocked', 'No authorized route')
           continue
+        }
+        // Recheck inside BEGIN IMMEDIATE before changing queue state or reserving resources.
+        if (
+          (t.resumeSession || t.session) &&
+          route.allKeys.some((key) => cfg.sources[key].engine === 'gemini') &&
+          [t.resumeSession, t.session].some((sid) => sid && this.geminiSessionInReconcile(sid))
+        ) {
+          route.keys = route.keys.filter((key) => cfg.sources[key].engine !== 'gemini')
+          if (!route.keys.length) continue
         }
         if (
           route.allKeys.length > 0 &&

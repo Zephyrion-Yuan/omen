@@ -1,6 +1,6 @@
 import { test, after } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, realpathSync, rmSync, mkdirSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, realpathSync, rmSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 
@@ -8,6 +8,7 @@ const root = realpathSync(mkdtempSync(join(tmpdir(), 'omen-gemini-store-')))
 after(() => rmSync(root, { recursive: true, force: true }))
 process.env.XDG_STATE_HOME = join(root, 'state')
 process.env.XDG_CONFIG_HOME = join(root, 'cfg')
+process.env.OMEN_ARCHIVE_PATH = join(root, 'resume.json')
 
 const { Store } = await import('../dist/storage/store.js')
 const { initial, Router } = await import('../dist/registry.js')
@@ -17,7 +18,8 @@ const { config, endpoint, requests } = await import('../dist/types.js')
 const { Admission } = await import('../dist/admission.js')
 const { probeProfile, accountKey } = await import('../dist/quota.js')
 const { inspect } = await import('../dist/work.js')
-const { state, privateDir } = await import('../dist/paths.js')
+const { state, privateDir, dir } = await import('../dist/paths.js')
+const { snapshotSession, restoreSession, archivePath } = await import('../dist/sessions.js')
 const { spawn } = await import('node:child_process')
 const { resolve } = await import('node:path')
 
@@ -88,7 +90,7 @@ function makeEnv(t, overrides = {}) {
   if (overrides.mutate) overrides.mutate(c)
   const cfg = config.parse(c)
   const router = new Router(cfg)
-  const db = new Store(':memory:')
+  const db = new Store(overrides.dbPath ?? ':memory:')
   t.after(() => {
     if (db.db.isOpen) db.db.close()
   })
@@ -340,6 +342,153 @@ test('R1-01: post-acceptance Gemini polling failure enters reconcile and blocks 
   assert.equal(settled.phase, 'reconcile', 'post-acceptance uncertain polling error must transition to reconcile, never queued')
   const replay = db.admit([{ task: sub.task, work: roLease }], router)
   assert.equal(replay.length, 0, 'reconcile task must never be re-admitted to Codex or Gemini')
+})
+
+function geminiTurns(t, dbPath) {
+  const { db, router, cfg, makeSpec } = makeEnv(t, { dbPath })
+  const queue = (resume, model = 'gemini/carbon') => {
+    const { task } = db.submit(makeSpec({ role: 'scout', model, resume }), router)
+    return { task, work: roLease }
+  }
+  const complete = (session) => {
+    const [job] = db.admit([queue()], router)
+    writeFileSync(
+      join(privateDir(dir(job.attempt)), 'native-session'),
+      JSON.stringify({ engine: 'gemini', sid: session, conversationId: session }),
+    )
+    db.finish(job, { answer: 'done', verified: true, session }, cfg)
+    assert.equal(db.task(job.task).archiveState, 'ready')
+    return job.task
+  }
+  return { db, router, cfg, queue, complete }
+}
+
+test('GEM-02: an uncertain Gemini resume excludes sibling turns across restart until operator cancellation', (t) => {
+  const dbPath = join(root, 'gemini.sqlite')
+  const { db, router, cfg, queue, complete } = geminiTurns(t, dbPath)
+  const session = 'c_123456abcdef'
+  const a = complete(session)
+  const b = queue(a)
+  const c = queue(a)
+  const [job] = db.admit([b], router)
+  assert.equal(job.session, session)
+  assert.deepEqual(db.admit([c], router), [])
+  // GeminiMux maps a cancelled turn with cloudStopped: false to an uncertain task fault.
+  db.finish(job, { answer: '', fault: 'task', reason: 'Gemini turn cancelled', uncertain: true, session }, cfg)
+
+  const checkDeferred = (store) => {
+    assert.equal(store.task(b.task).phase, 'reconcile')
+    assert.deepEqual(store.admit([c], router), [])
+    assert.equal(store.task(c.task).phase, 'queued')
+    assert.equal(store.task(c.task).tries, 0)
+    assert.equal(store.hasOpenCapacity(store.task(c.task), router, [job.source]), false)
+    assert.equal(store.row('SELECT count(*) AS n FROM leases').n, 0)
+    assert.equal(store.row('SELECT coalesce(sum(used), 0) AS n FROM slot_counts').n, 0)
+    assert.equal(store.row('SELECT sum(held) AS n FROM funds').n, 0)
+  }
+  checkDeferred(db)
+  const other = queue(complete('c_other999'))
+  db.db.close()
+  const reopened = new Store(dbPath)
+  t.after(() => reopened.db.close())
+  checkDeferred(reopened)
+  const batch = reopened.admit([c, other], router)
+  assert.deepEqual(batch.map((j) => j.session), ['c_other999'])
+  reopened.finish(batch[0], { answer: 'done', verified: true }, cfg)
+  assert.equal(reopened.reconcile(job).state, 'cancelled')
+  const [next] = reopened.admit([c], router)
+  assert.equal(next.session, session)
+  reopened.finish(next, { answer: 'done', verified: true }, cfg)
+  assert.equal(reopened.row('SELECT count(*) AS n FROM leases').n, 0)
+})
+
+test('GEM-02: inactive resumes and original Gemini turns both exclude the conversation across sources', (t) => {
+  const { db, router, cfg, queue, complete } = geminiTurns(t)
+  const session = 'c_123456abcdef'
+  const a = complete(session)
+  const c = queue(a)
+  const [resume, original] = db.admit([queue(a), queue(undefined, 'gemini/neon')], router)
+  db.persist(db.task(resume.task), 'cancelled')
+  const uncertain = { answer: '', fault: 'task', reason: 'Gemini turn cancelled', uncertain: true }
+  assert.equal(db.settleInactiveAttempt(resume, { ...uncertain, session: 'g_0123456789abcdef' }, cfg), true)
+  assert.equal(db.task(resume.task).phase, 'reconcile')
+  assert.deepEqual(db.admit([c], router), [])
+  db.control({ key: 'cancel-original', op: 'cancel', target: original.run, epoch: 1 })
+  db.finish(original, { ...uncertain, session }, cfg)
+  assert.equal(db.task(original.task).phase, 'reconcile')
+  db.reconcile(resume)
+  assert.deepEqual(db.admit([c], router), [])
+  const [codex] = db.admit([queue(undefined, 'codex/gpt-5.4-astra')], router)
+  db.finish(codex, { ...uncertain, session }, cfg)
+  db.reconcile(original)
+  const [next] = db.admit([c], router)
+  assert.equal(next.session, session)
+  db.finish(next, { answer: 'done', verified: true }, cfg)
+  db.reconcile(codex)
+})
+
+test('GEM-05: only completed Gemini turns round-trip bounded file hashes on cold resume', async (t) => {
+  const prior = process.env.OMEN_GEMINI_DATA_DIR
+  t.after(() => {
+    if (prior === undefined) delete process.env.OMEN_GEMINI_DATA_DIR
+    else process.env.OMEN_GEMINI_DATA_DIR = prior
+  })
+  const sessionId = 'g_0123456789abcdef'
+  const conversationId = 'c_123456abcdef'
+  const job = { endpoint: { engine: 'gemini' }, session: conversationId }
+  const src = join(root, 'source')
+  const dst = join(root, 'cold')
+  const file = join('sessions', sessionId + '.json')
+  mkdirSync(join(src, 'sessions'), { recursive: true })
+  const snapshot = async (fields) => {
+    process.env.OMEN_GEMINI_DATA_DIR = src
+    writeFileSync(join(src, file), JSON.stringify({ sessionId, conversationId, ...fields }))
+    return JSON.parse(await snapshotSession(job, conversationId))
+  }
+  const restore = (packet) => {
+    process.env.OMEN_GEMINI_DATA_DIR = dst
+    writeFileSync(archivePath, JSON.stringify(packet))
+    restoreSession(job)
+    return JSON.parse(readFileSync(join(dst, file), 'utf8'))
+  }
+  const hash = '0123456789abcdef'
+  const valid = { 'src/index.ts': hash, 'README.md': 'fedcba9876543210', ['x'.repeat(512)]: hash }
+  const unsafe = [
+    '../escape', 'a/../b', '/abs', 'dir\\file', 'a\0b', 'a\nb', 'a\x7fb',
+    '__proto__', 'constructor', 'dir/prototype', 'x'.repeat(513),
+  ]
+  const poisoned = {
+    ...valid,
+    ...Object.fromEntries(unsafe.map((key) => [key, hash])),
+    bad: 'invalid', upper: hash.toUpperCase(), long: hash.repeat(4), nested: [hash],
+  }
+  const secrets = {
+    credentials: 'SECRET', cookie: 'SECRET', resumeToken: 'SECRET',
+    pendingTerminal: { status: 'completed', error: 'SECRET' }, output: 'SECRET', preview: 'SECRET',
+  }
+  const packet = await snapshot({ status: 'completed', syncedFiles: poisoned, ...secrets })
+  assert.deepEqual(packet.syncedFiles, valid)
+  assert.deepEqual(restore(packet).syncedFiles, valid)
+  const stub = restore({ ...packet, syncedFiles: poisoned, ...secrets })
+  assert.deepEqual(stub.syncedFiles, valid)
+  for (const key of Object.keys(secrets)) {
+    assert.equal(Object.hasOwn(packet, key), false)
+    assert.equal(Object.hasOwn(stub, key), false)
+  }
+  for (const status of ['running', 'failed', 'cancelled', 'needs_input', undefined]) {
+    assert.equal((await snapshot({ status, syncedFiles: valid })).syncedFiles, undefined)
+    assert.equal(restore({ ...packet, status }).syncedFiles, undefined)
+  }
+  assert.equal((await snapshot({ ...packet, cloudStopped: false })).syncedFiles, undefined)
+  assert.equal(restore({ ...packet, cloudStopped: false }).syncedFiles, undefined)
+  for (const syncedFiles of [null, [hash], hash]) {
+    assert.equal((await snapshot({ status: 'completed', syncedFiles })).syncedFiles, undefined)
+    assert.equal(restore({ ...packet, syncedFiles }).syncedFiles, undefined)
+  }
+  const many = Object.fromEntries(Array.from({ length: 1025 }, (_, i) => ['file' + i, hash]))
+  const capped = await snapshot({ status: 'completed', syncedFiles: many })
+  assert.equal(Object.keys(capped.syncedFiles).length, 1024)
+  assert.deepEqual(restore({ ...packet, syncedFiles: many }).syncedFiles, capped.syncedFiles)
 })
 
 test('R1-02 & R1-13: workflow context propagation, reviewNode writer diff, contextless audit routing, and custom caps', (t) => {

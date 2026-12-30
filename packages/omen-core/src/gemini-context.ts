@@ -56,12 +56,19 @@ export function isCodeReviewRole(role?: string): boolean {
   return typeof role === 'string' && CODE_REVIEW_ROLES.has(role)
 }
 
-function reportsZeroDelivery(ev: ContextEvidence): boolean {
-  // Older servers can omit telemetry. Only explicit zero pairs contradict delivery.
-  return (
-    (ev.inlineEncodedBytes === 0 && ev.uploadedFiles === 0) ||
-    (ev.filesDelivered === 0 && ev.bytesDelivered === 0)
-  )
+function deliveryFailure(ev: ContextEvidence): string | undefined {
+  // Older servers can omit telemetry. Check only explicitly reported pairs.
+  if (
+    ev.totalBytes + ev.gitDiffBytes > 0 &&
+    ((ev.inlineEncodedBytes === 0 && ev.uploadedFiles === 0) ||
+      (ev.filesDelivered === 0 && ev.bytesDelivered === 0))
+  ) return 'Gemini reported zero context delivery for a non-empty bundle'
+  if (
+    typeof ev.expectedFiles === 'number' &&
+    typeof ev.sentFiles === 'number' &&
+    typeof ev.unchangedFiles === 'number' &&
+    ev.sentFiles + ev.unchangedFiles < ev.expectedFiles
+  ) return `Gemini accounted for ${ev.sentFiles + ev.unchangedFiles} of ${ev.expectedFiles} context files`
 }
 
 export function hasVerifiedContextEvidence(ev?: ContextEvidence): boolean {
@@ -71,7 +78,7 @@ export function hasVerifiedContextEvidence(ev?: ContextEvidence): boolean {
     (ev.files.length > 0 || ev.gitDiffBytes > 0) &&
     ev.totalBytes + ev.gitDiffBytes > 0 &&
     !ev.truncated &&
-    !reportsZeroDelivery(ev)
+    !deliveryFailure(ev)
   )
 }
 
@@ -82,16 +89,15 @@ export function enforceGeminiContextEvidence(j: Job, out: Outcome): Outcome {
     Boolean(j.requireContext) ||
     Boolean(j.expectedWriter)
   const ev = out.contextEvidence
-  const undelivered = ev && ev.totalBytes + ev.gitDiffBytes > 0 && reportsZeroDelivery(ev)
+  const undelivered = ev && deliveryFailure(ev)
   if (!undelivered && (!needsContext || hasVerifiedContextEvidence(ev))) return out
   return {
     ...out,
     fault: 'task',
     verified: false,
     verifiedDigest: undefined,
-    reason: undelivered
-      ? 'GEMINI_CONTEXT_EVIDENCE_MISSING: Gemini reported zero context delivery for a non-empty bundle'
-      : 'GEMINI_CONTEXT_EVIDENCE_MISSING: review completed without verified context delivery',
+    reason: 'GEMINI_CONTEXT_EVIDENCE_MISSING: ' +
+      (undelivered ?? 'review completed without verified context delivery'),
   }
 }
 
@@ -1561,7 +1567,8 @@ export function prepareGeminiContext(opts: {
 
     const resolvedFiles: string[] = []
     const fileEvidence: GeminiContextFileEvidence[] = []
-    const seenRelPaths = new Set<string>()
+    const roots = new Set<string>()
+    const pathMap: Record<string, string> = {}
     let totalBytes = 0
 
     if (ctx?.files !== undefined) {
@@ -1627,18 +1634,30 @@ export function prepareGeminiContext(opts: {
           throw new Error(`GEMINI_CONTEXT_PATH_TRAVERSAL: resolved path escapes cwd: ${raw}`)
         }
 
-        if (seenRelPaths.has(normalizedRelPath)) continue
+        if (resolvedFiles.includes(normalizedRelPath)) continue
 
-        if (fileEvidence.length >= MAX_CONTEXT_FILES) {
+        if (resolvedFiles.length >= MAX_CONTEXT_FILES) {
           throw new Error(
             `GEMINI_CONTEXT_TOO_MANY_FILES: declared context exceeds maximum of ${MAX_CONTEXT_FILES} files`,
           )
         }
 
+        resolvedFiles.push(normalizedRelPath)
+        roots.add(normalizedRelPath.split('/')[0].toLowerCase())
+      }
+
+      // Reserve a separate namespace even if a declared file occupies .omen-literal.
+      let literalDir = '.omen-literal'
+      for (let i = 1; roots.has(literalDir); i++) literalDir = '.omen-literal-' + i
+      for (const normalizedRelPath of resolvedFiles) {
+        const realFile = resolve(realCwd, normalizedRelPath)
+        if (realpathSync(realFile) !== realFile) {
+          throw new Error('GEMINI_CONTEXT_SYMLINK_ESCAPE: context path changed: ' + normalizedRelPath)
+        }
         const { buffer: buf } = readRegularFileNoFollow(
           realFile,
           MAX_CONTEXT_TOTAL_BYTES - totalBytes,
-          raw,
+          normalizedRelPath,
           {
             missing: 'GEMINI_CONTEXT_MISSING_FILE',
             symlink: 'GEMINI_CONTEXT_SYMLINK_ESCAPE',
@@ -1651,17 +1670,23 @@ export function prepareGeminiContext(opts: {
         const sha256 = sha256Hex(buf)
 
         if (realBundleDir && realBundleDirPrefix) {
-          const destPath = resolve(realBundleDir, normalizedRelPath)
+          // Upstream trims entries, interprets !excludes/globs and normalizes backslashes.
+          let name = normalizedRelPath
+          if (name !== name.trim() || /^!|[*?[\]{}\\]/.test(name) || name.length > 1024) {
+            const base = literalDir + '/' + sha256Hex(name).slice(0, 16)
+            name = base
+            for (let i = 1; Object.hasOwn(pathMap, name); i++) name = base + '-' + i
+            pathMap[name] = normalizedRelPath
+          }
+          const destPath = resolve(realBundleDir, name)
           if (!destPath.startsWith(realBundleDirPrefix)) {
             throw new Error(`GEMINI_CONTEXT_PATH_TRAVERSAL: bundle path escapes bundleDir: ${normalizedRelPath}`)
           }
           mkdirSync(dirname(destPath), { recursive: true, mode: 0o700 })
           writeFileExclusiveReadOnly(destPath, buf)
-          bundleFiles.push(normalizedRelPath)
+          bundleFiles.push(name)
         }
 
-        seenRelPaths.add(normalizedRelPath)
-        resolvedFiles.push(normalizedRelPath)
         fileEvidence.push({ path: normalizedRelPath, bytes: buf.length, sha256 })
         totalBytes += buf.length
       }
@@ -1820,7 +1845,7 @@ export function prepareGeminiContext(opts: {
     if (realBundleDir && realBundleDirPrefix && diffBuf && diffBuf.length > 0) {
       let patchFileName = '.omen-context.diff'
       let suffix = 1
-      while (seenRelPaths.has(patchFileName)) {
+      while (roots.has(patchFileName)) {
         patchFileName = `.omen-context-${suffix++}.diff`
       }
       const patchDest = resolve(realBundleDir, patchFileName)
@@ -1848,6 +1873,7 @@ export function prepareGeminiContext(opts: {
 
     const evidence: GeminiContextEvidence = {
       files: fileEvidence,
+      expectedFiles: realBundleDir ? bundleFiles.length : resolvedFiles.length + Number(gitDiffBytes > 0),
       totalBytes,
       gitDiffBytes,
       ...(gitDiffSha256 !== undefined ? { gitDiffSha256 } : {}),
@@ -1858,6 +1884,9 @@ export function prepareGeminiContext(opts: {
 
     return {
       files: resolvedFiles,
+      ...(Object.keys(pathMap).length
+        ? { extraPromptPrefix: 'Bundle paths to original repository paths: ' + JSON.stringify(pathMap) + '\n\n' }
+        : {}),
       ...(realBundleDir !== undefined ? { bundleDir: realBundleDir, bundleFiles } : {}),
       ...(realBundleDir === undefined && legacyGitDiff !== undefined ? { gitDiff: legacyGitDiff } : {}),
       evidence,

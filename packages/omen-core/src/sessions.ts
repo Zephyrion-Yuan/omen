@@ -26,6 +26,7 @@ export const archivePath = process.env.OMEN_ARCHIVE_PATH || '/run/omen/resume.js
 const GEMINI_SESSION_ID_RE = /^g_[0-9a-f]{16}$/
 const GEMINI_CONVERSATION_ID_RE = /^c_[A-Za-z0-9_-]{6,128}$/
 const GEMINI_ID_RE = /^(?:g_[0-9a-f]{16}|c_[A-Za-z0-9_-]{6,128})$/
+const UNSAFE_GEMINI_PATH_PARTS = new Set(['', '.', '..', '__proto__', 'constructor', 'prototype'])
 
 export function geminiDataDir() {
   return process.env.OMEN_GEMINI_DATA_DIR || join(process.env.TMPDIR || '/tmp', 'omen-gemini-state')
@@ -34,6 +35,41 @@ function sanitizeGeminiMetaId(v: unknown): string | undefined {
   return typeof v === 'string' && v.length > 0 && v.length <= 256 && !/[\x00-\x1f\x7f]/.test(v)
     ? v
     : undefined
+}
+function sanitizeGeminiSyncedFiles(session: {
+  status?: unknown
+  cloudStopped?: unknown
+  syncedFiles?: unknown
+}): Record<string, string> | undefined {
+  // Upstream records hashes at routing time, before the turn has succeeded.
+  const files = session.syncedFiles
+  if (
+    session.status !== 'completed' ||
+    session.cloudStopped === false ||
+    !files ||
+    typeof files !== 'object' ||
+    Object.getPrototypeOf(files) !== Object.prototype
+  ) {
+    return
+  }
+  const clean: Record<string, string> = Object.create(null)
+  let count = 0
+  for (const path in files) {
+    if (
+      !Object.hasOwn(files, path) ||
+      path.length > 512 ||
+      /^[A-Za-z]:|[\\\x00-\x1f\x7f-\x9f]/.test(path) ||
+      path.split('/').some((part) => UNSAFE_GEMINI_PATH_PARTS.has(part))
+    ) {
+      continue
+    }
+    const hash = (files as Record<string, unknown>)[path]
+    // gemini-run-mcp compares the first 16 lowercase hex digits of the file's SHA-256.
+    if (typeof hash !== 'string' || !/^[0-9a-f]{16}$/.test(hash)) continue
+    clean[path] = hash
+    if (++count === 1024) break
+  }
+  return count ? clean : undefined
 }
 function writeSessionStubNoFollow(stubPath: string, content: string) {
   if (existsSync(stubPath)) {
@@ -197,6 +233,7 @@ export async function snapshotSession(
           conversationId: string
           requestId?: string
           responseId?: string
+          syncedFiles?: Record<string, string>
           exactSid: boolean
           updatedAt: number
         }
@@ -257,6 +294,7 @@ export async function snapshotSession(
               ...(validFileSid ? { sessionId: validFileSid } : {}),
               conversationId: fileCid,
               ...(req && res ? { requestId: req, responseId: res } : {}),
+              syncedFiles: sanitizeGeminiSyncedFiles(raw),
               exactSid,
               updatedAt,
             }
@@ -264,13 +302,14 @@ export async function snapshotSession(
         }
       }
     }
-    let packet: Record<string, string> | undefined
+    let packet: Record<string, unknown> | undefined
     if (matched) {
       packet = {
         engine: 'gemini',
         sid,
         ...(matched.sessionId ? { sessionId: matched.sessionId } : {}),
         conversationId: matched.conversationId,
+        ...(matched.syncedFiles ? { status: 'completed', syncedFiles: matched.syncedFiles } : {}),
         ...(matched.requestId && matched.responseId
           ? {
               requestId: matched.requestId,
@@ -384,9 +423,11 @@ export function restoreSession(j: Job) {
     const req = hasCurPair ? curReq : hasParPair ? parReq : undefined
     const res = hasCurPair ? curRes : hasParPair ? parRes : undefined
     const stubPath = join(sessionsDir, `${stubSid}.json`)
+    const syncedFiles = sanitizeGeminiSyncedFiles(packet)
     const stub = JSON.stringify({
       sessionId: stubSid,
       conversationId: packet.conversationId,
+      ...(syncedFiles ? { syncedFiles } : {}),
       ...(req && res
         ? {
             requestId: req,

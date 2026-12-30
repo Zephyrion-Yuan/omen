@@ -197,7 +197,7 @@ function withEnv(patch, fn) {
   }
 }
 
-function spawnFixtureHost(t, dataDir, maxConcurrent = 4) {
+function spawnFixtureHost(t, dataDir, maxConcurrent = 4, config = {}) {
   const child = spawn(process.execPath, [fixturePath], {
     env: {
       ...process.env,
@@ -206,6 +206,7 @@ function spawnFixtureHost(t, dataDir, maxConcurrent = 4) {
         maxConcurrent,
         dataDir,
         maxInlineOutputChars: 120,
+        ...config,
       }),
     },
     stdio: ['pipe', 'pipe', 'pipe'],
@@ -499,6 +500,45 @@ test('egress-proxy & fingerprints: Gemini allows ONLY GEMINI_EGRESS_HOSTS + endp
   const revokedCfg = structuredClone(cfg)
   revokedCfg.repos.online.network = false
   assert.equal(authorized(revokedCfg, validJob), false)
+})
+
+test('GEM-09: guarded proxy builds enforce the package minimum and environment proxy support', (t) => {
+  const dir = makeTempDir(t)
+  const entry = join(dir, 'gemini-run-mcp')
+  const transport = join(dir, 'transport.mjs')
+  const manifest = (node) => writeFileSync(join(dir, 'package.json'), JSON.stringify({
+    bin: './gemini-run-mcp', engines: { node },
+  }))
+  writeFileSync(entry, '', { mode: 0o700 })
+  manifest('>=24.14.0')
+  const guard = "if (raw && typeof http.setGlobalProxyFromEnv === 'function') { http.setGlobalProxyFromEnv({}) }"
+  writeFileSync(transport, guard)
+  assert.equal(packageRequiresGlobalProxy(entry), false)
+  // Exercise the real probe with simulated runtimes, independent of the host version.
+  const simulate = (version, enabled) => {
+    const bin = join(dir, 'node-' + version + '-' + enabled)
+    writeFileSync(bin, `#!/bin/sh
+exec "${process.execPath}" -e "
+Object.defineProperty(process.versions, 'node', {value:'${version}'})
+Object.defineProperty(process, 'allowedNodeEnvironmentFlags', {value:new Set(${enabled ? "['--use-env-proxy']" : '[]'})})
+require('node:http').setGlobalProxyFromEnv = undefined
+$2"
+`, { mode: 0o700 })
+    return withEnv({ PATH: dir, OMEN_GEMINI_NODE: bin }, inspectGeminiRuntime)
+  }
+  for (const v of ['24.14.0', '25.0.0', '25.4.0']) {
+    const runtime = simulate(v, true)
+    assert.equal(runtime.available, true, runtime.reason)
+    assert.equal(runtime.requiresGlobalProxy, false)
+    assert.equal(runtime.requiresEnvProxy, true)
+  }
+  assert.equal(simulate('24.13.9', true).available, false)
+  assert.equal(simulate('25.4.0', false).available, false)
+  manifest('>=25.3.1')
+  assert.equal(simulate('25.3.0', true).available, false)
+  writeFileSync(transport, guard + '\nhttp.setGlobalProxyFromEnv({})')
+  assert.equal(packageRequiresGlobalProxy(entry), true)
+  assert.equal(simulate('25.4.0', true).available, false)
 })
 
 test('sandbox & sandbox-darwin: binary naming, global proxy detection, Node 24+ resolution, bwrap mounts, inspectGeminiRuntime, and fail-closed guards', async (t) => {
@@ -921,6 +961,16 @@ test('gemini-mux: 4-lane concurrent multiplexing with confirmed and unconfirmed 
   const routedIds = events.map((list) => list.find((e) => e.type === 'gemini.routed')?.sessionId)
   assert.equal(new Set(routedIds).size, 4)
 
+  const late = makeGeminiJob(workDir, {
+    attempt: 'late', goal: '[SLOW_MS:5000] [COMPLETE_ON_CANCEL] [TRUNCATED:1500]',
+  })
+  const published = await mux.run(late, (e) => {
+    if (e.type === 'gemini.routed') mux.cancel(late.attempt)
+  })
+  assert.equal(published.uncertain, false)
+  assert.equal(published.answer.length, 1500)
+  assert.equal(published.fault, undefined)
+
   child.stdin.end()
 })
 
@@ -1015,6 +1065,8 @@ test('R5-03: Gemini cannot verify empty input or an explicit report of zero cont
   }
 
   const legacy = await mux.run(review('[NO_CONTEXT_TELEMETRY]', 'app.ts'), () => {})
+  assert.equal(legacy.contextEvidence.expectedFiles, 1)
+  assert.equal(legacy.contextEvidence.sentFiles, undefined)
   assert.equal(legacy.contextEvidence.inlineEncodedBytes, undefined)
   assert.equal(legacy.contextEvidence.uploadedFiles, undefined)
   assert.equal(legacy.fault, undefined)
@@ -1063,6 +1115,163 @@ test('gemini-mux: long CJK + Emoji [TRUNCATED:15000] recovery, [BAD_OUTPUT_PATH]
   assert.equal(downgraded.actual?.thinkingLevel, 'low')
 
   child.stdin.end()
+})
+
+test('GEM-01/03: literal mapping, resume hashes, partial drops and formatted bundle budget', async (t) => {
+  const repo = makeTempDir(t)
+  const data = makeTempDir(t)
+  const child = spawnFixtureHost(t, data, 1, { maxInlineBytes: 512, maxBundleBytes: 1024 })
+  const mux = new GeminiMux(child, repo, data)
+  const files = ['empty.ts', '[id].ts']
+  writeFileSync(join(repo, files[0]), '')
+  writeFileSync(join(repo, files[1]), 'x'.repeat(500))
+  const run = (goal, session) => mux.run(makeGeminiJob(repo, {
+    goal, session, role: 'strict_auditor', context: { files },
+  }), () => {})
+  const first = await run('[ECHO_ARGS]')
+  assert.equal(first.fault, undefined, first.reason)
+  const args = JSON.parse(first.answer)
+  assert.equal(args.files[0], 'empty.ts')
+  assert.match(args.files[1], /^\.omen-literal\//)
+  assert.ok(args.prompt.includes(JSON.stringify({ [args.files[1]]: '[id].ts' })))
+  const ev = first.contextEvidence
+  assert.deepEqual([ev.expectedFiles, ev.sentFiles, ev.unchangedFiles], [2, 2, 0])
+  assert.ok(ev.bundleBytes > ev.totalBytes)
+  assert.deepEqual([ev.inlinedFiles, ev.inlineEncodedBytes, ev.uploadedFiles], [0, 0, 1])
+  const resumed = await run('resume', first.session)
+  assert.equal(resumed.fault, undefined)
+  assert.equal(resumed.contextEvidence.unchangedFiles, 2)
+  assert.equal(resumed.contextEvidence.sentFiles, 0)
+
+  const partial = await run('[DROP_LAST_FILE]')
+  assert.ok(partial.contextEvidence.inlineEncodedBytes > 0)
+  assert.equal(partial.verified, false)
+  assert.match(partial.reason, /GEMINI_CONTEXT_EVIDENCE_MISSING: .*1 of 2/)
+
+  writeFileSync(join(repo, files[1]), 'x\n'.repeat(300))
+  const over = await run('over')
+  assert.deepEqual([over.fault, over.prepareFailed, over.uncertain], ['prepare', true, false])
+  assert.match(over.reason, /exceeds maxBundleBytes.*\nLargest files:[\s\S]+parallel gemini_run calls\.$/)
+  assert.equal(over.session, undefined)
+  child.stdin.end()
+})
+
+test('GEM-06/07/10: cloud stop evidence, blocked resume and post-acceptance RPC codes', async (t) => {
+  const repo = makeTempDir(t)
+  const data = makeTempDir(t)
+  const child = spawnFixtureHost(t, data)
+  const mux = new GeminiMux(child, repo, data)
+  const run = (goal, session, emit = () => {}) => mux.run(makeGeminiJob(repo, { goal, session }), emit)
+  for (const status of ['[WAIT_TIMEOUT]', '[WAIT_CANCELLED]']) {
+    const stopped = await run(status)
+    assert.deepEqual([stopped.fault, stopped.uncertain], ['task', false])
+    let previous
+    const pending = await run(status + ' [CANCEL_UNCONFIRMED]', undefined, (e) => { previous = e.sessionId })
+    assert.equal(pending.uncertain, true)
+    const blocked = await run('resume', pending.session, () => assert.fail('unexpected route'))
+    assert.deepEqual([blocked.fault, blocked.prepareFailed, blocked.uncertain], ['prepare', true, false])
+    assert.equal(blocked.session, previous)
+    assert.match(blocked.reason, /Previous turn/)
+  }
+  for (const [code, fault] of [['429', 'limit'], ['502', 'overload'], ['503', 'overload'], ['504', 'overload']]) {
+    assert.equal(classifyGeminiError({ errorCode: code }).fault, fault)
+    assert.equal(classifyGeminiError({ errorCode: Number(code) }).fault, fault)
+    assert.equal(classifyGeminiError('Gemini RPC error (' + code + ').').fault, fault)
+    const result = await run('[RPC:' + code + ']')
+    assert.deepEqual([result.fault, result.uncertain], [fault, true])
+  }
+  for (const errorCode of ['1061', '1167', '1503', '4290']) {
+    assert.equal(classifyGeminiError({ errorCode }).fault, 'unknown')
+  }
+  child.stdin.end()
+})
+
+test('GEM-03/06: require an unambiguous pre-launch error and retain the full diagnostic', async (t) => {
+  const error = 'Context bundle is 3.00 MB (exceeds maxBundleBytes 2.50 MB; Gemini Web truncates >3.3 MB).\n' + 'x'.repeat(500)
+  const { mux, repoDir } = makeMockMux(t, ({ id, params }, send) => {
+    send(toolReply(id, { ok: false, code: 'tool-error', error, ...JSON.parse(params.arguments.prompt) }))
+  })
+  const run = (payload) => mux.run(makeGeminiJob(repoDir, { goal: JSON.stringify(payload) }), () => {})
+  assert.equal((await run({})).reason, 'PREPARE_FAILED: ' + error)
+  for (const payload of [
+    { sessionId: 'g_1' }, { runId: 'run_1' }, { status: 'failed' }, { error: 'socket hang up' },
+    { code: 'pending-cloud-stop', runId: 'run_1' }, { code: 'pending-cloud-stop', status: 'running' },
+  ]) {
+    const result = await run(payload)
+    assert.equal(result.uncertain, true)
+    assert.notEqual(result.prepareFailed, true)
+  }
+})
+
+test('GEM-07: mux deadline requires exact-pair cloud stop confirmation', async (t) => {
+  let now = Date.now()
+  t.mock.method(Date, 'now', () => now)
+  const pair = { sessionId: 'g_1', runId: 'run_1' }
+  for (const runId of ['run_1', 'other']) {
+    const { mux, repoDir } = makeMockMux(t, ({ id, params }, send) => {
+      if (params.name === 'gemini_run') return send(toolReply(id, pair))
+      if (params.name === 'gemini_wait') {
+        now += 1001
+        return send(toolReply(id, { waitExpired: true, items: [{ ...pair, status: 'running' }] }))
+      }
+      send(toolReply(id, { items: [{ ...pair, runId, status: 'cancelled', cloudStopped: true }] }))
+    })
+    const out = await mux.run(makeGeminiJob(repoDir, { timeout: 1000 }), () => {})
+    assert.match(out.reason, /timed out/)
+    assert.equal(out.uncertain, runId !== pair.runId)
+    assert.equal(out.fault, out.uncertain ? 'transport' : 'task')
+  }
+})
+
+test('GEM-08: a published terminal wait wins cancellation, otherwise snapshot the original pair once', async (t) => {
+  const pair = { sessionId: 'g_1', runId: 'run_1' }
+  for (const status of ['completed', 'needs_input', 'timeout', 'wrong']) {
+    for (const snapshot of [false, true]) {
+      const waits = []
+      const { mux, repoDir } = makeMockMux(t, ({ id, params }, send) => {
+        if (params.name === 'gemini_run') return send(toolReply(id, pair))
+        if (params.name === 'gemini_cancel') {
+          return send(toolReply(id, { items: [{ sessionId: pair.sessionId, status: 'already-terminal' }] }))
+        }
+        waits.push(params.arguments)
+        const item = { ...pair, status, output: 'published', cloudStopped: true }
+        if (status === 'wrong') Object.assign(item, { status: 'completed', runId: 'other' })
+        send(toolReply(id, { items: [item] }))
+      })
+      const job = makeGeminiJob(repoDir)
+      const out = await mux.run(job, (e) => {
+        if (e.type === (snapshot ? 'gemini.routed' : 'gemini.progress')) mux.cancel(job.attempt)
+      })
+      assert.equal(waits.length, 1)
+      assert.equal(waits[0].waitMs === 0, snapshot)
+      assert.equal(waits[0].includeOutput, true)
+      assert.deepEqual(waits[0].targets, [pair])
+      assert.equal(out.uncertain, status === 'wrong')
+      assert.equal(out.answer, status === 'completed' ? 'published' : '')
+      if (status === 'needs_input') assert.equal(out.fault, 'input')
+      if (status === 'timeout') assert.equal(out.fault, 'task')
+    }
+  }
+})
+
+test('GEM-04: the Gemini child cannot inherit the workspace Git view', async (t) => {
+  const repo = makeTempDir(t)
+  const gitKeys = ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR',
+    'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES']
+  await withEnv({
+    OMEN_ENGINE_BIN: fixturePath, OMEN_WORK_DIR: repo, OMEN_GEMINI_DATA_DIR: makeTempDir(t),
+    ...Object.fromEntries(gitKeys.map((key) => [key, '/outside'])),
+  }, async () => {
+    const conn = new Connection()
+    try {
+      const probe = await conn.run(makeGeminiJob(repo, { goal: '[ECHO_ARGS]' }), () => {})
+      assert.equal(probe.fault, undefined, probe.reason)
+      assert.deepEqual(JSON.parse(probe.answer).gitEnv.filter((k) => gitKeys.includes(k)), [])
+      assert.equal(process.env.GIT_DIR, '/outside')
+    } finally {
+      await conn.close()
+    }
+  })
 })
 
 test('engines.ts Connection & gemini-mux: [ECHO_ARGS] passes explicit context.files + gitDiff into contextEvidence, enforces anti-fake-review guard, and reuses warm host', async (t) => {
@@ -1120,10 +1329,10 @@ test('engines.ts Connection & gemini-mux: [ECHO_ARGS] passes explicit context.fi
           sha256: sha256(modifiedContent),
         })
         assert.ok((res1.contextEvidence?.gitDiffBytes ?? 0) > 0)
-        assert.equal(
-          res1.contextEvidence.inlineEncodedBytes,
-          res1.contextEvidence.totalBytes + res1.contextEvidence.gitDiffBytes,
-        )
+        const ev = res1.contextEvidence
+        assert.deepEqual([ev.expectedFiles, ev.sentFiles, ev.inlinedFiles], [2, 2, 2])
+        assert.ok(ev.inlineEncodedBytes > ev.bundleBytes)
+        assert.ok(ev.bundleBytes > ev.totalBytes + ev.gitDiffBytes)
         assert.match(res1.contextEvidence?.gitDiffSha256 ?? '', /^[0-9a-f]{64}$/)
         assert.equal(res1.contextEvidence?.gitDiffSource, 'working')
         assert.equal(res1.contextEvidence?.truncated, false)
