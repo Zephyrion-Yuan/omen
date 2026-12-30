@@ -66,7 +66,7 @@ const { GeminiMux, MAX_FRAME_BYTES, parseToolPayload, classifyGeminiError } =
 const { MAX_GEMINI_OUTPUT_BYTES } = await import('../dist/gemini-context.js')
 const { Connection, prepareGeminiHostState } = await import('../dist/adapters/engines.js')
 const { snapshotSession, restoreSession, archivePath } = await import('../dist/sessions.js')
-const { layout, eligible } = await import('../dist/pool.js')
+const { applyHostAbort, layout, eligible } = await import('../dist/pool.js')
 const { collectCallerMeta } = await import('../dist/caller.js')
 
 const fixturePath = resolve('tests/fixtures/gemini-run-mcp')
@@ -1156,6 +1156,62 @@ test('GEM-01/03: literal mapping, resume hashes, partial drops and formatted bun
   child.stdin.end()
 })
 
+test('Gemini counts PNG uploads separately from inline and bundled text', async (t) => {
+  const repo = makeTempDir(t)
+  const data = makeTempDir(t)
+  const mux = new GeminiMux(spawnFixtureHost(t, data, 1, { maxInlineBytes: 512 }), repo, data)
+  writeFileSync(join(repo, '[icon].png'), Buffer.from('89504e470d0a1a0a0000', 'hex'))
+  writeFileSync(join(repo, 'app.ts'), 'export const x = 1')
+  const run = (files, goal) => mux.run(makeGeminiJob(repo, {
+    role: 'strict_auditor', context: { files }, goal,
+  }), () => {})
+  const files = ['app.ts', '[icon].png']
+  for (const [mode, text, uploads] of [['media', 0, 1], ['inline', 1, 1], ['bundle', 1, 2]]) {
+    if (mode === 'bundle') writeFileSync(join(repo, 'app.ts'), 'x'.repeat(600))
+    const out = await run(text ? files : files.slice(1))
+    assert.equal(out.fault, undefined, out.reason)
+    const ev = out.contextEvidence
+    assert.deepEqual([ev.expectedFiles, ev.expectedTextFiles, ev.expectedMediaFiles], [text + 1, text, 1])
+    assert.deepEqual([ev.mode, ev.sentFiles, ev.unchangedFiles, ev.uploadedFiles], [mode, text, 0, uploads])
+  }
+  const dropped = await run(files, '[DROP_LAST_FILE]')
+  assert.equal(dropped.contextEvidence.uploadedFiles, 1)
+  assert.match(dropped.reason, /GEMINI_CONTEXT_EVIDENCE_MISSING: .*0 of 1 media/)
+})
+
+test('Gemini rejects NUL bytes and unknown models before dispatch with no cost review', async (t) => {
+  const { Store } = await import('../dist/storage/store.js')
+  const { inspect } = await import('../dist/work.js')
+  const repo = makeTempDir(t)
+  const data = makeTempDir(t)
+  const mux = new GeminiMux(spawnFixtureHost(t, data), repo, data)
+  writeFileSync(join(repo, 'utf16.ts'), Buffer.from('\ufeffconst x = 1', 'utf16le'))
+  const db = new Store(':memory:')
+  t.after(() => db.db.close())
+  const pricing = { reserve: 250, input: 100, output: 100, version: 'v1' }
+  for (const [model, reason] of [['neon', /contains NUL bytes/], ['unknown-model', /Unknown model/]]) {
+    const cfg = config.parse({
+      ...initial(), repos: { online: { path: repo, network: true } },
+      sources: { 'gemini/neon': makeGeminiEndpoint({ model, pricing }) },
+      money: { daily: 100000, perRun: 50000, perTask: 10000 },
+    })
+    const router = new Router(cfg)
+    const { task } = db.submit(requests.run.parse({
+      key: model, repo: 'online', goal: 'read', role: 'scout', model: 'gemini/neon',
+      context: { files: model === 'neon' ? ['utf16.ts'] : [] },
+    }), router)
+    const [job] = db.admit([{ task, work: inspect(cfg.repos.online, repo, false) }], router)
+    assert.ok(db.row("SELECT sum(held) AS held FROM funds WHERE k LIKE 'usd:%'").held > 0)
+    const out = await mux.run(job, () => assert.fail('unexpected route'))
+    assert.deepEqual([out.fault, out.prepareFailed, out.uncertain], ['prepare', true, false])
+    assert.match(out.reason, reason)
+    db.finish(job, out, cfg)
+    assert.equal(db.task(task).phase, 'failed')
+    assert.equal(db.health().some((h) => h.fault === 'cost_review'), false)
+    assert.equal(db.row("SELECT sum(held+spent+provisional) AS cost FROM funds WHERE k LIKE 'usd:%'").cost, 0)
+  }
+})
+
 test('GEM-06/07/10: cloud stop evidence, blocked resume and post-acceptance RPC codes', async (t) => {
   const repo = makeTempDir(t)
   const data = makeTempDir(t)
@@ -1193,7 +1249,16 @@ test('GEM-03/06: require an unambiguous pre-launch error and retain the full dia
   })
   const run = (payload) => mux.run(makeGeminiJob(repoDir, { goal: JSON.stringify(payload) }), () => {})
   assert.equal((await run({})).reason, 'PREPARE_FAILED: ' + error)
+  const unknown = 'Unknown model "missing". Available: Neon, Carbon Or pass auto / 16-hex modeId.'
+  for (const diagnostic of [
+    unknown, 'Unsupported model "missing"', 'Unsupported reasoningEffort "xhigh". Use: auto, low, medium, high.',
+    'model: invalid string', 'reasoningEffort: expected one of low, medium, high, auto',
+  ]) {
+    assert.equal((await run({ error: diagnostic })).prepareFailed, true)
+  }
   for (const payload of [
+    { error: unknown, runId: 'run_1' }, { error: 'Unknown model response after upload' },
+    { error: 'Unsupported binary file (contains NUL bytes): a.ts', status: 'failed' },
     { sessionId: 'g_1' }, { runId: 'run_1' }, { status: 'failed' }, { error: 'socket hang up' },
     { code: 'pending-cloud-stop', runId: 'run_1' }, { code: 'pending-cloud-stop', status: 'running' },
   ]) {
@@ -1239,15 +1304,26 @@ test('GEM-08: a published terminal wait wins cancellation, otherwise snapshot th
         send(toolReply(id, { items: [item] }))
       })
       const job = makeGeminiJob(repoDir)
+      const ctrl = new AbortController()
       const out = await mux.run(job, (e) => {
-        if (e.type === (snapshot ? 'gemini.routed' : 'gemini.progress')) mux.cancel(job.attempt)
-      })
+        if (e.type === (snapshot ? 'gemini.routed' : 'gemini.progress')) {
+          ctrl.abort(new DOMException('Deadline', 'TimeoutError'))
+        }
+      }, undefined, ctrl.signal)
       assert.equal(waits.length, 1)
       assert.equal(waits[0].waitMs === 0, snapshot)
       assert.equal(waits[0].includeOutput, true)
       assert.deepEqual(waits[0].targets, [pair])
       assert.equal(out.uncertain, status === 'wrong')
       assert.equal(out.answer, status === 'completed' ? 'published' : '')
+      if (status === 'completed') {
+        const deadline = ctrl.signal
+        assert.ok(deadline.aborted)
+        assert.equal(applyHostAbort(job, out, deadline), out)
+        assert.equal(applyHostAbort(job, out, AbortSignal.abort()).fault, 'task')
+        assert.equal(applyHostAbort(job, { ...out, uncertain: true }, deadline).fault, 'task')
+        assert.equal(applyHostAbort({ ...job, endpoint: makeCodexEndpoint() }, out, deadline).fault, 'task')
+      }
       if (status === 'needs_input') assert.equal(out.fault, 'input')
       if (status === 'timeout') assert.equal(out.fault, 'task')
     }
@@ -1257,7 +1333,8 @@ test('GEM-08: a published terminal wait wins cancellation, otherwise snapshot th
 test('GEM-04: the Gemini child cannot inherit the workspace Git view', async (t) => {
   const repo = makeTempDir(t)
   const gitKeys = ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR',
-    'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES']
+    'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_CEILING_DIRECTORIES',
+    'GIT_CONFIG_COUNT', 'GIT_CONFIG_KEY_0', 'GIT_CONFIG_VALUE_0']
   await withEnv({
     OMEN_ENGINE_BIN: fixturePath, OMEN_WORK_DIR: repo, OMEN_GEMINI_DATA_DIR: makeTempDir(t),
     ...Object.fromEntries(gitKeys.map((key) => [key, '/outside'])),
@@ -1266,7 +1343,7 @@ test('GEM-04: the Gemini child cannot inherit the workspace Git view', async (t)
     try {
       const probe = await conn.run(makeGeminiJob(repo, { goal: '[ECHO_ARGS]' }), () => {})
       assert.equal(probe.fault, undefined, probe.reason)
-      assert.deepEqual(JSON.parse(probe.answer).gitEnv.filter((k) => gitKeys.includes(k)), [])
+      assert.deepEqual(JSON.parse(probe.answer).gitEnv, [])
       assert.equal(process.env.GIT_DIR, '/outside')
     } finally {
       await conn.close()

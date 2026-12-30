@@ -400,6 +400,19 @@ type Call = {
 
 const bestSession = (c: Call) => c.conversationId || c.sessionId
 
+// gemini_run wraps validation errors and ambiguous failures in the same tool-error code.
+function isPreDispatchError(error: string): boolean {
+  return (
+    /^Context bundle is \d+\.\d+ MB \(exceeds maxBundleBytes \d+\.\d+ MB[;)]/.test(error) ||
+    /^Unknown model "[^"]+"\.(?: Available: .+)? Or pass auto \/ 16-hex modeId\.$/.test(error) ||
+    /^Unsupported model "[^"]+"\.?$/.test(error) ||
+    /^Unsupported reasoningEffort "[^"]+"\. Use: auto, low, medium, high\.$/.test(error) ||
+    error === 'model: invalid string' ||
+    error === 'reasoningEffort: expected one of low, medium, high, auto' ||
+    error.startsWith('Unsupported binary file (contains NUL bytes): ')
+  )
+}
+
 function recordContextDelivery(ev: ContextEvidence, response: Frame) {
   const context = response.resolved?.context ?? response.context
   const delivery =
@@ -408,6 +421,7 @@ function recordContextDelivery(ev: ContextEvidence, response: Frame) {
   if (context?.truncated || delivery?.truncated) ev.truncated = true
   for (const stats of [response, context, delivery]) {
     if (!stats) continue
+    if (['none', 'media', 'inline', 'bundle'].includes(stats.mode)) ev.mode = stats.mode
     for (const key of [
       'sentFiles', 'unchangedFiles', 'bundleBytes', 'inlinedFiles', 'inlineEncodedBytes', 'uploadedFiles',
     ] as const) {
@@ -822,14 +836,14 @@ export class GeminiMux {
             const hasAnyAcceptedCoords = Boolean(
               payload.sessionId || payload.runId || payload.conversationId || payload.status,
             )
-            // Both checks precede run creation. activeRunId identifies the previous turn.
-            const overBudget =
+            const rejectedBeforeRun =
               payload.code === 'tool-error' &&
               !hasAnyAcceptedCoords &&
               typeof payload.error === 'string' &&
-              /^Context bundle is \d+\.\d+ MB \(exceeds maxBundleBytes \d+\.\d+ MB[;)]/.test(payload.error)
+              isPreDispatchError(payload.error)
+            // activeRunId identifies the previous turn.
             const pendingStop = payload.code === 'pending-cloud-stop' && !hasRunEvidence
-            if (overBudget || pendingStop) {
+            if (rejectedBeforeRun || pendingStop) {
               this.settle(c, {
                 ...prepareFailure(payload.error || 'Previous Gemini turn still pending cloud stop'),
                 uncertain: false,

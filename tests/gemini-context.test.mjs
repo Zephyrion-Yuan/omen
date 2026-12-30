@@ -16,6 +16,7 @@ import {
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
+import { contextSpec } from '../dist/types.js'
 import {
   captureGeminiHostPatch,
   cleanupSealedBundleDir,
@@ -60,11 +61,16 @@ test('GEM-01: seal literal paths without glob expansion or collisions with decla
   t.after(() => bundles.forEach(cleanupSealedBundleDir))
   const cwd = makeTempDir(t)
   mkdirSync(join(cwd, 'pages'))
-  const files = ['pages/[id].tsx', '!foo.ts', 'a*b', 'a?b', '{a,b}', 'a]', 'x ', 'a\\b', '.omen-literal', 'pages/id.tsx']
+  const files = [
+    'pages/[id].tsx', '!foo.ts', 'a*b', 'a?b', '{a,b}', 'a]', 'a\\b',
+    '[id].ts', '[id].ts ', ' x', 'x ', 'x', '.omen-literal', 'pages/id.tsx',
+  ]
+  assert.equal(contextSpec.safeParse({ files: ['  '] }).success, false)
+  const context = contextSpec.parse({ files: [...files, '!foo.ts'] })
   for (const file of files) writeFileSync(join(cwd, file), file)
   const prepare = (attempt) => {
     const bundleDir = join(cwd, attempt)
-    const result = prepareGeminiContext({ cwd, context: { files: [...files, '!foo.ts'] }, bundleDir })
+    const result = prepareGeminiContext({ cwd, context, bundleDir })
     bundles.push(bundleDir)
     return result
   }
@@ -75,11 +81,30 @@ test('GEM-01: seal literal paths without glob expansion or collisions with decla
   assert.deepEqual(first.bundleFiles.slice(-2), files.slice(-2))
   const map = JSON.parse(first.extraPromptPrefix.slice(first.extraPromptPrefix.indexOf('{')))
   first.bundleFiles.forEach((name, i) => {
-    assert.doesNotMatch(name, /^!|[*?[\]{}\\]|\s$/)
+    assert.doesNotMatch(name, /^!|[*?[\]{}\\]|^\s|\s$/)
+    if (files[i] !== files[i].trim()) assert.match(name, /^\.omen-literal-1\//)
     assert.equal(map[name] ?? name, files[i])
     assert.equal(readFileSync(join(first.bundleDir, name), 'utf8'), files[i])
     assert.equal(first.evidence.files[i].path, files[i])
   })
+})
+
+test('Gemini identifies native media by content even when the extension disagrees', (t) => {
+  const cwd = makeTempDir(t)
+  const media = [
+    Buffer.from('89504e470d0a1a0a', 'hex'), Buffer.from('ffd8ffe0', 'hex'),
+    'GIF87a', 'GIF89a', 'RIFF....WEBP', 'RIFF....WAVE', '%PDF-', 'ID3x',
+    Buffer.from('fffb9064', 'hex'), '....ftypmp42', '....ftypqt  ',
+  ]
+  const files = media.map((buf, i) => {
+    const path = i + '.ts'
+    writeFileSync(join(cwd, path), buf)
+    return path
+  })
+  writeFileSync(join(cwd, 'text.png'), 'no image here')
+  const { evidence } = prepareGeminiContext({ cwd, context: { files: [...files, 'text.png'] } })
+  assert.equal(evidence.expectedMediaFiles, media.length)
+  assert.equal(evidence.expectedTextFiles, 1)
 })
 
 test('prepareGeminiContext validates files, deduplicates, and computes sha256 evidence', (t) => {

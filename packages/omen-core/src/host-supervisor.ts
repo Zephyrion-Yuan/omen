@@ -28,7 +28,7 @@ import {
   socketDir,
   state,
 } from './paths.js'
-import { domain, eligible, socketPath, unit } from './pool.js'
+import { applyHostAbort, domain, eligible, socketPath, unit } from './pool.js'
 import { loadCached, clearLoadCache } from './registry.js'
 import { generation, isTransientGitSubprocessError } from './profiles.js'
 import { authorized } from './fingerprints.js'
@@ -42,6 +42,7 @@ import type { Job, Outcome } from './types.js'
 // Keep Reader cold-start graph lean: lazily load Writer verification (`supervisor.js`)
 // only when a Writer attempt actually needs post-turn verification.
 async function finalizeOutcome(j: Job, result: Outcome, ctrl: AbortController): Promise<Outcome> {
+  result = applyHostAbort(j, result, ctrl.signal)
   if (!j.workspace.writer) {
     let out = result
     if ((out.deniedOps ?? 0) > 0 && !out.fault) {
@@ -364,7 +365,7 @@ async function accept(a: string) {
         throw claimErr
       }
       event('claimed', a)
-      timer = setTimeout(() => ctrl.abort(), j.timeout)
+      timer = setTimeout(() => ctrl.abort(new DOMException('Host deadline exceeded', 'TimeoutError')), j.timeout)
       ctrl.signal.addEventListener(
         'abort',
         () => {
@@ -453,11 +454,7 @@ async function accept(a: string) {
             (resumable, warning) => event('archived', a, warning, undefined, undefined, resumable),
           )
           executedOutcome = result
-          if (!result.prepareFailed) {
-            if (ctrl.signal.aborted && !result.fault)
-              result = { ...result, fault: 'task', reason: 'Cancelled or timed out' }
-            result = await finalizeOutcome(j, result, ctrl)
-          }
+          if (!result.prepareFailed) result = await finalizeOutcome(j, result, ctrl)
         }
       } else {
         dispatched = true
@@ -470,7 +467,8 @@ async function accept(a: string) {
           () => event('ready', a),
           !j.workspace.writer
             ? (earlyOutcome) => {
-                if (earlyFinalized || ctrl.signal.aborted) return
+                if (earlyFinalized) return
+                if (ctrl.signal.aborted && applyHostAbort(j, earlyOutcome, ctrl.signal).fault) return
                 let checked: Outcome =
                   (earlyOutcome.deniedOps ?? 0) > 0 && !earlyOutcome.fault
                     ? { ...earlyOutcome, fault: 'policy', verified: false, reason: earlyOutcome.reason ?? 'Tool action denied by policy' }
@@ -513,11 +511,7 @@ async function accept(a: string) {
           (resumable, warning) => event('archived', a, warning, undefined, undefined, resumable),
         )
         executedOutcome = result
-        if (!earlyFinalized) {
-          if (ctrl.signal.aborted && !result.fault)
-            result = { ...result, fault: 'task', reason: 'Cancelled or timed out' }
-          result = await finalizeOutcome(j, result, ctrl)
-        }
+        if (!earlyFinalized) result = await finalizeOutcome(j, result, ctrl)
       }
     } catch (e) {
       const msg = err(e)

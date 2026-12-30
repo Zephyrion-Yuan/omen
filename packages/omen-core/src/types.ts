@@ -244,7 +244,10 @@ export const gitDiffSpec = z.union([
     ),
 ])
 export const contextSpec = z.strictObject({
-  files: z.array(z.string().trim().min(1).max(1024)).max(64).default([]),
+  files: z
+    .array(z.string().min(1).max(1024).refine((s) => s.trim().length > 0, 'File path cannot be blank'))
+    .max(64)
+    .default([]),
   gitDiff: gitDiffSpec.optional(),
   includeWriterDiff: z.boolean().default(false),
 })
@@ -660,6 +663,9 @@ export type ContextEvidence = {
   gitDiffSource?: string
   frozenWriterDigest?: string
   expectedFiles?: number
+  expectedTextFiles?: number
+  expectedMediaFiles?: number
+  mode?: 'none' | 'media' | 'inline' | 'bundle'
   sentFiles?: number
   unchangedFiles?: number
   bundleBytes?: number

@@ -555,10 +555,7 @@ export class Connection {
       this.geminiDataDir = dataDir
       // Upstream runs git ls-files in the sealed bundle to build its repo map.
       const env = { ...process.env }
-      for (const key of [
-        'GIT_DIR', 'GIT_WORK_TREE', 'GIT_OBJECT_DIRECTORY',
-        'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR',
-      ]) delete env[key]
+      for (const key of Object.keys(env)) if (key.startsWith('GIT_')) delete env[key]
       const p = (this.child = spawn(process.env.OMEN_GEMINI_NODE || process.execPath, [this.exe], {
         cwd: this.cwd,
         stdio: 'pipe',

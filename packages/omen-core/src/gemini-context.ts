@@ -50,10 +50,29 @@ export const MAX_DIFF_BYTES = 16 * 1024 * 1024
 
 const MAX_CONTEXT_FILES = 64
 const MAX_CONTEXT_TOTAL_BYTES = 32 * 1024 * 1024
+const PNG_SIGNATURE = Buffer.from('89504e470d0a1a0a', 'hex')
 const CODE_REVIEW_ROLES = new Set(['strict_auditor', 'sanitized_auditor'])
 
 export function isCodeReviewRole(role?: string): boolean {
   return typeof role === 'string' && CODE_REVIEW_ROLES.has(role)
+}
+
+// Match gemini-run-mcp a2b7dd1 sniffBinaryMime on the exact bytes we seal.
+function isNativeMedia(buf: Buffer): boolean {
+  if (buf.length < 4) return false
+  const header = buf.toString('ascii', 0, 12)
+  if (buf.subarray(0, 8).equals(PNG_SIGNATURE)) return true
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return true
+  if (/^(GIF8[79]a|%PDF-|ID3)/.test(header)) return true
+  if (header.startsWith('RIFF') && /^(WEBP|WAVE)$/.test(header.slice(8))) return true
+  if (header.slice(4, 8) === 'ftyp' && /^(isom|iso2|mp41|mp42|avc1|m4v |qt  )$/i.test(header.slice(8)))
+    return true
+  // MPEG audio frame, excluding the UTF-16LE BOM and reserved header fields.
+  return (
+    buf[0] === 0xff && buf[1] !== 0xfe && (buf[1] & 0xe0) === 0xe0 &&
+    (buf[1] & 0x18) !== 0x08 && (buf[1] & 0x06) !== 0 &&
+    (buf[2] & 0xf0) !== 0xf0 && (buf[2] & 0xf0) !== 0 && (buf[2] & 0x0c) !== 0x0c
+  )
 }
 
 function deliveryFailure(ev: ContextEvidence): string | undefined {
@@ -63,12 +82,20 @@ function deliveryFailure(ev: ContextEvidence): string | undefined {
     ((ev.inlineEncodedBytes === 0 && ev.uploadedFiles === 0) ||
       (ev.filesDelivered === 0 && ev.bytesDelivered === 0))
   ) return 'Gemini reported zero context delivery for a non-empty bundle'
+  const expectedText = ev.expectedTextFiles ?? ev.expectedFiles
   if (
-    typeof ev.expectedFiles === 'number' &&
+    typeof expectedText === 'number' &&
     typeof ev.sentFiles === 'number' &&
-    typeof ev.unchangedFiles === 'number' &&
-    ev.sentFiles + ev.unchangedFiles < ev.expectedFiles
-  ) return `Gemini accounted for ${ev.sentFiles + ev.unchangedFiles} of ${ev.expectedFiles} context files`
+    typeof ev.unchangedFiles === 'number'
+  ) {
+    const accounted = ev.sentFiles + ev.unchangedFiles
+    if (accounted < expectedText) return `Gemini accounted for ${accounted} of ${expectedText} text files`
+  }
+  if (ev.expectedMediaFiles && typeof ev.uploadedFiles === 'number') {
+    // In bundle mode one upload is the text manifest, even on an unchanged resume.
+    const media = Math.max(0, ev.uploadedFiles - Number(ev.mode === 'bundle'))
+    if (media < ev.expectedMediaFiles) return `Gemini uploaded ${media} of ${ev.expectedMediaFiles} media files`
+  }
 }
 
 export function hasVerifiedContextEvidence(ev?: ContextEvidence): boolean {
@@ -1570,13 +1597,14 @@ export function prepareGeminiContext(opts: {
     const roots = new Set<string>()
     const pathMap: Record<string, string> = {}
     let totalBytes = 0
+    let expectedMediaFiles = 0
 
     if (ctx?.files !== undefined) {
       if (!Array.isArray(ctx.files)) {
         throw new Error('GEMINI_CONTEXT_INVALID_FILES: context.files must be an array of relative paths')
       }
       for (const raw of ctx.files) {
-        if (typeof raw !== 'string' || raw.trim().length === 0 || raw.includes('\0')) {
+        if (typeof raw !== 'string' || !/\S/.test(raw) || raw.includes('\0')) {
           throw new Error('GEMINI_CONTEXT_INVALID_PATH: file path must be a non-empty relative path')
         }
         if (isAbsolute(raw) || raw.startsWith('/') || raw.startsWith('\\') || /^[A-Za-z]:/.test(raw)) {
@@ -1668,11 +1696,12 @@ export function prepareGeminiContext(opts: {
         )
 
         const sha256 = sha256Hex(buf)
+        if (isNativeMedia(buf)) expectedMediaFiles++
 
         if (realBundleDir && realBundleDirPrefix) {
           // Upstream trims entries, interprets !excludes/globs and normalizes backslashes.
           let name = normalizedRelPath
-          if (name !== name.trim() || /^!|[*?[\]{}\\]/.test(name) || name.length > 1024) {
+          if (/^!|^\s|\s$|[*?[\]{}\\]/.test(name) || name.length > 1024) {
             const base = literalDir + '/' + sha256Hex(name).slice(0, 16)
             name = base
             for (let i = 1; Object.hasOwn(pathMap, name); i++) name = base + '-' + i
@@ -1871,9 +1900,12 @@ export function prepareGeminiContext(opts: {
       sealBundleDirReadOnly(realBundleDir)
     }
 
+    const expectedFiles = resolvedFiles.length + Number(gitDiffBytes > 0)
     const evidence: GeminiContextEvidence = {
       files: fileEvidence,
-      expectedFiles: realBundleDir ? bundleFiles.length : resolvedFiles.length + Number(gitDiffBytes > 0),
+      expectedFiles,
+      expectedTextFiles: expectedFiles - expectedMediaFiles,
+      expectedMediaFiles,
       totalBytes,
       gitDiffBytes,
       ...(gitDiffSha256 !== undefined ? { gitDiffSha256 } : {}),

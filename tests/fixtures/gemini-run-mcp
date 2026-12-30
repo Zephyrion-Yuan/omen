@@ -466,7 +466,17 @@ function valid(value, schema) {
 
 const pendingDelayedRuns = new Map()
 
-// Model the text manifest, line numbers and resume hashes for Omen's sealed inputs.
+function isMedia(buf) {
+  if (buf.length < 4) return false
+  const head = buf.toString('ascii', 0, 12)
+  return /^(89504e470d0a1a0a|ffd8ff)/.test(buf.toString('hex', 0, 8)) ||
+    /^(GIF87a|GIF89a|%PDF-|ID3|RIFF.{4}(WEBP|WAVE))/s.test(head) ||
+    (head.slice(4, 8) === 'ftyp' && /^(isom|iso2|mp41|mp42|avc1|m4v |qt  )$/i.test(head.slice(8))) ||
+    (buf[0] === 255 && buf[1] !== 254 && (buf[1] & 224) === 224 && (buf[1] & 24) !== 8 &&
+      (buf[1] & 6) !== 0 && ![0, 15].includes(buf[2] >> 4) && (buf[2] & 12) !== 12)
+}
+
+// Native attachments bypass the text manifest and resume hashes.
 function prepareContext(args, previous) {
   if (args.cwd !== undefined && !path.isAbsolute(args.cwd)) throw Error('cwd must be an absolute path.')
   const cwd = fs.realpathSync(args.cwd ?? process.cwd())
@@ -489,10 +499,16 @@ function prepareContext(args, previous) {
   if (args.prompt.includes('[DROP_LAST_FILE]')) files.delete([...files].at(-1))
   const syncedFiles = new Map(Object.entries(previous?.syncedFiles ?? {}))
   const sent = [], unchanged = []
+  let media = 0
   for (const name of files) {
     const file = fs.realpathSync(path.resolve(cwd, name))
     if (!file.startsWith(cwd + path.sep)) throw Error('File escapes cwd boundary: ' + name)
     const buf = fs.readFileSync(file)
+    if (isMedia(buf)) {
+      media++
+      continue
+    }
+    if (buf.subarray(0, 8192).includes(0)) throw Error('Unsupported binary file (contains NUL bytes): ' + name)
     const hash = crypto.createHash('sha256').update(buf).digest('hex').slice(0, 16)
     if (syncedFiles.get(name) === hash) {
       unchanged.push(name)
@@ -516,7 +532,7 @@ function prepareContext(args, previous) {
     manifest.push('Unchanged since earlier turn in this session (' + unchanged.length + ' files skipped): ' +
       unchanged.slice(0, 20).join(', ') + more)
   }
-  if (files.size) sections.unshift(manifest.join('\n') + '\n')
+  if (sent.length || unchanged.length) sections.unshift(manifest.join('\n') + '\n')
   const text = sections.join('\n')
   const bundleBytes = Buffer.byteLength(text)
   if (config.maxBundleBytes > 0 && bundleBytes > config.maxBundleBytes) {
@@ -532,10 +548,10 @@ function prepareContext(args, previous) {
   return {
     syncedFiles: Object.fromEntries(syncedFiles),
     stats: {
-      mode: !text ? 'none' : inline ? 'inline' : 'bundle',
+      mode: !text ? (media ? 'media' : 'none') : inline ? 'inline' : 'bundle',
       sentFiles: sent.length, unchangedFiles: unchanged.length, bundleBytes,
       inlinedFiles: inline ? sent.length : 0, inlineEncodedBytes: inline ? encoded : 0,
-      uploadedFiles: text && !inline ? 1 : 0,
+      uploadedFiles: media + Number(Boolean(text) && !inline),
     },
   }
 }
@@ -594,6 +610,7 @@ function handleGeminiRunNow(id, args) {
   }
   let context
   try {
+    if (args.model === 'unknown-model') throw Error('Unknown model "unknown-model". Or pass auto / 16-hex modeId.')
     context = prepareContext(args, previous)
   } catch (e) {
     return toolReply(id, { ok: false, code: 'tool-error', error: e.message })
