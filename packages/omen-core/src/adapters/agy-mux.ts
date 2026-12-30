@@ -7,7 +7,7 @@ import { atomicFast, check, err, prepareFailure } from '../paths.js'
 import { agyPolicy } from '../policy.js'
 import { needsAttribution, toolEvent } from '../tool-events.js'
 import { VERSION } from '../version.js'
-import { classify, promptFailure, rejection, withTransportUncertainty } from './engines.js'
+import { classify, disconnectSignal, promptFailure, rejection, withTransportUncertainty } from './engines.js'
 
 export const AGY_UPGRADE =
   'Agy requires ACP v1 with session management. Run "agy update" and restart Omen.'
@@ -29,6 +29,7 @@ type Lane = {
   tools: Map<string, ToolIdentity>
   denied: number
   fault?: Outcome['fault']
+  disconnectReason?: string
   oversized?: boolean
   oversizeError?: string
   sessionId?: string
@@ -217,7 +218,12 @@ export class AgyMux {
       }
       return
     }
-    if (!lane?.promptId || !this.pending.has(lane.promptId) || lane.oversized) return
+    if (lane?.promptId === undefined || !this.pending.has(lane.promptId)) return
+    if (u.sessionUpdate === 'error') {
+      lane.disconnectReason ??= disconnectSignal(u.error || u)
+      return
+    }
+    if (lane.oversized) return
     if (u.sessionUpdate === 'agent_message_chunk' && u.content?.type === 'text') {
       check(typeof u.content.text === 'string', 'Invalid Agy response chunk')
       if (lane.transcript.length + u.content.text.length > MAX_RECORD) {
@@ -324,7 +330,8 @@ export class AgyMux {
     }
     signal?.addEventListener('abort', abort, { once: true })
     try {
-      return await Promise.race([this.turn(j, lane, started, signal), beforePrompt])
+      const out = await Promise.race([this.turn(j, lane, started, signal), beforePrompt])
+      return out.fault ? withTransportUncertainty(out, lane.disconnectReason) : out
     } finally {
       signal?.removeEventListener('abort', abort)
     }
@@ -433,7 +440,7 @@ export class AgyMux {
       const rpcFault = lane.promptId && e instanceof RpcError ? promptFailure(e.detail) : undefined
       if (e instanceof RpcError && e.detail.code === -32601) {
         this.drain(AGY_UPGRADE)
-        if (!rpcFault?.uncertain) return prepareFailure(AGY_UPGRADE)
+        if (!rpcFault?.uncertain && !lane.disconnectReason) return prepareFailure(AGY_UPGRADE)
       }
       if (!lane.promptId) {
         // ACP can require sign-in during session/new, before any billable prompt.

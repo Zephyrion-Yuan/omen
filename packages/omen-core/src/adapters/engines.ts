@@ -18,7 +18,12 @@ import { toolEvent } from '../tool-events.js'
 
 type Event = Record<string, any>
 type Emit = (e: Event) => void
-const providerEof = /(?:eligibility check|checking eligibility|connect(?:ion)?|transport|network|(?:get|post) ["']?https?:\/\/|request failed|stream closed)[\s\S]*\beof\b/i
+const providerEof = /(?:eligibility check|checking eligibility|connect(?:ion)?|transport|network|(?:get|post) ["']?https?:\/\/|request failed|stream closed|read(?:ing)? from (?:the )?server)[\s\S]*\beof\b/i
+
+function unexpectedEof(detail: string) {
+  return /\bunexpected EOF\b/i.test(detail) &&
+    !/\b(?:command|stdout|stderr|file|parse|parsing|syntax error)\b/i.test(detail)
+}
 
 export function classify(error: Event): Pick<Outcome, 'fault' | 'reason' | 'delay'> {
   const e = error?.error || error || {}
@@ -97,7 +102,7 @@ export function classify(error: Event): Pick<Outcome, 'fault' | 'reason' | 'dela
     status === 502 ||
     status === 504 ||
     (status >= 520 && status <= 524) ||
-    /^unexpected EOF$/i.test(reason.trim()) ||
+    unexpectedEof(reason) ||
     match(providerEof) ||
     match(/\bconnection (?:reset|closed|aborted|terminated|refused)\b/) ||
     match(
@@ -113,7 +118,7 @@ export function classify(error: Event): Pick<Outcome, 'fault' | 'reason' | 'dela
   return { fault, reason, delay: Number.isFinite(delay) && delay > 0 ? delay : undefined }
 }
 
-const disconnect = /\b(?:ECONNRESET|ECONNABORTED|ECONNREFUSED|EPIPE|ETIMEDOUT|socket hang up|stream closed|connection (?:reset|closed|aborted|terminated|refused)|(?:response)?stream ?disconnected)\b/i
+const disconnect = /\b(?:ECONNRESET|ECONNABORTED|ECONNREFUSED|EPIPE|ETIMEDOUT|UND_ERR_SOCKET|other side closed|premature close|socket hang up|stream closed|connection (?:reset|closed|aborted|terminated|refused)|(?:response)?stream ?disconnected)\b/i
 
 export function disconnectSignal(error: Event, extra?: RegExp) {
   for (const e of [error, error?.error, error?.data, error?.error?.data]) {
@@ -127,8 +132,8 @@ export function disconnectSignal(error: Event, extra?: RegExp) {
     const signal = disconnect.exec(detail) ?? extra?.exec(detail)
     if (signal) return signal[0]
     if (!/\beof\b/i.test(detail)) continue
-    if (providerEof.test(detail) || fields.some((v) => typeof v === 'string' && /^unexpected EOF$/i.test(v.trim())))
-      return 'transport: EOF'
+    if (fields.some((v) => typeof v === 'string' && unexpectedEof(v))) return 'unexpected EOF'
+    if (providerEof.test(detail)) return 'transport: EOF'
   }
 }
 
@@ -403,6 +408,8 @@ export async function openCode(
           }
           const d = x.data ?? x.properties ?? {}
           emit(x)
+          if (x.type === 'error' && submitted && !settled)
+            transportReason ??= disconnectSignal(d.error || d)
           if (x.type === 'permission.rejected' || x.type === 'session.permission.rejected') {
             deniedOps++
             cancel()
@@ -454,12 +461,12 @@ export async function openCode(
       settled = true
     }
     if (shared && disconnected && !sawTerminal && !deniedOps && !rejected)
-      return {
+      return withTransportUncertainty({
         answer: '',
         fault: 'host_lost',
         uncertain: true,
         reason: 'Lost OpenCode stream',
-      }
+      }, transportReason)
     // Durable tool parts can outlive missed SSE notifications, even on a failed turn.
     let msgs: Event[] = []
     try {
@@ -532,12 +539,12 @@ export async function openCode(
             return withTransportUncertainty(promptFailure(ev.data || {}), transportReason)
         }
       } catch {}
-      return {
+      return withTransportUncertainty({
         answer: '',
         uncertain: true,
         fault: 'transport',
         reason: 'Missing completed OpenCode message',
-      }
+      }, transportReason)
     }
     check(
       reply.model?.id === e.model && reply.model?.providerID === e.provider,

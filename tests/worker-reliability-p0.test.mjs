@@ -86,8 +86,8 @@ async function lanes(t, jobs, earlyUsage = {}) {
     privateDir(dir(j.attempt))
     const ctrl = new AbortController()
     const result = box.run(j, ctrl.signal, () => {}, () => {})
-    const emit = (method, params) => send({
-      method, params: { threadId: j.session ?? 's' + i, turnId: 'turn', ...params },
+    const emit = (method, params, eventId) => send({
+      method, eventId, params: { threadId: j.session ?? 's' + i, turnId: 'turn', ...params },
     })
     const end = (status, error, items) => emit('turn/completed', { turn: { id: 'turn', status, error, items } })
     const usage = (inputTokens, outputTokens, eventId) =>
@@ -308,6 +308,31 @@ function agyReader(t, prompt) {
   })
   return new AgyMux(child)
 }
+
+test('Agy keeps scoped disconnects through unsuccessful prompt replies only', async (t) => {
+  const params = { sessionId: 's' }
+  const error = { method: 'session/update', params: { ...params,
+    update: { sessionUpdate: 'error', error: { message: 'premature close' } } } }
+  for (const [end, fault] of [
+    ['cancelled', 'task'], ['denied', 'policy'], ['oversized', 'task'], ['unsupported', 'unsupported_tool'],
+    ['rpc', 'overload'], ['missing method', 'unknown'], ['channel', 'host_lost'], ['end_turn', undefined],
+  ]) {
+    const mux = agyReader(t, (id, send, stdout) => {
+      if (end === 'oversized') mux.sessions.get('s').oversized = true
+      send(error)
+      if (end === 'denied') send({ id: 99, method: 'session/request_permission', params })
+      if (end === 'unsupported') send({ id: 99, method: 'unknown', params })
+      if (end === 'rpc') return send({ id, error: { status: 503 } })
+      if (end === 'missing method') return send({ id, error: { code: -32601 } })
+      if (end === 'channel') return stdout.end()
+      send({ id, result: { stopReason: end === 'cancelled' ? end : 'end_turn' } })
+    })
+    const out = await mux.run({ session: 's', attempt: 'a', workspace: {}, endpoint: { model: 'm' } }, () => {})
+    assert.equal(out.fault, fault)
+    assert.equal(!!out.uncertain, !!fault)
+    if (fault) assert.match(out.reason, /premature close/)
+  }
+})
 
 test('Agy preserves ACP channel loss after a permission denial', async (t) => {
   const mux = agyReader(t, (_id, send, stdout) => {
@@ -564,6 +589,34 @@ test('OpenCode reconciles nested disconnects hidden behind a 503 message', async
   }
 })
 
+test('OpenCode reconciles socket loss from an HTTP body or an active session error', async (t) => {
+  const run = openCodeFixture(t)
+  const { a, b, db, cfg } = fixture(t)
+  const body = '{"message":"fetch failed","cause":{"code":"UND_ERR_SOCKET","message":"other side closed"}}'
+  const error = { type: 'error', data: { sessionID: 's', error: { message: 'other side closed' } } }
+  for (const [job, scenario, reason] of [
+    [a, { body }, /UND_ERR_SOCKET/], [b, { events: [error] }, /other side closed/],
+  ]) {
+    const out = await run({ status: 503, ...scenario })
+    assert.ok(out.uncertain && out.fault === 'overload')
+    assert.match(out.reason, reason)
+    db.finish(job, { ...out, measuredMicroUsd: 12 }, cfg)
+    assert.equal(db.task(job.task).phase, 'reconcile')
+  }
+  const failed = executionFailed({ status: 429 })
+  for (const terminal of [failed, permission, interrupted]) {
+    const out = await run({ events: [error, terminal] })
+    assert.ok(out.uncertain)
+    assert.match(out.reason, /other side closed/)
+  }
+  const clean = await run({ before: (send) => send(error), events: [failed, error] })
+  assert.ok(!clean.uncertain)
+  const reply = { id: 'm', type: 'assistant', model: { id: 'm', providerID: 'p' }, finish: 'stop',
+    content: [{ type: 'text', text: 'ok' }] }
+  const recovered = await run({ events: [error, { type: 'session.execution.succeeded' }], messages: [reply] })
+  assert.ok(!recovered.uncertain && !recovered.fault && recovered.answer === 'ok')
+})
+
 test('OpenCode failed executions reconcile on missing durable evidence or stream loss', async (t) => {
   const run = openCodeFixture(t)
   const { a, b, db, cfg } = fixture(t)
@@ -775,6 +828,7 @@ function testRetryableDisconnect(status, error, reason) {
 test('Codex disconnect details and error variants independently signal transport loss', async (t) => {
   const { a } = fixture(t)
   for (const detail of [{ code: 'ECONNREFUSED' }, { additionalDetails: reconnect.additionalDetails },
+    { message: 'error reading from server: EOF' }, { message: 'upstream: unexpected EOF' },
     { codexErrorInfo: JSON.stringify(reconnect.codexErrorInfo) },
     ...['responseStreamDisconnected', 'connectionFailed', 'httpConnectionFailed', 'streamDisconnected', 'networkError']
       .map(key => ({ codexErrorInfo: { [key]: {} } }))]) {
@@ -819,10 +873,25 @@ test('Codex reconciles provider EOF even with a retryable terminal status', asyn
   }
 })
 
+test('Codex reconciles server-read EOF behind numeric and symbolic overloads', async (t) => {
+  const { a, b, db, cfg } = fixture(t)
+  const message = 'rpc error: code = Unavailable desc = error reading from server: unexpected EOF'
+  for (const [job, status] of [[a, 503], [b, 'UNAVAILABLE']]) {
+    const [lane] = await lanes(t, [job])
+    lane.usage(10, 2)
+    lane.end('failed', { status, message })
+    const out = await lane.result
+    assert.deepEqual([out.fault, out.uncertain, out.reason], ['transport', true, message])
+    db.finish(job, out, cfg)
+    assert.equal(db.task(job.task).phase, 'reconcile')
+  }
+})
+
 test('definitive provider rejections alone do not imply a disconnect', async (t) => {
   const { a } = fixture(t)
   for (const [error, fault] of [[{ status: 429 }, 'limit'], [{ status: 503 }, 'overload'],
     [{ message: 'command returned EOF' }, 'unknown'], [{ status: 503, message: 'parse file: unexpected EOF' }, 'overload'],
+    [{ status: 429, message: 'command output: unexpected EOF' }, 'limit'],
     [{ status: 401 }, 'auth'], [{ message: 'billing' }, 'billing']]) {
     const [x] = await lanes(t, [a])
     x.end('failed', error)
@@ -865,6 +934,48 @@ test('late completion of an older final item leaves the latest draft unfinished'
     assert.equal(out.answer, '')
     assert.match(out.recoveryHint, /partial/)
   }
+})
+
+test('Codex never promotes known commentary through live or terminal phase changes', async (t) => {
+  const { a } = fixture(t)
+  const legacy = { type: 'agentMessage', id: 'A', text: 'working', phase: null }
+  const comment = { ...legacy, phase: 'commentary' }
+  const final = { ...legacy, phase: 'final_answer' }
+  for (const [start, completion, items] of [
+    [comment, legacy, undefined], [comment, final, [legacy]], [legacy, comment, [final]],
+    [legacy, legacy, [comment]], [legacy, legacy, [legacy, comment]],
+  ]) {
+    const [lane] = await lanes(t, [a])
+    lane.emit('item/started', { item: start })
+    lane.emit('item/completed', { item: completion })
+    lane.end('completed', undefined, items)
+    const out = await lane.result
+    assert.equal(out.answer, '')
+    assert.equal(out.activity.finalMessageCompletedAt, undefined)
+  }
+})
+
+test('Codex ignores replayed deltas and late text while allowing a newer draft', async (t) => {
+  const { a, b } = fixture(t)
+  const [x, y] = await lanes(t, [a, b])
+  const item = { type: 'agentMessage', phase: 'final_answer', id: 'A' }
+  for (const lane of [x, y]) {
+    lane.emit('item/started', { item })
+    lane.emit('item/agentMessage/delta', { itemId: 'A', delta: 'ok', eventId: 'd' })
+    lane.emit('item/agentMessage/delta', { itemId: 'A', delta: 'ok', id: 'd' })
+    lane.emit('item/completed', { item: { ...item, text: 'ok' } })
+    lane.emit('item/started', { item: { type: 'reasoning' } })
+    lane.emit('item/agentMessage/delta', { item, delta: 'late' })
+  }
+  for (let i = 0; i < 2; i++)
+    y.emit('item/agentMessage/delta', { itemId: 'B', delta: 'new', phase: 'final_answer' }, 0)
+  x.end('interrupted')
+  y.end('interrupted')
+  const done = await x.result, draft = await y.result
+  assert.deepEqual([done.answer, done.activity.finalAnswerChars, done.activity.stage], ['ok', 2, 'reasoning'])
+  assert.ok(done.activity.finalMessageCompletedAt && !done.recoveryHint)
+  assert.deepEqual([draft.answer, draft.activity.finalAnswerChars, draft.activity.stage], ['', 3, 'drafting_final'])
+  assert.equal(draft.activity.finalMessageCompletedAt, undefined)
 })
 
 test('a newer legacy answer supersedes a completed legacy message', async (t) => {
@@ -986,12 +1097,31 @@ test('Codex usage subtracts resume history, deduplicates snapshots and counts re
     fallback.emit('thread/tokenUsage/updated', { tokenUsage: { last: { inputTokens } } })
   for (const lane of [empty, fallback]) lane.end('completed')
   assert.equal((await empty.result).usageReliable, false)
-  assert.equal((await fallback.result).usage.inputTokens, 10)
+  assert.equal((await fallback.result).usage.inputTokens, 14)
   const [mixed] = await lanes(t, [{ ...a, session: 'resume', previousUsage: { inputTokens: 80 } }])
   for (const tokenUsage of [{ total: { inputTokens: 100 } }, { last: { inputTokens: 7 } },
     { total: { inputTokens: 120 } }]) mixed.emit('thread/tokenUsage/updated', { tokenUsage })
   mixed.end('completed')
   assert.equal((await mixed.result).usage.inputTokens, 40)
+})
+
+test('only a stable ID deduplicates last-only usage after a newer total', async (t) => {
+  const { a, b } = fixture(t)
+  const [x, y] = await lanes(t, [a, b])
+  for (const [lane, eventId] of [[x, undefined], [y, 'same']]) {
+    const update = { eventId, tokenUsage: { last: { inputTokens: 10, outputTokens: 2 } } }
+    lane.usage(100, 20)
+    lane.emit('thread/tokenUsage/updated', update)
+    lane.usage(110, 22)
+    lane.emit('thread/tokenUsage/updated', update)
+    lane.end('completed')
+  }
+  const fresh = await x.result, replay = await y.result
+  assert.equal(fresh.usageReliable, false)
+  assert.deepEqual(fresh.usage, { inputTokens: 120, outputTokens: 24 })
+  assert.equal(charge(a.endpoint, fresh).method, 'unconfirmed')
+  assert.equal(replay.usageReliable, true)
+  assert.deepEqual(replay.usage, { inputTokens: 110, outputTokens: 22 })
 })
 
 test('an unpriced Codex turn ending with last-only usage cannot seed a stale resume baseline', async (t) => {
