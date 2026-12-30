@@ -2,7 +2,7 @@ const discovery = /\/(?:startupStatus\/[^/]+|status\/updated|list[^/]*)$/i
 const invocation = /tool|call|(?:^|[./])action|command|shell|fileChange|webSearch|webFetch|read_url/i
 const remote = /remote|mcp|browser|web|external|plugin|read_url/i
 const local = /^(?:commandExecution|localShell|fileChange|shell|bash|read|write|edit|patch|grep|glob|search|find|list|view|apply_patch|read_file|write_file|edit_file|list_dir|run_command)$/i
-const envelope = /^(?:item|tool|session|message|part|started|completed|called|updated|done|outputDelta)$/i
+const envelope = /^(?:item|tool|session|message|part|started|completed|called|updated|done|outputDelta|terminalInteraction)$/i
 const agyTool = /^agy\.tool\.(?:pending|in_progress|completed|failed|denied|cancelled|update|started|updated)$/
 
 // Inspect execution identities only. Arguments, message text and discovery lists

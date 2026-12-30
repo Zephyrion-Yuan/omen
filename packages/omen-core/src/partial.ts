@@ -17,7 +17,6 @@ type Options = {
 }
 export type PartialRequest = Options & { mode: 'read-partial'; signal: AbortSignal }
 type Draft = { chars: number; window: string; seen?: Set<string | number> }
-type Item = { type: string; phase?: string; draft?: Draft }
 type Flags = {
   gapsDetected?: true
   outOfOrderDetected?: true
@@ -25,10 +24,6 @@ type Flags = {
   identityAmbiguous?: true
 }
 const id = (v: unknown): v is string => typeof v === 'string' && v.trim().length > 0
-function contradicts(item: any, prior?: Item) {
-  return prior && ((item?.type !== undefined && item.type !== prior.type) ||
-    (item?.phase !== undefined && item.phase !== prior.phase))
-}
 
 // The task may already point to another attempt. Only use this attempt's result
 // for metadata, never for draft content or a verification decision.
@@ -61,7 +56,20 @@ export async function readPartial(opts: Options) {
   let activeThread = thread, activeTurn = opts.turnId
   let ended = false, seq = -1
   // Map order is start order. Only live final messages get a page window.
-  const items = new Map<string, Item>()
+  const items = new Map<string, Draft | undefined>()
+  // Suppressed rows can establish identity, but cannot start or complete a draft.
+  const itemClaims = new Map<string, { type?: string; phase?: string | null }>()
+  function claim(key: string, type?: string, phase?: string | null) {
+    const prior = itemClaims.get(key)
+    if (!prior) itemClaims.set(key, { type, phase })
+    else if ((type !== undefined && prior.type !== undefined && type !== prior.type) ||
+             (phase !== undefined && prior.phase !== undefined && phase !== prior.phase))
+      flags.identityAmbiguous = true
+    else {
+      prior.type ??= type
+      if (prior.phase === undefined) prior.phase = phase
+    }
+  }
   function advance(n?: number) {
     if (n === undefined) return true
     if (!Number.isSafeInteger(n) || n < 0) {
@@ -108,24 +116,26 @@ export async function readPartial(opts: Options) {
     activeThread ??= sid
     activeTurn ??= tid
     const key = delta ? p.itemId : item?.id
-    const prior = items.get(key)
     if (turn) {
       const terminal = p.turn?.items
-      if (method === 'turn/completed' && Array.isArray(terminal) && terminal.some((v) =>
-          (v?.threadId !== undefined && v.threadId !== sid) || (v?.turnId !== undefined && v.turnId !== tid) ||
-          contradicts(v, items.get(v?.id)))) {
+      if (method === 'turn/completed' && Array.isArray(terminal)) {
+        for (const v of terminal) {
+          if ((v?.threadId !== undefined && v.threadId !== sid) || (v?.turnId !== undefined && v.turnId !== tid))
+            flags.identityAmbiguous = true
+          if (id(v?.id)) claim(v.id, v.type, v.phase)
+        }
+      }
+    } else {
+      if (!id(key) || (item?.id !== undefined && item.id !== key) ||
+          (p.itemId !== undefined && p.itemId !== key) ||
+          (started && (!id(item.type) || (item.type === 'agentMessage' && item.phase != null && !id(item.phase))))) {
         flags.identityAmbiguous = true
         return
       }
-    } else if (!id(key) || (item?.id !== undefined && item.id !== key) ||
-        (p.itemId !== undefined && p.itemId !== key) ||
-        (started && (!id(item.type) || (item.type === 'agentMessage' && !id(item.phase)) ||
-          (prior && item.phase !== prior.phase))) ||
-        (delta && prior?.type !== 'agentMessage') ||
-        (p.phase !== undefined && p.phase !== (prior ? prior.phase : item?.phase)) ||
-        contradicts(item, prior)) {
-      flags.identityAmbiguous = true
-      return
+      const phase = started && item.type === 'agentMessage' ? item.phase ?? null : item?.phase
+      if (item) claim(key, item.type, phase)
+      if (delta || p.phase !== undefined) claim(key, delta ? 'agentMessage' : undefined, p.phase)
+      if (delta && !items.has(key)) flags.identityAmbiguous = true
     }
     if (!ordered) return
     if (ended) {
@@ -138,17 +148,17 @@ export async function readPartial(opts: Options) {
     }
     if (started) {
       const { type, phase } = item
-      if (!prior) {
+      if (!items.has(key)) {
         const final = type === 'agentMessage' && phase === 'final_answer'
-        items.set(key, { type, phase, draft: final ? { chars: 0, window: '' } : undefined })
+        items.set(key, final ? { chars: 0, window: '' } : undefined)
       }
       return
     }
     if (method === 'item/completed') {
-      if (prior) delete prior.draft
+      if (items.has(key)) items.set(key, undefined)
       return
     }
-    const draft = prior?.draft
+    const draft = items.get(key)
     if (!draft) return
     if (typeof p.delta !== 'string') {
       flags.gapsDetected = true
@@ -221,7 +231,7 @@ export async function readPartial(opts: Options) {
   }
   signal?.throwIfAborted()
   let latest: Draft | undefined, itemId: string | undefined
-  for (const [key, { draft }] of items) {
+  for (const [key, draft] of items) {
     if (draft) {
       latest = draft
       itemId = key

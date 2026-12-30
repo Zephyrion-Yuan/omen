@@ -1,5 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { rmSync } from 'node:fs'
 import { PassThrough } from 'node:stream'
 import { setImmediate as tick } from 'node:timers/promises'
 import { AgyMux, MAX_RECORD } from '../dist/adapters/agy-mux.js'
@@ -12,6 +13,8 @@ import { Router, initial } from '../dist/registry.js'
 import { Store } from '../dist/storage/store.js'
 import { config, endpoint, requests } from '../dist/types.js'
 import { layout, eligible } from '../dist/pool.js'
+import { dir, id, privateDir } from '../dist/paths.js'
+import { journal } from '../dist/sandbox.js'
 import { children } from '../dist/workflow.js'
 
 const job = {
@@ -236,6 +239,38 @@ test('a session authentication error is distinguishable from a billable prompt f
   assert.equal(result.fault, 'auth')
   assert.equal(result.prepareFailed, true)
   assert.equal(f.frames('session/prompt').length, 0)
+})
+
+test('sparse ACP tool updates inherit identity only within their lane and call', async (t) => {
+  const f = fixture(t)
+  const lanes = Array.from({ length: 3 }, () => {
+    const j = { ...job, attempt: id() }
+    const folder = privateDir(dir(j.attempt))
+    t.after(() => rmSync(folder, { recursive: true, force: true }))
+    const record = journal(j), events = []
+    const result = f.mux.run(j, (event) => {
+      events.push(event)
+      record(event)
+    })
+    return { result, record, events }
+  })
+  await tick()
+  const start = {
+    sessionUpdate: 'tool_call', toolCallId: 'read-1', kind: 'read', title: 'read_file', status: 'in_progress',
+  }
+  const done = { sessionUpdate: 'tool_call_update', toolCallId: 'read-1', status: 'completed' }
+  f.update('session1', start)
+  f.update('session2', { ...start, toolCallId: 'other' })
+  f.update('session2', done)
+  f.update('session3', { ...start, title: 'send_email' })
+  f.update('session3', { ...done, title: 'read_file' })
+  f.update('session1', done)
+  for (const prompt of f.frames('session/prompt')) f.reply(prompt, { stopReason: 'end_turn' })
+  const outcomes = await Promise.all(lanes.map(async ({ record, result }) => record.outcome(await result)))
+  assert.deepEqual(outcomes.map((o) => o.possiblyExternal), [false, true, true])
+  assert.deepEqual(lanes[0].events.at(-1).data,
+    { tool: 'read_file', toolCallID: 'read-1', kind: 'read', status: 'completed' })
+  assert.equal(lanes[2].events.at(-1).data.tool, 'send_email')
 })
 
 test('a denied tool stays a policy failure even with a final answer', async (t) => {

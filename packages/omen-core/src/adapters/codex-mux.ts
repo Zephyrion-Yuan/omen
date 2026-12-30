@@ -37,12 +37,18 @@ class AttemptUsage {
   private baselineMissing = false
   private broken = false
   private segmentUnresolved = false
+  private minRequired: Counts = {}
   private cacheExpected = false
+  private baselineKeys = new Set<string>()
+  private baselineTotals = new Set<string>()
   private seenEventIds = new Set<string | number>()
   private seen = new Set<string>()
 
+  private get unresolved() {
+    return this.segmentUnresolved || Object.keys(this.minRequired).length > 0
+  }
   get reliable() {
-    return this.seen.size > 0 && !this.baselineMissing && !this.broken && !this.segmentUnresolved
+    return this.seen.size > 0 && !this.baselineMissing && !this.broken && !this.unresolved
   }
   invalidate() {
     this.baselineMissing = true
@@ -55,7 +61,11 @@ class AttemptUsage {
     return false
   }
   recordBaseline(snapshot: Frame, eventId?: string | number) {
-    if (!this.duplicate(eventId)) this.watermark = { ...this.previous, ...counts(snapshot?.total) }
+    if (this.duplicate(eventId)) return
+    const total = counts(snapshot?.total), last = counts(snapshot?.last)
+    this.baselineKeys.add(JSON.stringify({ total, last }))
+    if (total) this.baselineTotals.add(JSON.stringify(total))
+    this.watermark = { ...this.previous, ...total }
   }
   update(snapshot: Frame, eventId?: string | number) {
     if (this.duplicate(eventId)) return
@@ -68,13 +78,21 @@ class AttemptUsage {
       return
     }
     const reset = total && prev && Object.keys(total).some((k) => total[k] < prev[k])
+    // An ID-less replay of resume history can look exactly like a confirmed reset.
+    if (reset && eventId === undefined && this.baselineTotals.has(JSON.stringify(total))) {
+      this.broken = true
+      return
+    }
     // Once counters reset, no later snapshot can repair the preceding segment.
-    if (reset && (this.segmentUnresolved || !Object.keys(total).every((k) => last?.[k] === total[k])))
+    if (reset && (this.unresolved || !Object.keys(total).every((k) => last?.[k] === total[k])))
       this.broken = true
     const key = JSON.stringify({ total, last })
-    if (eventId === undefined && this.seen.has(key)) return
     const first = !this.seen.size
-    if (reset) this.seen.clear()
+    if (eventId === undefined && (this.seen.has(key) || (first && this.baselineKeys.has(key)))) return
+    if (reset) {
+      this.seen.clear()
+      this.minRequired = {}
+    }
     this.seen.add(key)
     this.cacheExpected ||= prev?.cachedInputTokens !== undefined || (last?.cachedInputTokens ?? 0) > 0
     if (!total) {
@@ -86,8 +104,8 @@ class AttemptUsage {
     }
     this.estimated = undefined
     for (const [k, n] of Object.entries(total)) {
-      let baseline = reset ? 0 : prev?.[k]
-      if (this.job.session && baseline === undefined) {
+      let baseline = reset ? 0 : prev?.[k] ?? (this.job.session ? undefined : 0)
+      if (baseline === undefined) {
         // Only the first generation can reveal the pre-turn watermark.
         if (first && last?.[k] !== undefined && last[k] <= n) baseline = n - last[k]
         else {
@@ -95,25 +113,28 @@ class AttemptUsage {
           baseline = n
         }
       }
-      this.cumulative[k] = (this.cumulative[k] ?? 0) + (n - (baseline ?? 0))
+      const growth = n - baseline
+      this.cumulative[k] = (this.cumulative[k] ?? 0) + growth
+      if (last?.[k] !== undefined && growth < last[k])
+        this.minRequired[k] = Math.max(this.minRequired[k] ?? 0, baseline + last[k])
+      else if (!reset && this.minRequired[k] !== undefined && n >= this.minRequired[k]) delete this.minRequired[k]
     }
     // Keep omitted watermarks for later deltas, but require fresh billable fields to settle.
-    const shortGrowth = !reset && prev && last && Object.keys(total).some((k) =>
-      prev[k] !== undefined && last[k] !== undefined && total[k] - prev[k] < last[k])
-    if (!completeUsage(total) || !completeUsage(this.cumulative) || shortGrowth ||
-        (this.cacheExpected && total.cachedInputTokens === undefined))
-      this.segmentUnresolved = true
-    else if (!reset) this.segmentUnresolved = false
+    this.segmentUnresolved = !completeUsage(total) || !completeUsage(this.cumulative) ||
+      (this.cacheExpected && total.cachedInputTokens === undefined) ||
+      Object.entries(last ?? {}).some(([k, n]) => n > 0 && total[k] === undefined)
     this.watermark = reset ? total : { ...prev, ...total }
   }
 }
 
-const disconnect = /ECONNRESET|ECONNABORTED|EPIPE|ETIMEDOUT|socket hang up|stream closed|connection (?:reset|closed)|network error|disconnected|unexpected EOF/i
+const disconnect = /ECONNRESET|ECONNABORTED|EPIPE|ETIMEDOUT|socket hang up|stream closed|connection (?:reset|closed)|(?:http)?connection ?failed|network ?error|(?:(?:response)?stream ?)?disconnected|unexpected EOF/i
 
 function turnFailure(error: Frame): Partial<Outcome> {
   const failure = classify(error)
   const e = error.error ?? error
-  const signal = disconnect.exec([e.code, e.errorCode, e.data?.code, e.message, failure.reason].join(' '))
+  const signal = disconnect.exec([e.code, e.errorCode, e.data?.code, e.message,
+    JSON.stringify(e.codexErrorInfo ?? e.data?.codexErrorInfo), e.additionalDetails,
+    e.data?.additionalDetails, failure.reason].join(' '))
   if (!signal && failure.fault !== 'transport') return failure
   const reason = signal && !disconnect.test(failure.reason ?? '') ? signal[0] + ' - ' + failure.reason : failure.reason
   return { ...failure, fault: 'transport', reason, uncertain: true }
@@ -141,8 +162,9 @@ type Call = {
   tokens: AttemptUsage
   activity: NonNullable<Outcome['activity']>
   activeFinalItemId?: string
-  finalItems?: Set<string>
-  seenMessages?: Set<string>
+  activeFinalOrder: number
+  messageOrder: Map<string, number>
+  nextMessageOrder: number
   turnCompleted?: boolean
   quota?: Outcome['quota']
   cancelled?: boolean
@@ -156,26 +178,29 @@ function unattributed(c: Call, method: string) {
 function isAnswer(item: Frame) {
   return item?.type === 'agentMessage' && item.phase !== 'commentary' && typeof item.text === 'string'
 }
+function messageOrder(c: Call, id?: string) {
+  if (typeof id !== 'string') return ++c.nextMessageOrder
+  if (!c.messageOrder.has(id)) c.messageOrder.set(id, ++c.nextMessageOrder)
+  return c.messageOrder.get(id)!
+}
 function startFinal(c: Call, id?: string) {
-  // A phased delta can introduce an item before its start notification.
-  if (id) {
-    if (c.finalItems?.has(id)) return
-    c.finalItems ??= new Set()
-    c.finalItems.add(id)
-  }
+  // A phased delta or completion can introduce an item before its start.
+  const order = messageOrder(c, id)
+  if (order < c.activeFinalOrder) return false
+  if (order === c.activeFinalOrder) return true
+  c.activeFinalOrder = order
   c.activeFinalItemId = id
   c.answer = ''
   c.activity.finalAnswerChars = 0
   c.activity.finalMessageCompletedAt = undefined
   c.activity.stage = 'drafting_final'
+  return true
 }
 function activity(c: Call, method: string, a: Frame) {
   const now = Date.now(), state = c.activity, item = a.item
   state.lastHeartbeatAt = now
-  if (method === 'item/started' && item?.type === 'agentMessage' && typeof item.id === 'string') {
-    c.seenMessages ??= new Set()
-    c.seenMessages.add(item.id)
-  }
+  if (method === 'item/started' && item?.type === 'agentMessage' && typeof item.id === 'string')
+    messageOrder(c, item.id)
   if (method !== 'item/agentMessage/delta' && toolEvent(method, a)) {
     state.lastCommandAt = now
     state.stage = method === 'item/completed' ? 'reasoning' : 'tool'
@@ -183,10 +208,7 @@ function activity(c: Call, method: string, a: Frame) {
     state.stage = 'reasoning'
   } else if (item?.type === 'agentMessage' && method !== 'item/agentMessage/delta') {
     if (method === 'item/started' && item.phase === 'final_answer') startFinal(c, item.id)
-    if (method === 'item/completed' && isAnswer(item)) {
-      if (c.activeFinalItemId && item.id !== c.activeFinalItemId &&
-          (c.seenMessages?.has(item.id) || c.finalItems?.has(item.id))) return
-      startFinal(c, item.id)
+    if (method === 'item/completed' && isAnswer(item) && startFinal(c, item.id)) {
       c.answer = item.text
       state.finalMessageCompletedAt = now
     }
@@ -236,6 +258,7 @@ export class CodexMux {
     return new Promise((resolve) => {
       const c: Call = {
         j, emit, started, resolve, answer: '', tokens: new AttemptUsage(j),
+        messageOrder: new Map(), nextMessageOrder: 0, activeFinalOrder: 0,
         activity: { stage: 'reasoning', finalAnswerChars: 0 },
       }
       this.calls.set(j.attempt, c)

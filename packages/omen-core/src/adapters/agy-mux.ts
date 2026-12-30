@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import type { Job, Outcome } from '../types.js'
 import { atomicFast, check, err, prepareFailure } from '../paths.js'
 import { agyPolicy } from '../policy.js'
+import { toolEvent } from '../tool-events.js'
 import { VERSION } from '../version.js'
 import { classify, rejection } from './engines.js'
 
@@ -13,6 +14,7 @@ export const AGY_UPGRADE =
 export const MAX_RECORD = 16 * 1024 * 1024
 const SETUP_MS = 20000
 type Frame = Record<string, any>
+type ToolIdentity = { tool?: string; kind?: string }
 type Pending = {
   resolve: (value: Frame) => void
   reject: (e: Error) => void
@@ -24,6 +26,7 @@ type Lane = {
   lastAnswer: string
   transcript: string
   segmentBreak: boolean
+  tools: Map<string, ToolIdentity>
   denied: number
   fault?: Outcome['fault']
   oversized?: boolean
@@ -233,7 +236,15 @@ export class AgyMux {
       lane.emit({ type: 'agy.text.delta', sessionID: sid, data: { delta: u.content.text } })
     } else if (u.sessionUpdate === 'tool_call' || u.sessionUpdate === 'tool_call_update') {
       lane.segmentBreak = true
-      const name = u._meta?.antigravity?.toolName ?? u.title ?? u.kind
+      const id = u.toolCallId
+      const prior = typeof id === 'string' ? lane.tools.get(id) : undefined
+      const rawName = u._meta?.antigravity?.toolName ?? u.title
+      const kind = u.kind ?? prior?.kind
+      let identity: ToolIdentity = { tool: rawName ?? prior?.tool ?? kind, kind }
+      // A later local label cannot clear evidence of an external or unknown call.
+      if (prior && toolEvent('agy.tool.update', prior)?.external && !toolEvent('agy.tool.update', identity)?.external)
+        identity = prior
+      if (typeof id === 'string' && id) lane.tools.set(id, identity)
       const error = u.rawOutput?.error ?? u.error
       if (
         rejection(error) ||
@@ -252,7 +263,7 @@ export class AgyMux {
       lane.emit({
         type: 'agy.tool.' + (u.status ?? 'update'),
         sessionID: sid,
-        data: { tool: name, toolCallID: u.toolCallId, kind: u.kind, status: u.status },
+        data: { ...identity, toolCallID: id, status: u.status },
       })
     } else if (u.sessionUpdate === 'plan') {
       lane.segmentBreak = true
@@ -292,6 +303,7 @@ export class AgyMux {
       lastAnswer: '',
       transcript: '',
       segmentBreak: false,
+      tools: new Map(),
       denied: 0,
     }
     // A cancelled new/resume request may still allocate a session. Let its

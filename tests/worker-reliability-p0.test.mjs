@@ -18,6 +18,7 @@ const { SharedBox } = await import('../dist/shared-box.js')
 const { applyHostAbort } = await import('../dist/pool.js')
 const { queryBatch } = await import('../dist/wait.js')
 const { journal } = await import('../dist/sandbox.js')
+const { readPartial } = await import('../dist/partial.js')
 const { toolEvent } = await import('../dist/tool-events.js')
 
 function fixture(t, writer = false) {
@@ -207,6 +208,14 @@ test('a local name cannot override remote metadata or unknown invocation types',
     assert.equal(external({ tool: 'shell' }, {}, method), true)
 })
 
+test('Codex terminal polling stays local unless tool metadata says otherwise', () => {
+  const poll = (extra) => toolEvent('item/commandExecution/terminalInteraction',
+    { itemId: 'cmd', processId: '1', stdin: '', ...extra })
+  assert.equal(poll().external, false)
+  for (const extra of [{ remote: true }, { plugin: 'p' }, { tool: 'send_email' }])
+    assert.equal(poll(extra).external, true)
+})
+
 test('Agy ACP lifecycle envelopes preserve local tools and explicit external identities', () => {
   const data = { tool: 'read_file', toolCallID: 'read-1', kind: 'read', status: 'completed' }
   assert.equal(toolEvent('agy.tool.completed', data).external, false)
@@ -298,12 +307,21 @@ test('transport failures reconcile across EOF, engine interruption and cancellat
   assert.equal(out.stopReason, 'user_cancelled')
 })
 
+const reconnect = {
+  message: 'Reconnecting... 1/5',
+  codexErrorInfo: { responseStreamDisconnected: { httpStatusCode: null } },
+  additionalDetails: 'stream disconnected before completion',
+}
 for (const status of ['failed', 'interrupted', 'cancelled', 'completed']) {
-  test('retryable disconnect followed by ' + status, async (t) => {
+  testRetryableDisconnect(status, { code: 'EPIPE', message: 'write failed' }, /EPIPE/)
+  testRetryableDisconnect(status, reconnect, /disconnected/i)
+}
+function testRetryableDisconnect(status, error, reason) {
+  test('retryable ' + (error.code ?? 'Codex reconnect') + ' followed by ' + status, async (t) => {
     const { a, db, cfg } = fixture(t)
     const [x] = await lanes(t, [a])
     x.usage(10, 2)
-    x.emit('error', { willRetry: true, error: { code: 'EPIPE', message: 'write failed' } })
+    x.emit('error', { willRetry: true, error })
     if (status === 'cancelled') x.ctrl.abort()
     if (status === 'completed') x.emit('item/completed', { item: { type: 'agentMessage', text: 'ok' } })
     x.end(status === 'cancelled' ? 'failed' : status, status === 'failed' ? { status: 429 } : undefined)
@@ -316,11 +334,25 @@ for (const status of ['failed', 'interrupted', 'cancelled', 'completed']) {
     }
     assert.ok(out.uncertain)
     assert.equal(out.fault, 'transport')
-    assert.match(out.reason, /EPIPE/)
+    assert.match(out.reason, reason)
     db.finish(a, out, cfg)
     assert.equal(db.task(a.task).phase, 'reconcile')
   })
 }
+
+test('Codex disconnect details and error variants independently signal transport loss', async (t) => {
+  const { a } = fixture(t)
+  for (const detail of [{ additionalDetails: reconnect.additionalDetails },
+    { codexErrorInfo: JSON.stringify(reconnect.codexErrorInfo) },
+    ...['responseStreamDisconnected', 'connectionFailed', 'httpConnectionFailed', 'streamDisconnected', 'networkError']
+      .map(key => ({ codexErrorInfo: { [key]: {} } }))]) {
+    const [x] = await lanes(t, [a])
+    x.end('failed', { message: 'Retry failed', status: 429, ...detail })
+    const out = await x.result
+    assert.equal(out.fault, 'transport')
+    assert.ok(out.uncertain)
+  }
+})
 
 test('definitive provider rejections alone do not imply a disconnect', async (t) => {
   const { a } = fixture(t)
@@ -369,6 +401,18 @@ test('late completion of an older final item leaves the latest draft unfinished'
   }
 })
 
+test('a newer legacy answer supersedes a completed legacy message', async (t) => {
+  const { a } = fixture(t)
+  const [x] = await lanes(t, [a])
+  for (const [id, text] of [['A', 'working on it'], ['B', 'actual answer']]) {
+    const item = { type: 'agentMessage', id, phase: null }
+    x.emit('item/started', { item })
+    x.emit('item/completed', { item: { ...item, text } })
+  }
+  x.end('completed')
+  assert.equal((await x.result).answer, 'actual answer')
+})
+
 test('an older legacy message cannot complete a newer draft', async (t) => {
   const { a } = fixture(t)
   const [x] = await lanes(t, [a])
@@ -383,6 +427,10 @@ test('an older legacy message cannot complete a newer draft', async (t) => {
   assert.equal(out.activity.finalAnswerChars, 10)
   assert.equal(out.activity.finalMessageCompletedAt, undefined)
   assert.match(out.recoveryHint, /partial/)
+  const draft = await readPartial({ folder: dir(a.attempt), cursor: 0, tokens: 100 })
+  assert.equal(draft.itemId, 'B')
+  assert.equal(draft.content, 'unfinished')
+  assert.equal(draft.identityAmbiguous, undefined)
 })
 
 test('completion-only answers supersede prior items and terminal item order wins', async (t) => {
@@ -475,6 +523,23 @@ test('pre-binding usage distinguishes lost turn updates from replayed resume his
   assert.equal((await y.result).usageReliable, true)
 })
 
+test('only a distinct event ID can confirm a reset back to the resume baseline', async (t) => {
+  const { a, b } = fixture(t)
+  const total = { inputTokens: 100, outputTokens: 20 }
+  const baseline = { tokenUsage: { total, last: total } }
+  const [x, y] = await lanes(t, [{ ...a, session: 'x' }, { ...b, session: 'y' }], { x: baseline, y: baseline })
+  for (const lane of [x, y]) {
+    lane.emit('thread/tokenUsage/updated', baseline)
+    lane.usage(110, 22)
+    lane.emit('thread/tokenUsage/updated', { ...baseline, eventId: lane === y ? 'new' : undefined })
+    lane.end('completed')
+  }
+  assert.equal((await x.result).usageReliable, false)
+  assert.deepEqual((await x.result).usage, { inputTokens: 10, outputTokens: 2 })
+  assert.equal((await y.result).usageReliable, true)
+  assert.deepEqual((await y.result).usage, { inputTokens: 110, outputTokens: 22 })
+})
+
 test('usage dedup restarts at resets and missing fields retain their watermarks', async (t) => {
   const { a, b } = fixture(t)
   const [x, y] = await lanes(t, [a, b])
@@ -541,6 +606,30 @@ async function reliable(t, job, ...snapshots) {
   lane.end('completed')
   return (await lane.result).usageReliable
 }
+
+test('fresh usage validates first and newly appearing counters against zero', async (t) => {
+  const { a } = fixture(t)
+  const total = { inputTokens: 12, outputTokens: 3 }
+  const cached = { total: { ...total, cachedInputTokens: 1 }, last: { cachedInputTokens: 10 } }
+  for (const frame of [cached, { total, last: { ...total, outputTokens: 12 } },
+    { total: { ...total, totalTokens: 15 }, last: { totalTokens: 16 } },
+    { total, last: { reasoningOutputTokens: 1 } }])
+    assert.equal(await reliable(t, a, frame), false)
+  assert.equal(await reliable(t, a, { total: { inputTokens: 1, outputTokens: 1 } }, cached), false)
+})
+
+test('an insufficient correction cannot settle a growth shortfall before a reset', async (t) => {
+  const { a } = fixture(t)
+  const frames = [
+    { total: { inputTokens: 100, outputTokens: 20 } },
+    { total: { inputTokens: 110, outputTokens: 25 }, last: { inputTokens: 15, outputTokens: 10 } },
+    { total: { inputTokens: 115, outputTokens: 29 } },
+  ]
+  const reset = { inputTokens: 4, outputTokens: 1 }
+  assert.equal(await reliable(t, a, ...frames), false)
+  assert.equal(await reliable(t, a, ...frames, { total: reset, last: reset }), false)
+  assert.equal(await reliable(t, a, ...frames, { total: { inputTokens: 115, outputTokens: 30 } }), true)
+})
 
 test('only a consistent total in the same segment can repair contradictory usage', async (t) => {
   const { a } = fixture(t)

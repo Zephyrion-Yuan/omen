@@ -99,6 +99,35 @@ test('bound drafts reject contradictory item metadata even on duplicate or late 
   }
 })
 
+test('suppressed item claims still constrain later starts and terminal items', async () => {
+  const other = { id: 'f', type: 'agentMessage', phase: 'commentary' }
+  const terminal = item => event('turn/completed', { turn: { id: 't', items: [item] } })
+  const first = line(event('turn/started'), 1)
+  const draft = line(start('f'), 2) + line(delta('f', 'draft'), 3)
+  for (const early of [start('f', 'commentary'), start('f', null, 'reasoning'),
+    event('item/completed', { item: { id: 'f', type: 'reasoning' } }), terminal(other)]) {
+    for (const seq of [0, 1]) {
+      const r = await fixture(first + line(early, seq) + draft)
+      unrecoverable(r, /identity/i)
+      assert.equal(r.identityAmbiguous, true)
+    }
+  }
+  const r = await fixture(first + line(start('g'), 1) + draft + line(terminal({ ...other, id: 'g' }), 4))
+  unrecoverable(r, /identity/i)
+  assert.equal((await fixture(first + line(start('f'), 1) + draft)).content, 'draft')
+})
+
+test('legacy messages stay ineligible without obscuring an independent final draft', async () => {
+  for (const phase of [null, undefined]) {
+    const legacy = line(event('item/started', { item: { type: 'agentMessage', id: 'A', phase } })) +
+      line(delta('A', 'legacy'))
+    unrecoverable(await fixture(legacy), /final_answer/)
+    const r = await fixture(legacy + line(start('B')) + line(delta('B', 'unfinished')))
+    assert.equal(r.content, 'unfinished')
+    assert.equal(r.identityAmbiguous, undefined)
+  }
+})
+
 test('latest unfinished item wins, even with interleaved deltas and no sequence numbers', async () => {
   const events = [
     start('old'), delta('old', 'discard'), start('f'), start('done'), delta('done', 'discard'),
@@ -139,7 +168,8 @@ test('missing, unsafe, ambiguous and non-final logs explain why no draft is avai
     ...[delta('f', 'foreign', { threadId: 'other' }), delta('f', 'foreign', { turnId: 'other' }),
       delta('missing', 'unknown', { phase: 'final_answer' }), delta('f', 'comment', { phase: 'commentary' })]
       .map(e => line(start('f')) + line(delta('f', 'draft')) + line(e)),
-    line(start('f', null)) + line(delta('f', 'unknown')),
+    line(start('f', null)) + line(delta('f', 'conflict', { phase: 'final_answer' })),
+    line(start('f')) + line(delta('f', 'conflict', { phase: null })),
     line(start('f')) + line(delta('f', 'unknown', { turnId: undefined })),
     line(start('f')) + line(start('f', 'commentary')) + line(delta('f', 'conflict')),
     line(start('f')) + line(delta('f', 'one')) +
