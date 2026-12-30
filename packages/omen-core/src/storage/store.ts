@@ -254,7 +254,8 @@ function settlementOutcome(job: Job, out: Outcome): Outcome {
   const uncertain = !!(out.uncertain || reasons.length)
   const externalEvidence = possiblyExternal ? out.externalEvidence ?? integrity[0] : undefined
   const reason = uncertain
-    ? [...new Set([...reasons, externalEvidence, out.reason].filter(Boolean))].join(' - ')
+    ? [...new Set([...reasons, externalEvidence, out.reason].filter(Boolean))].join(' - ') ||
+      'Uncertain execution outcome'
     : out.reason
   const recoveryHint = out.recoveryHint ?? (uncertain ? 'Review the attempt evidence and charges before retrying.'
     : hint)

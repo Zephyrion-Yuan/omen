@@ -7,7 +7,7 @@ import { atomicFast, check, err, prepareFailure } from '../paths.js'
 import { agyPolicy } from '../policy.js'
 import { needsAttribution, toolEvent } from '../tool-events.js'
 import { VERSION } from '../version.js'
-import { classify, rejection } from './engines.js'
+import { classify, promptFailure, rejection, withTransportUncertainty } from './engines.js'
 
 export const AGY_UPGRADE =
   'Agy requires ACP v1 with session management. Run "agy update" and restart Omen.'
@@ -212,7 +212,8 @@ export class AgyMux {
     if (typeof sid !== 'string' || !sid.trim()) {
       if (toolCall || needsAttribution(String(u.sessionUpdate ?? ''), u)) {
         for (const active of this.sessions.values())
-          if (active.promptId) active.emit({ type: 'omen/unattributedEvent' })
+          if (active.promptId !== undefined && this.pending.has(active.promptId))
+            active.emit({ type: 'omen/unattributedEvent' })
       }
       return
     }
@@ -426,9 +427,10 @@ export class AgyMux {
       }
       return out
     } catch (e) {
+      const rpcFault = lane.promptId && e instanceof RpcError ? promptFailure(e.detail) : undefined
       if (e instanceof RpcError && e.detail.code === -32601) {
         this.drain(AGY_UPGRADE)
-        return prepareFailure(AGY_UPGRADE)
+        if (!rpcFault?.uncertain) return prepareFailure(AGY_UPGRADE)
       }
       if (!lane.promptId) {
         // ACP can require sign-in during session/new, before any billable prompt.
@@ -439,20 +441,22 @@ export class AgyMux {
           return { ...prepareFailure(e), fault: 'auth' }
         return prepareFailure(e)
       }
-      const rpcFault = e instanceof RpcError ? classify(e.detail) : undefined
-      const transportUncertain = rpcFault?.fault === 'transport'
-      const out = { answer: '', ...(transportUncertain ? { uncertain: true } : {}) }
+      const failure: Outcome = rpcFault ?? {
+        answer: '', fault: 'host_lost', reason: err(e), uncertain: !!(j.repo?.network || j.workspace.writer),
+      }
+      const transportReason = failure.uncertain ? failure.reason : undefined
       if (lane.denied)
-        return { ...out, fault: 'policy', deniedOps: lane.denied, reason: 'Agy permission denied' }
+        return withTransportUncertainty({
+          answer: '', fault: 'policy', deniedOps: lane.denied, reason: 'Agy permission denied',
+        }, transportReason)
       if (lane.oversized)
-        return {
-          ...out,
+        return withTransportUncertainty({
+          answer: '',
           fault: 'task',
           reason: lane.oversizeError ?? 'Oversized Agy answer',
           ...(lane.sessionId ? { session: lane.sessionId } : {}),
-        }
-      if (rpcFault) return { ...out, ...rpcFault }
-      return { answer: '', fault: 'host_lost', reason: err(e), uncertain: !!j.repo.network }
+        }, transportReason)
+      return failure
     } finally {
       const sid = lane.sessionId
       clearTimeout(lane.cancelTimer)

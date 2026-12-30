@@ -108,10 +108,34 @@ export function classify(error: Event): Pick<Outcome, 'fault' | 'reason' | 'dela
   )
   return { fault, reason, delay: Number.isFinite(delay) && delay > 0 ? delay : undefined }
 }
-// A transport failure after submission cannot rule out provider execution.
+
+const disconnect = /\b(?:ECONNRESET|ECONNABORTED|ECONNREFUSED|EPIPE|ETIMEDOUT|socket hang up|stream closed|connection (?:reset|closed|aborted|terminated|refused)|unexpected EOF|(?:response)?stream ?disconnected)\b/i
+
+function disconnectSignal(error: Event) {
+  for (const e of [error, error?.error, error?.data, error?.error?.data]) {
+    if (!e) continue
+    const info = e.codexErrorInfo
+    const signal = disconnect.exec(typeof e === 'string' ? e : [
+      e.code, e.errorCode, e.type, e.name, e.status, e.reason, e.message, e.additionalDetails,
+      e.cause?.code, e.cause?.message, typeof info === 'object' ? Object.keys(info ?? {}) : info,
+    ].join(' '))
+    if (signal) return signal[0]
+  }
+}
+
+// A retryable status and a disconnect can describe the same submitted prompt.
 export function promptFailure(error: Event): Outcome {
   const failure = classify(error)
-  return { answer: '', ...failure, ...(failure.fault === 'transport' ? { uncertain: true } : {}) }
+  const signal = disconnectSignal(error)
+  if (!signal && failure.fault !== 'transport') return { answer: '', ...failure }
+  const reason = signal && !disconnect.test(failure.reason ?? '')
+    ? signal + ' - ' + failure.reason : failure.reason
+  return { answer: '', ...failure, reason, uncertain: true }
+}
+export function withTransportUncertainty(out: Outcome, diagnostic?: string): Outcome {
+  if (!diagnostic) return out
+  const reason = out.reason && out.reason !== diagnostic ? out.reason + ' - ' + diagnostic : diagnostic
+  return { ...out, reason, uncertain: true }
 }
 export function rejection(error: any): boolean {
   if (!error) return false
@@ -213,25 +237,25 @@ export async function agy(p: ChildProcessWithoutNullStreams, j: Job, emit: Emit)
         rawResponse.replace(/\s+/g, '') === ordered.join('').replace(/\s+/g, '')
       const answer = boundaryVerified ? finalTurn : rawResponse
       const transcript = boundaryVerified ? rawResponse : undefined
-      const f = r.status === 'SUCCESS' ? undefined : classify(r.error || r)
+      const f = r.status === 'SUCCESS' ? undefined : promptFailure(r)
+      const transportReason = f?.uncertain ? f.reason : undefined
       const out: Outcome = {
         session: r.conversation_id,
         answer,
-        ...(f?.fault === 'transport' ? { uncertain: true } : {}),
         ...(transcript ? { transcript } : {}),
         ...(deniedOps > 0 ? { deniedOps } : {}),
         usage: usageDelta(j.previousUsage || {}, r.usage || {}),
         usageCumulative: r.usage,
       }
       if (deniedOps > 0)
-        return {
+        return withTransportUncertainty({
           ...out,
           fault: 'policy',
           reason: 'Agy denied ' + deniedOps + ' tool action(s)',
-        }
+        }, transportReason)
       if (j.session && out.session !== j.session)
-        return { ...out, fault: 'policy', reason: 'Conversation mismatch' }
-      return f ? { ...out, ...f } : out
+        return withTransportUncertainty({ ...out, fault: 'policy', reason: 'Conversation mismatch' }, transportReason)
+      return { ...f, ...out }
     }
   }
   throw Error('Agy ended before result')
@@ -313,14 +337,16 @@ export async function openCode(
   }
   const mux = shared ?? new OpenCodeMux(base, headers)
   const cancel = () => mux.cancel(j.attempt)
-  let transportUncertain = false
-  const interruption = (): Outcome => ({
+  let transportReason: string | undefined
+  const interruption = () => withTransportUncertainty({
     answer: '', fault: 'task', reason: 'OpenCode session interrupted',
     stopReason: signal?.aborted ? undefined : 'engine_interrupted',
-    ...(transportUncertain ? { uncertain: true } : {}),
-  })
+  }, transportReason)
   let fault: Outcome | undefined,
     deniedOps = 0,
+    submitted = false,
+    settled = false,
+    sawTerminal = false,
     disconnected = false,
     interrupted = false
   try {
@@ -331,8 +357,11 @@ export async function openCode(
         j.attempt,
         sid,
         (x) => {
+          if (x.type === 'omen/unattributedEvent' && (!submitted || settled)) return
           if (x.type === 'omen.stream.closed') {
             disconnected = true
+            if (shared && !sawTerminal && (j.workspace.writer || j.repo?.network))
+              transportReason ??= 'Lost OpenCode stream'
             resolve()
             return
           }
@@ -348,18 +377,16 @@ export async function openCode(
             [d.error, d.part?.state?.error, d.tool?.error, d].some(rejection)
           )
             deniedOps++
-          if (x.type === 'session.execution.failed') {
-            if (!transportUncertain) {
-              fault = promptFailure(d.error || d)
-              transportUncertain = fault.fault === 'transport'
+          if (x.type === 'session.execution.succeeded' || x.type === 'session.execution.failed' ||
+              x.type === 'session.execution.interrupted') {
+            sawTerminal = settled = true
+            if (x.type === 'session.execution.failed' && !fault?.uncertain) {
+              fault = promptFailure(d)
+              if (fault.uncertain) transportReason ??= fault.reason
             }
+            if (x.type === 'session.execution.interrupted') interrupted = true
             resolve()
           }
-          if (x.type === 'session.execution.interrupted') {
-            interrupted = true
-            resolve()
-          }
-          if (x.type === 'session.execution.succeeded') resolve()
           if (x.type === 'permission.asked' || x.type === 'session.permission.asked') {
             deniedOps++
             cancel()
@@ -375,43 +402,60 @@ export async function openCode(
     }
     if (signal?.aborted) return prepareFailure('Cancelled before prompt')
     signal?.addEventListener('abort', cancel, { once: true })
+    let rejected: Outcome | undefined
+    submitted = true
     started?.()
     try {
       await api(path + '/prompt', { text: j.goal })
     } catch (e) {
-      if (e instanceof ProviderRejection) return promptFailure(e)
-      throw e
+      if (!(e instanceof ProviderRejection)) throw e
+      rejected = promptFailure(e)
+      if (disconnected) transportReason ??= 'Lost OpenCode stream'
+      if (rejected.uncertain) transportReason ??= rejected.reason
+    } finally {
+      settled = true
     }
-    await terminal
-    if (shared && disconnected && !fault && !deniedOps && !interrupted)
+    if (!rejected) await terminal
+    if (shared && disconnected && !sawTerminal && !deniedOps && !rejected)
       return {
         answer: '',
         fault: 'host_lost',
-        uncertain: Boolean(j.workspace.writer || j.repo.network),
+        uncertain: Boolean(j.workspace.writer || j.repo?.network),
         reason: 'Lost OpenCode stream',
       }
-    // The idle record can confirm transport loss even after a denial or interruption.
-    const msgs = await api(path + '/message').catch((e) => {
-      if (deniedOps || interrupted || transportUncertain) return []
+    // Durable tool parts can outlive missed SSE notifications, even on a failed turn.
+    const failedTurn = !!(rejected || fault || deniedOps || interrupted)
+    const msgs: Event[] = disconnected && failedTurn ? [] : await api(path + '/message').catch((e) => {
+      if (failedTurn) return []
       throw e
     })
-    const failed = msgs.find((m: Event) => !prior.has(m.id) && m.type === 'idle' && m.error)
-    const idleFault = failed && promptFailure(failed.error)
-    transportUncertain ||= idleFault?.fault === 'transport'
-    const uncertainty = transportUncertain ? { uncertain: true } : {}
-    if (deniedOps > 0) return { answer: '', deniedOps, fault: 'policy', ...uncertainty }
+    let toolDenied = false, idleFault: Outcome | undefined
+    for (const m of msgs) {
+      if (prior.has(m.id)) continue
+      if (m.type === 'idle' && m.error) {
+        const failure = promptFailure(m)
+        if (failure.uncertain) transportReason ??= failure.reason
+        idleFault ??= failure
+      }
+      if (m.type !== 'assistant') continue
+      for (const p of m.content ?? []) {
+        if (p?.type !== 'tool') continue
+        emit({ type: 'session.tool.called', sessionID: sid, data: {
+          tool: p.tool ?? p.name, callID: p.callID ?? p.id,
+          ...(p.state?.status ? { status: p.state.status } : {}),
+        } })
+        if (rejection(p.state?.error ?? p.error)) toolDenied = true
+      }
+    }
+    if (deniedOps > 0)
+      return withTransportUncertainty({ answer: '', deniedOps, fault: 'policy' }, transportReason)
     if (interrupted) return interruption()
-    const toolDenied = msgs.some(
-      (m: Event) =>
-        !prior.has(m.id) &&
-        m.type === 'assistant' &&
-        m.content?.some((p: Event) => p.type === 'tool' && rejection(p.state?.error ?? p.error)),
-    )
     if (toolDenied)
-      return { answer: '', deniedOps: 1, fault: 'policy', reason: 'OpenCode tool permission rejected', ...uncertainty }
-    if (fault?.uncertain) return fault
-    if (idleFault) return idleFault
-    if (fault) return fault
+      return withTransportUncertainty({
+        answer: '', deniedOps: 1, fault: 'policy', reason: 'OpenCode tool permission rejected',
+      }, transportReason)
+    const failure = rejected ?? (fault?.uncertain ? fault : idleFault ?? fault)
+    if (failure) return withTransportUncertainty(failure, transportReason)
     const reply = msgs.find(
       (m: Event) => !prior.has(m.id) && m.type === 'assistant' && m.finish === 'stop',
     )
@@ -435,7 +479,7 @@ export async function openCode(
           const ev = last?.event ?? last
           if (!j.session && ev?.type === 'session.execution.interrupted') return interruption()
           if (!j.session && ev?.type === 'session.execution.failed')
-            return promptFailure(ev.data?.error || ev.data || {})
+            return promptFailure(ev.data || {})
         }
       } catch {}
       return {

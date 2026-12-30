@@ -48,6 +48,8 @@ class AttemptUsage {
   private seenEventIds = new Set<string | number>()
   private seen = new Set<string>()
   private retiredSeen = new Set<string>()
+  private segmentTotals: Counts[] = []
+  private retiredTotals: Counts[] = []
 
   private get unresolved() {
     return this.segmentUnresolved || Object.keys(this.minRequired).length > 0
@@ -79,9 +81,9 @@ class AttemptUsage {
     }
     this.watermark = { ...prev, ...total }
   }
-  private matchesHistoricalBaseline(total: Counts) {
+  private matchesProjection(total: Counts, history: Counts[]) {
     const keys = Object.keys(total)
-    return this.baselines.some((baseline) => {
+    return history.some((baseline) => {
       const shared = keys.filter((k) => baseline[k] !== undefined)
       const hasTotals = shared.includes('inputTokens') && shared.includes('outputTokens')
       return (shared.length === keys.length || hasTotals) && shared.every((k) => total[k] === baseline[k])
@@ -101,7 +103,12 @@ class AttemptUsage {
     const key = JSON.stringify({ total, last })
     const identified = eventId !== undefined
     // Resume history can mimic a reset, and a retired snapshot can mimic new growth.
-    if (!identified && (this.retiredSeen.has(key) || (total && this.matchesHistoricalBaseline(total)))) {
+    if (
+      !identified &&
+      (this.retiredSeen.has(key) ||
+        (total && this.matchesProjection(total, this.baselines)) ||
+        (total && this.matchesProjection(total, this.retiredTotals)))
+    ) {
       this.unconfirmedReset = true
       return
     }
@@ -112,10 +119,13 @@ class AttemptUsage {
     if (!identified && (this.seen.has(key) || (first && this.baselineKeys.has(key)))) return
     if (reset) {
       for (const k of this.seen) this.retiredSeen.add(k)
+      for (const snapshot of this.segmentTotals) this.retiredTotals.push(snapshot)
+      this.segmentTotals = []
       this.seen.clear()
       this.minRequired = {}
     }
     this.seen.add(key)
+    if (total) this.segmentTotals.push(total)
     this.cacheExpected ||= prev?.cachedInputTokens !== undefined || (last?.cachedInputTokens ?? 0) > 0
     // Each generation raises the floor even when its cumulative counter is absent.
     for (const [k, n] of Object.entries(last ?? {})) {
