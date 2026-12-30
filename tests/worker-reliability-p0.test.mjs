@@ -2,7 +2,7 @@ import { after, test } from 'node:test'
 import assert from 'node:assert/strict'
 import { PassThrough } from 'node:stream'
 import { setImmediate as tick } from 'node:timers/promises'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -56,7 +56,7 @@ function fixture(t, writer = false, priced = true) {
 }
 
 // One real mux and SharedBox, connected in memory instead of launching a provider.
-async function lanes(t, jobs, earlyUsage = {}) {
+async function lanes(t, jobs, earlyUsage = {}, priorTurns = {}) {
   const stdin = new PassThrough(), stdout = new PassThrough()
   const mux = new CodexMux({ stdin, stdout }), interrupts = []
   t.after(() => stdout.end())
@@ -67,7 +67,8 @@ async function lanes(t, jobs, earlyUsage = {}) {
     if (method === 'initialized') return
     if (method === 'turn/interrupt') interrupts.push(params.threadId)
     if (method.startsWith('thread/')) return send({ id, result: {
-      thread: { id: params.threadId ?? 's' + n++ }, cwd: '/work', model: 'm', approvalPolicy: 'never',
+      thread: { id: params.threadId ?? 's' + n++, turns: priorTurns[params.threadId] },
+      cwd: '/work', model: 'm', approvalPolicy: 'never',
       activePermissionProfile: { id: 'omen-reader', extends: ':read-only' },
       sandbox: { type: 'workspaceWrite', networkAccess: false, excludeSlashTmp: true,
         excludeTmpdirEnvVar: true, writableRoots: ['/tmp/target', '/tmp/pip-cache', '/tmp/omen-cache'] },
@@ -944,6 +945,40 @@ test('Codex image generation is external even when only the terminal turn report
   }
 })
 
+test('Codex MCP hooks reconcile on overload and deadline even with reliable usage', async (t) => {
+  const { a, b, db, cfg } = fixture(t)
+  const [x, y] = await lanes(t, [a, b])
+  const run = { id: 'h', handlerType: 'mcpTool', eventName: 'preToolUse' }
+  for (const [lane, job, method] of [[x, a, 'hook/started'], [y, b, 'hook/completed']]) {
+    lane.emit(method, { run })
+    lane.usage(10, 2)
+    if (lane === x) lane.end('failed', { codexErrorInfo: 'serverOverloaded' })
+    else {
+      lane.ctrl.abort(new DOMException('deadline', 'TimeoutError'))
+      lane.end('interrupted')
+    }
+    const out = await lane.result
+    assert.ok(out.usageReliable && out.possiblyExternal)
+    if (lane === x) assert.equal(out.fault, 'overload')
+    else assert.equal(out.stopReason, 'deadline_exceeded')
+    const evidence = JSON.parse(out.externalEvidence)
+    assert.equal(evidence.id, run.id)
+    assert.equal(evidence.kind, 'mcpTool preToolUse ' + method)
+    db.finish(job, out, cfg)
+    assert.equal(db.task(job.task).phase, 'reconcile')
+  }
+})
+
+test('Codex hooks fail closed for unknown handlers and missing scope', async (t) => {
+  const { a } = fixture(t)
+  const [lane] = await lanes(t, [a])
+  assert.equal(toolEvent('hook/started', { run: { handlerType: 'unknown' } }).external, true)
+  assert.equal(toolEvent('run/started', { run: { handlerType: 'command', tool: 'mcp' } }).external, true)
+  lane.emit('hook/completed', { threadId: undefined, turnId: undefined })
+  lane.end('interrupted')
+  assert.equal((await lane.result).externalEvidence, 'Unattributed event')
+})
+
 test('status and discovery alone allow retry without tool activity', async (t) => {
   const { a, db, cfg } = fixture(t)
   const [x] = await lanes(t, [a])
@@ -1180,6 +1215,27 @@ test('Codex never promotes known commentary through live or terminal phase chang
     const [lane] = await lanes(t, [a])
     lane.emit('item/started', { item: start })
     if (delta) lane.emit('item/agentMessage/delta', { itemId: start.id, delta: legacy.text, ...delta })
+    lane.emit('item/completed', { item: completion })
+    lane.end('completed', undefined, items)
+    const out = await lane.result
+    assert.equal(out.answer, '')
+    assert.equal(out.activity.finalMessageCompletedAt, undefined)
+  }
+})
+
+test('Codex excludes partial and unknown phases even when a later item claims finality', async (t) => {
+  const { a } = fixture(t)
+  const legacy = { type: 'agentMessage', id: 'f', text: 'draft' }
+  const partial = { ...legacy, phase: 'partial_answer' }
+  const final = { ...legacy, phase: 'final_answer' }
+  for (const [start, delta, completion, items] of [
+    [partial, undefined, legacy, [final]], [legacy, 'partial_answer', final, [legacy]],
+    [legacy, undefined, partial], [legacy, undefined, legacy, [partial, final]],
+    [legacy, undefined, legacy, [{ ...legacy, phase: 'future_phase' }]],
+  ]) {
+    const [lane] = await lanes(t, [a])
+    lane.emit('item/started', { item: start })
+    if (delta) lane.emit('item/agentMessage/delta', { itemId: 'f', delta: legacy.text, phase: delta })
     lane.emit('item/completed', { item: completion })
     lane.end('completed', undefined, items)
     const out = await lane.result
@@ -1437,6 +1493,36 @@ test('pre-binding usage distinguishes lost turn updates from replayed resume his
   assert.equal((await y.result).usageReliable, true)
 })
 
+test('Codex resume history sets the baseline without claiming the new turn or its draft', async (t) => {
+  const { a, b, db, cfg } = fixture(t)
+  const turns = [{ id: 'old' }]
+  const history = { turnId: 'old', tokenUsage: { total: { inputTokens: 100, outputTokens: 20, totalTokens: 120 } } }
+  const [x, y] = await lanes(t, [{ ...a, session: 's0' }, { ...b, session: 's1' }],
+    { s0: history, s1: history }, { s0: turns, s1: turns })
+  const item = { type: 'agentMessage', id: 'f', phase: 'final_answer' }
+  for (const [lane, job] of [[x, a], [y, b]]) {
+    lane.emit('item/started', { item })
+    lane.emit('item/agentMessage/delta', { itemId: item.id, delta: 'answer' })
+    lane.emit('thread/tokenUsage/updated', { tokenUsage: {
+      total: { inputTokens: 110, outputTokens: 22, totalTokens: 132 },
+    } })
+    if (lane === x) lane.emit('item/completed', { item: { ...item, text: 'answer' } })
+    lane.end(lane === x ? 'completed' : 'interrupted')
+    const out = await lane.result
+    assert.equal(out.possiblyExternal, false)
+    assert.equal(out.usageReliable, true)
+    assert.deepEqual(out.usage, { inputTokens: 10, outputTokens: 2, totalTokens: 12 })
+    assert.doesNotMatch(readFileSync(join(dir(job.attempt), 'events'), 'utf8'), /"turnId":"old"/)
+  }
+  const out = await x.result
+  assert.equal(out.answer, 'answer')
+  db.finish(a, { ...out, verified: true }, cfg)
+  assert.equal(db.task(a.task).phase, 'succeeded')
+  const draft = await readPartial({ folder: dir(b.attempt), cursor: 0, tokens: 100 })
+  assert.equal(draft.content, 'answer')
+  assert.equal(draft.identityAmbiguous, undefined)
+})
+
 test('only a distinct event ID can confirm a reset back to the resume baseline', async (t) => {
   const { a, b } = fixture(t)
   const total = { inputTokens: 100, outputTokens: 20 }
@@ -1613,6 +1699,27 @@ test('a confirmed reset restarts every counter and inconsistent totals prevent s
   assert.deepEqual((await x.result).usage, { inputTokens: 110, outputTokens: 42, totalTokens: 152 })
   assert.equal((await x.result).usageReliable, true)
   assert.equal((await y.result).usageReliable, false)
+})
+
+test('Codex derives omitted totals for resume, confirmed resets and generation bounds', async (t) => {
+  const { a, b } = fixture(t)
+  const previousUsage = { inputTokens: 100, outputTokens: 20 }
+  const last = { inputTokens: 10, outputTokens: 2 }
+  const reset = { ...last, totalTokens: 12 }
+  const total = { inputTokens: 110, outputTokens: 22, totalTokens: 132 }
+  const [x, y] = await lanes(t, [a, { ...b, session: 'resume', previousUsage }])
+  x.usage(100, 20)
+  x.emit('thread/tokenUsage/updated', { tokenUsage: { total: reset, last: reset } })
+  y.emit('thread/tokenUsage/updated', { tokenUsage: { total, last } })
+  for (const [lane, expected] of [[x, total], [y, reset]]) {
+    lane.end('completed')
+    const out = await lane.result
+    assert.equal(out.usageReliable, true)
+    assert.deepEqual(out.usage, expected)
+  }
+  const next = { inputTokens: 110, outputTokens: 22 }
+  for (const bad of [{ totalTokens: 50 }, { ...last, totalTokens: 11 }])
+    assert.equal(await reliable(t, a, { total: previousUsage }, { total: next, last: bad }), false)
 })
 
 test('fresh input and output replace a stale optional totalTokens count', async (t) => {

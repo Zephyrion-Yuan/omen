@@ -17,31 +17,51 @@ function counts(raw: Frame | undefined): Counts | undefined {
     return Object.fromEntries(fields.map((k) => [k, raw![k]]))
 }
 
-function completeUsage({ inputTokens, cachedInputTokens, outputTokens, totalTokens }: Counts) {
-  return inputTokens !== undefined && outputTokens !== undefined &&
-    (cachedInputTokens === undefined || cachedInputTokens <= inputTokens) &&
-    (totalTokens === undefined || totalTokens === inputTokens + outputTokens)
+function withTotal(c?: Counts): Counts | undefined {
+  if (c && c.inputTokens !== undefined && c.outputTokens !== undefined && c.totalTokens === undefined)
+    return { ...c, totalTokens: c.inputTokens + c.outputTokens }
+  return c
 }
 
-function fillTotal(total: Counts) {
-  if (total.inputTokens !== undefined && total.outputTokens !== undefined)
-    total.totalTokens ??= total.inputTokens + total.outputTokens
+function reportedCounts(c: Counts | undefined, includeTotal: boolean) {
+  if (!c || includeTotal) return c
+  const { totalTokens, ...rest } = c
+  return rest
+}
+
+function inconsistentTotal(c?: Counts) {
+  return c?.inputTokens !== undefined && c.outputTokens !== undefined && c.totalTokens !== undefined &&
+    c.totalTokens !== c.inputTokens + c.outputTokens
+}
+
+function completeUsage(c: Counts) {
+  return c.inputTokens !== undefined && c.outputTokens !== undefined && !inconsistentTotal(c) &&
+    (c.cachedInputTokens === undefined || c.cachedInputTokens <= c.inputTokens)
 }
 
 class AttemptUsage {
   constructor(private readonly job: Job) {
     const persisted = this.previous
-    if (persisted) this.baselines.push(persisted)
+    if (persisted) {
+      this.baselines.push(persisted)
+      this.sawTotalTokens = job.previousUsage?.totalTokens !== undefined
+      this.broken = inconsistentTotal(persisted)
+    }
   }
   private cumulative: Counts = {}
-  private reportedTotal = 0
+  private latestHasTotal = false
   private estimated?: Counts
-  watermark?: Counts
+  private watermark?: Counts
+  private sawTotalTokens = false
   private get previous() {
-    return this.watermark ?? (this.job.session ? counts(this.job.previousUsage) : undefined)
+    return withTotal(this.watermark ?? (this.job.session ? counts(this.job.previousUsage) : undefined))
+  }
+  // Persist a refreshed total once reported, but keep the latest frame's shape for attempt usage.
+  get usageCumulative() {
+    return reportedCounts(this.watermark, this.sawTotalTokens)
   }
   get usage() {
-    return this.estimated ?? (this.watermark && this.cumulative)
+    return reportedCounts(this.estimated ?? (this.watermark && this.cumulative), this.latestHasTotal)
   }
   private baselineMissing = false
   private broken = false
@@ -73,14 +93,23 @@ class AttemptUsage {
     this.seenEventIds.add(eventId)
     return false
   }
+  private snapshot(snapshot: Frame) {
+    const total = counts(snapshot?.total), last = counts(snapshot?.last)
+    this.sawTotalTokens ||= total?.totalTokens !== undefined
+    // Deduplicate wire snapshots before deriving missing counters.
+    return {
+      key: JSON.stringify({ total, last }), hasReportedTotal: (total ?? last)?.totalTokens !== undefined,
+      total: withTotal(total), last: withTotal(last),
+    }
+  }
   recordBaseline(snapshot: Frame, eventId?: string | number) {
     if (this.duplicate(eventId)) return
-    const total = counts(snapshot?.total), last = counts(snapshot?.last)
-    this.baselineKeys.add(JSON.stringify({ total, last }))
+    const { key, total, last } = this.snapshot(snapshot)
+    this.baselineKeys.add(key)
     const prev = this.previous
     this.watermark = prev
+    if (inconsistentTotal(total) || inconsistentTotal(last)) this.broken = true
     if (!total) return
-    if (prev?.totalTokens !== undefined) fillTotal(total)
     this.baselines.push(total)
     if (prev && Object.keys(total).some((k) => total[k] < prev[k])) {
       this.broken = true
@@ -99,7 +128,7 @@ class AttemptUsage {
   // Only accepted cumulative output growth can cover generation since the last report.
   update(snapshot: Frame, eventId?: string | number): boolean {
     if (this.duplicate(eventId)) return false
-    const total = counts(snapshot?.total), last = counts(snapshot?.last)
+    const { key, total, last, hasReportedTotal } = this.snapshot(snapshot)
     const prev = this.previous
     if (this.job.session && !prev && !total) this.invalidate()
     const next = total ?? last
@@ -108,7 +137,6 @@ class AttemptUsage {
       return false
     }
     const reset = total && prev && Object.keys(total).some((k) => total[k] < prev[k])
-    const key = JSON.stringify({ total, last })
     // Two generations can have identical last counts. Only totals can be deduplicated by value.
     const byValue = total !== undefined && eventId === undefined
     // Replayed totals can mimic a reset, and a retired snapshot can mimic new growth.
@@ -135,10 +163,7 @@ class AttemptUsage {
       this.minRequired = {}
     }
     this.seen.add(key)
-    // Keep wire identity and reset confirmation independent of derived counters.
-    const hasReportedTotal = total?.totalTokens !== undefined
-    if (total && (prev?.totalTokens ?? last?.totalTokens ?? this.minRequired.totalTokens) !== undefined)
-      fillTotal(total)
+    this.latestHasTotal = hasReportedTotal
     if (total) this.segmentTotals.push(total)
     this.cacheExpected ||= prev?.cachedInputTokens !== undefined || (last?.cachedInputTokens ?? 0) > 0
     // Each generation raises the floor even when its cumulative counter is absent.
@@ -168,14 +193,12 @@ class AttemptUsage {
       }
       const growth = n - baseline
       if (k === 'outputTokens') outputGrew = growth > 0
-      if (k === 'totalTokens') this.reportedTotal += growth
-      else this.cumulative[k] = (this.cumulative[k] ?? 0) + growth
+      this.cumulative[k] = (this.cumulative[k] ?? 0) + growth
       if (!reset && this.minRequired[k] !== undefined && n >= this.minRequired[k]) delete this.minRequired[k]
     }
     // Keep omitted watermarks for later deltas, but require fresh billable fields to settle.
-    if (hasReportedTotal) this.cumulative.totalTokens = this.reportedTotal
-    else if (total.inputTokens !== undefined && total.outputTokens !== undefined) delete this.cumulative.totalTokens
-    this.segmentUnresolved = !completeUsage(total) || !completeUsage(this.cumulative) ||
+    this.cumulative = withTotal(this.cumulative)!
+    this.segmentUnresolved = inconsistentTotal(last) || !completeUsage(total) || !completeUsage(this.cumulative) ||
       (this.cacheExpected && total.cachedInputTokens === undefined)
     this.watermark = reset ? total : { ...prev, ...total }
     return this.reliable && outputGrew
@@ -200,6 +223,7 @@ type Call = {
   started?: () => void
   thread?: string
   turn?: string
+  priorTurns?: Set<string>
   answer: string
   denied?: boolean
   callback?: ReturnType<typeof serverRequest>
@@ -228,13 +252,20 @@ function unattributed(c: Call, method: string) {
   if (method === 'thread/tokenUsage/updated') c.tokens.invalidate()
   c.emit({ method: 'omen/unattributedEvent' })
 }
+function usageEventId(x: Frame, a: Frame) {
+  const id = x.eventId ?? a.eventId ?? a.id ?? x.seq
+  return typeof id === 'number' || (typeof id === 'string' && id.length) ? id : undefined
+}
+function isNonFinalPhase(phase: unknown) {
+  return typeof phase === 'string' && phase.length > 0 && phase !== 'final_answer'
+}
 function recordPhase(c: Call, id: unknown, phase: unknown) {
   if (typeof id !== 'string' || !id || typeof phase !== 'string' || !phase) return
   c.messagePhase ??= new Map()
-  if (c.messagePhase.get(id) === 'commentary') return
+  if (isNonFinalPhase(c.messagePhase.get(id))) return
   c.messagePhase.set(id, phase)
   // A later phase can disqualify a previously unphased completion.
-  if (phase === 'commentary' && id === c.activeFinalItemId) {
+  if (isNonFinalPhase(phase) && id === c.activeFinalItemId) {
     c.answer = ''
     c.activity.finalMessageCompletedAt = undefined
     c.activity.finalAnswerChars = 0
@@ -242,7 +273,7 @@ function recordPhase(c: Call, id: unknown, phase: unknown) {
 }
 function isAnswer(item: Frame, c: Call) {
   return item?.type === 'agentMessage' && typeof item.text === 'string' &&
-    item.phase !== 'commentary' && c.messagePhase?.get(item.id) !== 'commentary'
+    !isNonFinalPhase(item.phase) && !isNonFinalPhase(c.messagePhase?.get(item.id))
 }
 function messageOrder(c: Call, id?: string) {
   if (typeof id !== 'string') return ++c.nextMessageOrder
@@ -291,6 +322,7 @@ function activity(c: Call, x: Frame, a: Frame) {
     recordPhase(c, id, item?.phase)
     if (c.completedGenItems.has(id)) return
   } else if (method === 'item/started' || method === 'item/completed') {
+    recordPhase(c, item?.id, a.phase)
     recordPhase(c, item?.id, item?.phase)
     if (c.turnSubmitted && genType(item?.type))
       recordGeneration(c, item, method === 'item/started', x.eventId ?? a.eventId)
@@ -312,14 +344,14 @@ function activity(c: Call, x: Frame, a: Frame) {
   } else if (item?.type === 'reasoning' || method.includes('reasoning')) {
     state.stage = 'reasoning'
   } else if (item?.type === 'agentMessage' && !delta) {
-    if (method === 'item/started' && item.phase === 'final_answer' && c.messagePhase?.get(item.id) !== 'commentary')
+    if (method === 'item/started' && item.phase === 'final_answer' && !isNonFinalPhase(c.messagePhase?.get(item.id)))
       startFinal(c, item.id)
     if (method === 'item/completed' && isAnswer(item, c) && startFinal(c, item.id)) {
       c.answer = item.text
       state.finalMessageCompletedAt = now
     }
   } else if (delta && typeof a.delta === 'string') {
-    if (c.messagePhase?.get(id) === 'commentary') return
+    if (isNonFinalPhase(c.messagePhase?.get(id))) return
     state.lastTextDeltaAt = now
     const final = a.phase === 'final_answer' || item?.phase === 'final_answer'
     if (final && id) startFinal(c, id)
@@ -433,6 +465,11 @@ export class CodexMux {
           return this.finish(c, prepareFailure(Error('Codex policy mismatch')))
         this.threads.set(sid, c)
         c.thread = sid
+        if (j.session && Array.isArray(r.thread?.turns)) {
+          c.priorTurns = new Set<string>()
+          for (const turn of r.thread.turns)
+            if (typeof turn?.id === 'string' && turn.id.trim()) c.priorTurns.add(turn.id)
+        }
         if (c.cancelled) return this.finish(c, prepareFailure('Cancelled before turn'))
         c.started?.()
         c.turnSubmitted = true
@@ -456,6 +493,7 @@ export class CodexMux {
   private bind(c: Call, id: string | null | undefined) {
     check(id && (!c.turn || c.turn === id), 'Invalid turn identity')
     c.turn = id
+    c.priorTurns = undefined
     this.turns.set(JSON.stringify([c.thread, id]), c)
     if (c.cancelled) this.cancel(c.j.attempt)
   }
@@ -490,7 +528,7 @@ export class CodexMux {
       session: c.thread,
       model: c.j.endpoint.model,
       usage: c.tokens.usage,
-      usageCumulative: c.tokens.watermark,
+      usageCumulative: c.tokens.usageCumulative,
       usageReliable: c.tokens.reliable && !c.uncoveredStream && !(abnormal && c.uncoveredGeneration),
       activity: c.activity,
       turnCompleted: c.turnCompleted,
@@ -552,7 +590,10 @@ export class CodexMux {
     if (turn && c.turn && this.turns.get(JSON.stringify([thread, turn])) !== c) return
     if (x.method === 'turn/started') this.bind(c, turn)
     if (turn && !c.turn) {
-      if (needsAttribution(x.method, a)) unattributed(c, x.method)
+      // Resume history must not bind the new attempt's journal to a prior turn.
+      if (x.method === 'thread/tokenUsage/updated' && c.priorTurns?.has(turn))
+        c.tokens.recordBaseline(a.tokenUsage, usageEventId(x, a))
+      else if (needsAttribution(x.method, a)) unattributed(c, x.method)
       return
     }
     if (x.method === 'turn/completed' && Array.isArray(a.turn?.items)) {
@@ -567,8 +608,7 @@ export class CodexMux {
     c.emit(x)
     activity(c, x, a)
     if (x.method === 'thread/tokenUsage/updated') {
-      const id = x.eventId ?? a.eventId ?? a.id ?? x.seq
-      const eventId = typeof id === 'number' || (typeof id === 'string' && id.length) ? id : undefined
+      const eventId = usageEventId(x, a)
       if (c.j.session && !c.turn && !turn) c.tokens.recordBaseline(a.tokenUsage, eventId)
       else if (c.tokens.update(a.tokenUsage, eventId)) c.uncoveredStream = c.uncoveredGeneration = false
     }
