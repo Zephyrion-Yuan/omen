@@ -326,6 +326,29 @@ test('Codex meters explicit totals and late resume cache counts once at the dead
   }
 })
 
+test('Codex checks late last cache counts against the pre-generation resume total', async (t) => {
+  const { a, b, db, cfg } = fixture(t)
+  const previousUsage = { inputTokens: 100, outputTokens: 20, cachedInputTokens: 30 }
+  const [lane] = await lanes(t, [{ ...a, session: 'resume', previousUsage }])
+  const total = { inputTokens: 150, outputTokens: 30, cachedInputTokens: 45 }
+  const last = { inputTokens: 50, outputTokens: 10 }
+  const correction = (cachedInputTokens) => ({
+    total: { ...total, totalTokens: 180 }, last: { ...last, cachedInputTokens },
+  })
+  for (const tokenUsage of [{ total, last }, correction(15)])
+    lane.emit('thread/tokenUsage/updated', { tokenUsage })
+  lane.ctrl.abort(new DOMException('deadline', 'TimeoutError'))
+  lane.end('interrupted')
+  const out = await lane.result
+  assert.equal(out.usageReliable, true)
+  assert.deepEqual(out.usage, { ...last, cachedInputTokens: 15, totalTokens: 60 })
+  assert.deepEqual(charge(a.endpoint, out), { amount: 60, method: 'metered' })
+  db.finish(a, out, cfg)
+  assert.equal(db.task(a.task).phase, 'failed')
+  assert.equal(db.task(a.task).stopReason, 'deadline_exceeded')
+  assert.equal(await reliable(t, { ...b, session: 'resume', previousUsage }, { total, last }, correction(16)), false)
+})
+
 test('unseen generation in failed or interrupted Codex turns requires reconciliation', async (t) => {
   const { db, cfg, a, b } = fixture(t)
   const [x, y] = await lanes(t, [a, b])
@@ -1242,6 +1265,7 @@ test('disconnect diagnostics are bounded and require transport evidence', () => 
   for (const message of ['RST_STREAM', 'stream reset', 'stream terminated', 'stream aborted', 'stream broken',
     'broken pipe', 'connection lost', 'UND_ERR_CLOSED', 'UND_ERR_ABORTED', 'HTTP/2 GOAWAY',
     'ERR_HTTP2_SESSION_ERROR', 'ERR_HTTP2_GOAWAY_SESSION', 'received GOAWAY', 'GOAWAY frame',
+    'Empty reply from server', 'Recv failure',
     'HTTP/2 stream 3 cancelled', 'HTTP/2 stream 4 was aborted', 'stream 5 closed', 'stream 6 was terminated',
     'http2: client connection lost', 'http2: server sent GOAWAY', 'http2: stream closed',
     'http2: transport received unsolicited DATA frame', 'http2: response body closed'])
@@ -1266,27 +1290,33 @@ test('Codex refuses readmission after gRPC or HTTP2 stream termination', async (
   }
 })
 
-const http2Reset = { status: 503, message: 'HTTP/2 stream 1 was reset' }
-test('Codex willRetry followed by 429 and OpenCode HTTP rejection retain a stream reset', async (t) => {
-  const { a, b, db, cfg } = fixture(t)
-  const [lane] = await lanes(t, [a])
-  lane.usage(10, 2)
-  lane.emit('error', { willRetry: true, error: http2Reset })
-  lane.end('failed', { status: 429 })
-  const out = await lane.result
-  assert.equal(out.fault, 'transport')
-  assert.equal(out.usageReliable, true)
-  assertNoRetry(db, cfg, a, out)
-  const run = openCodeFixture(t)
-  const rejected = await run({ status: 503, body: JSON.stringify(http2Reset) })
-  assertNoRetry(db, cfg, b, { ...rejected, measuredMicroUsd: 12 })
-  const afterCooldown = Date.now() + 60_000
-  t.mock.method(Date, 'now', () => afterCooldown)
-  assert.deepEqual(db.admit([a, b].map(j => ({ task: j.task, work: j.workspace })), new Router(cfg)), [])
-})
+const http2Disconnects = [
+  ['stream reset', { status: 503, message: 'HTTP/2 stream 1 was reset' }, 'UNAVAILABLE'],
+  ['framing error', { message: 'Stream error in the HTTP/2 framing layer' }, 503],
+  ['protocol error', { code: 'ERR_HTTP2_ERROR', message: 'Protocol error' }, 429],
+]
+for (const [kind, error] of http2Disconnects) {
+  test('Codex willRetry followed by 429 and OpenCode HTTP 503 retain a ' + kind, async (t) => {
+    const { a, b, db, cfg } = fixture(t)
+    const [lane] = await lanes(t, [a])
+    lane.usage(10, 2)
+    lane.emit('error', { willRetry: true, error })
+    lane.end('failed', { status: 429 })
+    const out = await lane.result
+    assert.equal(out.fault, 'transport')
+    assert.equal(out.usageReliable, true)
+    assertNoRetry(db, cfg, a, out)
+    const run = openCodeFixture(t)
+    const rejected = await run({ status: 503, body: JSON.stringify(error) })
+    assertNoRetry(db, cfg, b, { ...rejected, measuredMicroUsd: 12 })
+    const afterCooldown = Date.now() + 60_000
+    t.mock.method(Date, 'now', () => afterCooldown)
+    assert.deepEqual(db.admit([a, b].map(j => ({ task: j.task, work: j.workspace })), new Router(cfg)), [])
+  })
+}
 
 for (const [kind, error, status] of [
-  ['stream reset', http2Reset, 'UNAVAILABLE'],
+  ...http2Disconnects,
   ['stream code', { status: 503, message: 'Service unavailable', cause: { code: 'ERR_HTTP2_STREAM_ERROR' } }, 503],
   ['unclean close', { status: 503, message: 'HTTP/2 stream 1 was not closed cleanly: INTERNAL_ERROR (err 2)' }, 429],
   ['gRPC stream error', { status: 'UNAVAILABLE',
@@ -1760,6 +1790,21 @@ for (const [kind, id, turnId, early] of [
   })
 }
 
+test('Codex excludes historical terminal items from resumed answers and journals', async (t) => {
+  const { a, b } = fixture(t)
+  const history = [{ id: 'old', items: [{ id: 'prev' }] }]
+  const [x, y] = await lanes(t, [{ ...a, session: 'x' }, { ...b, session: 'y' }], {}, { x: history, y: history })
+  const stale = { type: 'agentMessage', phase: 'final_answer', id: 'prev', text: 'stale answer' }
+  x.end('completed', undefined, [stale])
+  y.end('completed', undefined, [{ ...stale, id: 'new', text: 'fresh' }, { ...stale, turnId: 'turn' }])
+  for (const [lane, job, answer] of [[x, a, ''], [y, b, 'fresh']]) {
+    const out = await lane.result
+    assert.equal(out.answer, answer)
+    assert.equal(out.externalEvidence, 'Unattributed event')
+    assert.doesNotMatch(readFileSync(join(dir(job.attempt), 'events'), 'utf8'), /stale answer/)
+  }
+})
+
 test('pre-binding usage distinguishes lost turn updates from replayed resume history', async (t) => {
   const { a, b } = fixture(t)
   const last = { inputTokens: 10, outputTokens: 2 }
@@ -1776,6 +1821,22 @@ test('pre-binding usage distinguishes lost turn updates from replayed resume his
   assert.equal((await x.result).usageReliable, false)
   assert.deepEqual((await y.result).usage, last)
   assert.equal((await y.result).usageReliable, true)
+})
+
+test('turnless usage after resume binding cannot count as current turn growth', async (t) => {
+  const { a, db, cfg } = fixture(t)
+  const [lane] = await lanes(t, [{ ...a, session: 'resume' }])
+  const last = { inputTokens: 10, outputTokens: 2 }
+  lane.emit('thread/tokenUsage/updated', { turnId: undefined, tokenUsage: {
+    total: { inputTokens: 100, outputTokens: 20 }, last,
+  } })
+  lane.emit('thread/tokenUsage/updated', { tokenUsage: { total: { inputTokens: 110, outputTokens: 22 }, last } })
+  lane.end('failed', { status: 503 })
+  const out = await lane.result
+  assert.equal(out.usageReliable, false)
+  assert.deepEqual(out.usage, last)
+  db.finish(a, out, cfg)
+  assert.equal(db.task(a.task).phase, 'reconcile')
 })
 
 test('older Codex history cannot seed or replace a resume baseline', async (t) => {
@@ -1799,7 +1860,7 @@ test('older Codex history cannot seed or replace a resume baseline', async (t) =
 
 test('Codex resume history sets the baseline without claiming the new turn or its draft', async (t) => {
   const { a, b, db, cfg } = fixture(t)
-  const turns = [{ id: 'first' }, { id: 'old' }, { id: ' ' }]
+  const turns = [{ id: 'first' }, { id: 'old', items: [{ id: 'prev' }] }, { id: ' ' }]
   const history = { turnId: 'old', tokenUsage: { total: { inputTokens: 100, outputTokens: 20, totalTokens: 120 } } }
   const [x, y] = await lanes(t, [{ ...a, session: 's0' }, { ...b, session: 's1' }],
     { s0: history, s1: history }, { s0: turns, s1: turns })
@@ -1807,6 +1868,7 @@ test('Codex resume history sets the baseline without claiming the new turn or it
   for (const [lane, job] of [[x, a], [y, b]]) {
     lane.emit('item/started', { item })
     lane.emit('item/agentMessage/delta', { itemId: item.id, delta: 'answer' })
+    lane.emit('item/completed', { turnId: 'old', item: { ...item, id: 'prev', text: 'stale answer' } })
     lane.emit('thread/tokenUsage/updated', { tokenUsage: {
       total: { inputTokens: 110, outputTokens: 22, totalTokens: 132 },
     } })

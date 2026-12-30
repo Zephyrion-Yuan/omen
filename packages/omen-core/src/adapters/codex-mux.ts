@@ -70,6 +70,7 @@ class AttemptUsage {
   private minRequired: Counts = {}
   private lastAccepted?: { total: Counts; last: Counts }
   private lastRawTotal?: Counts
+  private lastGenPrev?: Counts
   private lastWasFirst = false
   private cacheExpected = false
   private baselineKeys = new Set<string>()
@@ -181,10 +182,13 @@ class AttemptUsage {
       Object.keys(prior.last).every((k) => last[k] === prior.last[k])
     this.lastAccepted = total && last ? { total, last } : undefined
     this.lastRawTotal = rawTotal
-    if (!correction) this.lastWasFirst = first && !reset
+    if (!correction) {
+      this.lastWasFirst = first && !reset
+      this.lastGenPrev = reset ? undefined : prev
+    }
     for (const [k, n] of Object.entries(last ?? {})) {
       if (n <= 0 || (correction && prior.last[k] !== undefined)) continue
-      const floor = Math.max(this.minRequired[k] ?? 0, reset ? 0 : prev?.[k] ?? 0)
+      const floor = Math.max(this.minRequired[k] ?? 0, this.lastGenPrev?.[k] ?? 0)
       if (total?.[k] === undefined || total[k] < floor + n) this.minRequired[k] = floor + n
     }
     if (!total) {
@@ -615,11 +619,11 @@ export class CodexMux {
       return
     }
     if (!c || turn === null) return
+    if (turn && c.turn && this.turns.get(JSON.stringify([thread, turn])) !== c) return
     // A resumed thread can replay items even after the new turn binds.
     if (c.j.session && c.turn && /^item\//i.test(x.method) &&
       (turn === undefined || c.priorItems?.has(a.item?.id) || c.priorItems?.has(a.itemId)))
       return unattributed(c, x.method)
-    if (turn && c.turn && this.turns.get(JSON.stringify([thread, turn])) !== c) return
     if (x.method === 'turn/started') this.bind(c, turn)
     if (turn && !c.turn) {
       // Resume history must not bind the new attempt's journal to a prior turn.
@@ -632,6 +636,7 @@ export class CodexMux {
       return unattributed(c, x.method)
     if (x.method === 'turn/completed' && Array.isArray(a.turn?.items)) {
       const scoped = a.turn.items.filter((item: Frame) =>
+        !c.priorItems?.has(item?.id) &&
         routingId(c.thread, item?.threadId, item?.thread?.id) !== null &&
         routingId(c.turn, item?.turnId, item?.turn?.id) !== null)
       if (scoped.length !== a.turn.items.length) {
@@ -643,8 +648,11 @@ export class CodexMux {
     activity(c, x, a)
     if (x.method === 'thread/tokenUsage/updated') {
       const eventId = usageEventId(x, a)
-      if (c.j.session && !c.turn && !turn) c.tokens.recordBaseline(a.tokenUsage, eventId)
-      else {
+      if (c.j.session && turn === undefined) {
+        // After binding, a turnless report could still be delayed resume history.
+        if (c.turn) c.tokens.invalidate()
+        else c.tokens.recordBaseline(a.tokenUsage, eventId)
+      } else {
         // A same-segment billing correction can confirm growth without adding more output.
         if (c.tokens.update(a.tokenUsage, eventId)) c.pendingOutputCoverage = true
         if (c.pendingOutputCoverage && c.tokens.reliable)
