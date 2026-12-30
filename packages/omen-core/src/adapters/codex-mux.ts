@@ -96,10 +96,12 @@ class AttemptUsage {
   private snapshot(snapshot: Frame) {
     const total = counts(snapshot?.total), last = counts(snapshot?.last)
     this.sawTotalTokens ||= total?.totalTokens !== undefined
-    // Deduplicate wire snapshots before deriving missing counters.
+    const normalized = { total: withTotal(total), last: withTotal(last) }
+    const consistent = total && !inconsistentTotal(total) && !inconsistentTotal(last)
     return {
-      key: JSON.stringify({ total, last }), hasReportedTotal: (total ?? last)?.totalTokens !== undefined,
-      total: withTotal(total), last: withTotal(last),
+      ...normalized,
+      key: JSON.stringify(consistent ? normalized : { total, last }),
+      hasReportedTotal: (total ?? last)?.totalTokens !== undefined,
     }
   }
   recordBaseline(snapshot: Frame, eventId?: string | number) {
@@ -201,7 +203,7 @@ class AttemptUsage {
     this.segmentUnresolved = inconsistentTotal(last) || !completeUsage(total) || !completeUsage(this.cumulative) ||
       (this.cacheExpected && total.cachedInputTokens === undefined)
     this.watermark = reset ? total : { ...prev, ...total }
-    return this.reliable && outputGrew
+    return outputGrew
   }
 }
 
@@ -224,6 +226,7 @@ type Call = {
   thread?: string
   turn?: string
   priorTurns?: Set<string>
+  latestPriorTurn?: string
   answer: string
   denied?: boolean
   callback?: ReturnType<typeof serverRequest>
@@ -232,6 +235,7 @@ type Call = {
   tokens: AttemptUsage
   uncoveredGeneration?: boolean
   uncoveredStream?: boolean
+  pendingOutputCoverage?: boolean
   startedGenItems: Set<string>
   completedGenItems: Set<string>
   seenLifecycle: Set<string | number>
@@ -257,10 +261,10 @@ function usageEventId(x: Frame, a: Frame) {
   return typeof id === 'number' || (typeof id === 'string' && id.length) ? id : undefined
 }
 function isNonFinalPhase(phase: unknown) {
-  return typeof phase === 'string' && phase.length > 0 && phase !== 'final_answer'
+  return typeof phase === 'string' && phase !== 'final_answer'
 }
 function recordPhase(c: Call, id: unknown, phase: unknown) {
-  if (typeof id !== 'string' || !id || typeof phase !== 'string' || !phase) return
+  if (typeof id !== 'string' || !id || typeof phase !== 'string') return
   c.messagePhase ??= new Map()
   if (isNonFinalPhase(c.messagePhase.get(id))) return
   c.messagePhase.set(id, phase)
@@ -271,9 +275,9 @@ function recordPhase(c: Call, id: unknown, phase: unknown) {
     c.activity.finalAnswerChars = 0
   }
 }
-function isAnswer(item: Frame, c: Call) {
+function isAnswer(item: Frame, c: Call, envelopePhase: unknown) {
   return item?.type === 'agentMessage' && typeof item.text === 'string' &&
-    !isNonFinalPhase(item.phase) && !isNonFinalPhase(c.messagePhase?.get(item.id))
+    !isNonFinalPhase(envelopePhase) && !isNonFinalPhase(item.phase) && !isNonFinalPhase(c.messagePhase?.get(item.id))
 }
 function messageOrder(c: Call, id?: string) {
   if (typeof id !== 'string') return ++c.nextMessageOrder
@@ -299,13 +303,15 @@ function genType(type: unknown) {
 function seenGeneration(c: Call, id: unknown) {
   return typeof id === 'string' && (c.startedGenItems.has(id) || c.completedGenItems.has(id))
 }
+function markGeneration(c: Call, stream: boolean) {
+  c.pendingOutputCoverage = false
+  c.uncoveredGeneration = true
+  if (stream) c.uncoveredStream = true
+}
 function recordGeneration(c: Call, item: Frame, start: boolean, eventId: unknown) {
   const stable = typeof eventId === 'number' || (typeof eventId === 'string' && eventId.length > 0)
   // Completion can follow the usage that already covered this item's start and deltas.
-  if (!seenGeneration(c, item.id) && !(stable && c.seenLifecycle.has(eventId))) {
-    c.uncoveredGeneration = true
-    if (start) c.uncoveredStream = true
-  }
+  if (!seenGeneration(c, item.id) && !(stable && c.seenLifecycle.has(eventId))) markGeneration(c, start)
   if (stable) c.seenLifecycle.add(eventId)
   if (typeof item.id === 'string' && item.id) {
     const items = start ? c.startedGenItems : c.completedGenItems
@@ -336,7 +342,7 @@ function activity(c: Call, x: Frame, a: Frame) {
       if (c.seenDeltaIds.has(eventId)) return
       c.seenDeltaIds.add(eventId)
     }
-    if (c.turnSubmitted) c.uncoveredStream = c.uncoveredGeneration = true
+    if (c.turnSubmitted) markGeneration(c, true)
   }
   if (!delta && toolEvent(method, a)) {
     state.lastCommandAt = now
@@ -346,7 +352,7 @@ function activity(c: Call, x: Frame, a: Frame) {
   } else if (item?.type === 'agentMessage' && !delta) {
     if (method === 'item/started' && item.phase === 'final_answer' && !isNonFinalPhase(c.messagePhase?.get(item.id)))
       startFinal(c, item.id)
-    if (method === 'item/completed' && isAnswer(item, c) && startFinal(c, item.id)) {
+    if (method === 'item/completed' && isAnswer(item, c, a.phase) && startFinal(c, item.id)) {
       c.answer = item.text
       state.finalMessageCompletedAt = now
     }
@@ -467,8 +473,11 @@ export class CodexMux {
         c.thread = sid
         if (j.session && Array.isArray(r.thread?.turns)) {
           c.priorTurns = new Set<string>()
-          for (const turn of r.thread.turns)
-            if (typeof turn?.id === 'string' && turn.id.trim()) c.priorTurns.add(turn.id)
+          for (const turn of r.thread.turns) {
+            if (typeof turn?.id !== 'string' || !turn.id.trim()) continue
+            c.priorTurns.add(turn.id)
+            c.latestPriorTurn = turn.id
+          }
         }
         if (c.cancelled) return this.finish(c, prepareFailure('Cancelled before turn'))
         c.started?.()
@@ -494,6 +503,7 @@ export class CodexMux {
     check(id && (!c.turn || c.turn === id), 'Invalid turn identity')
     c.turn = id
     c.priorTurns = undefined
+    c.latestPriorTurn = undefined
     this.turns.set(JSON.stringify([c.thread, id]), c)
     if (c.cancelled) this.cancel(c.j.attempt)
   }
@@ -591,9 +601,9 @@ export class CodexMux {
     if (x.method === 'turn/started') this.bind(c, turn)
     if (turn && !c.turn) {
       // Resume history must not bind the new attempt's journal to a prior turn.
-      if (x.method === 'thread/tokenUsage/updated' && c.priorTurns?.has(turn))
-        c.tokens.recordBaseline(a.tokenUsage, usageEventId(x, a))
-      else if (needsAttribution(x.method, a)) unattributed(c, x.method)
+      if (x.method === 'thread/tokenUsage/updated' && c.priorTurns?.has(turn)) {
+        if (turn === c.latestPriorTurn) c.tokens.recordBaseline(a.tokenUsage, usageEventId(x, a))
+      } else if (needsAttribution(x.method, a)) unattributed(c, x.method)
       return
     }
     if (x.method === 'turn/completed' && Array.isArray(a.turn?.items)) {
@@ -610,7 +620,12 @@ export class CodexMux {
     if (x.method === 'thread/tokenUsage/updated') {
       const eventId = usageEventId(x, a)
       if (c.j.session && !c.turn && !turn) c.tokens.recordBaseline(a.tokenUsage, eventId)
-      else if (c.tokens.update(a.tokenUsage, eventId)) c.uncoveredStream = c.uncoveredGeneration = false
+      else {
+        // A same-segment billing correction can confirm growth without adding more output.
+        if (c.tokens.update(a.tokenUsage, eventId)) c.pendingOutputCoverage = true
+        if (c.pendingOutputCoverage && c.tokens.reliable)
+          c.uncoveredStream = c.uncoveredGeneration = c.pendingOutputCoverage = false
+      }
     }
     if (x.method === 'error') {
       const errFault = turnFailure(a)
@@ -622,9 +637,9 @@ export class CodexMux {
       if (Array.isArray(a.turn.items)) {
         for (const item of a.turn.items) {
           recordPhase(c, item?.id, item?.phase)
-          if (genType(item?.type) && !seenGeneration(c, item.id)) c.uncoveredGeneration = true
+          if (genType(item?.type) && !seenGeneration(c, item.id)) markGeneration(c, false)
         }
-        const final = a.turn.status === 'completed' && a.turn.items.findLast((item: Frame) => isAnswer(item, c))
+        const final = a.turn.status === 'completed' && a.turn.items.findLast((item: Frame) => isAnswer(item, c, a.phase))
         if (final) {
           c.answer = final.text
           c.activity.finalMessageCompletedAt ??= Date.now()

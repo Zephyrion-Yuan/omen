@@ -221,6 +221,28 @@ test('Codex metadata changes without output growth cannot cover a new stream', a
   }
 })
 
+test('Codex cache corrections cover earlier output only until the next delta', async (t) => {
+  const { a, b, db, cfg } = fixture(t)
+  const [x, y] = await lanes(t, [a, b])
+  for (const [lane, job] of [[x, a], [y, b]]) {
+    const delta = () => lane.emit('item/agentMessage/delta', { itemId: 'f', phase: 'final_answer', delta: 'draft' })
+    const report = (total) => lane.emit('thread/tokenUsage/updated', { tokenUsage: { total } })
+    report({ inputTokens: 100, outputTokens: 20, cachedInputTokens: 30 })
+    delta()
+    lane.usage(150, 30)
+    if (lane === y) delta()
+    report({ inputTokens: 150, outputTokens: 30, cachedInputTokens: 45 })
+    lane.ctrl.abort(new DOMException('deadline', 'TimeoutError'))
+    lane.end('interrupted')
+    const out = await lane.result
+    assert.equal(out.usageReliable, lane === x)
+    db.finish(job, out, cfg)
+    assert.equal(db.task(job.task).stopReason, 'deadline_exceeded')
+    assert.equal(db.task(job.task).phase, lane === x ? 'failed' : 'reconcile')
+  }
+  assert.equal(db.row('SELECT spent FROM funds WHERE k=?', 'usd:task:' + a.task).spent, 180)
+})
+
 test('unseen generation in failed or interrupted Codex turns requires reconciliation', async (t) => {
   const { db, cfg, a, b } = fixture(t)
   const [x, y] = await lanes(t, [a, b])
@@ -754,6 +776,23 @@ test('OpenCode inspects bounded rejection bodies and preserves Retry-After', asy
   }
 })
 
+test('Codex and OpenCode refuse readmission after an Envoy disconnect behind a 503', async (t) => {
+  const { a, b, db, cfg } = fixture(t)
+  const message = 'upstream connect error or disconnect/reset before headers. reset reason: connection termination'
+  const [lane] = await lanes(t, [a])
+  lane.usage(10, 2)
+  lane.end('failed', { status: 503, message })
+  const run = openCodeFixture(t)
+  for (const [job, out] of [[a, await lane.result], [b, await run({ status: 503, body: message })]]) {
+    assert.equal(out.uncertain, true)
+    db.finish(job, { ...out, measuredMicroUsd: 12 }, cfg)
+    assert.equal(db.task(job.task).phase, 'reconcile')
+    assert.deepEqual(db.admit([{ task: job.task, work: job.workspace }], new Router(cfg)), [])
+  }
+  for (const body of ['upstream connect error', 'disconnect/reset', 'connection termination'])
+    assert.equal((await run({ status: 503, body })).uncertain, true, body)
+})
+
 test('OpenCode reconciles nested disconnects hidden behind a 503 message', async (t) => {
   const run = openCodeFixture(t)
   const { a, b, db, cfg } = fixture(t)
@@ -1229,6 +1268,7 @@ test('Codex excludes partial and unknown phases even when a later item claims fi
   const partial = { ...legacy, phase: 'partial_answer' }
   const final = { ...legacy, phase: 'final_answer' }
   for (const [start, delta, completion, items] of [
+    [{ ...legacy, phase: '' }, undefined, final],
     [partial, undefined, legacy, [final]], [legacy, 'partial_answer', final, [legacy]],
     [legacy, undefined, partial], [legacy, undefined, legacy, [partial, final]],
     [legacy, undefined, legacy, [{ ...legacy, phase: 'future_phase' }]],
@@ -1238,6 +1278,18 @@ test('Codex excludes partial and unknown phases even when a later item claims fi
     if (delta) lane.emit('item/agentMessage/delta', { itemId: 'f', delta: legacy.text, phase: delta })
     lane.emit('item/completed', { item: completion })
     lane.end('completed', undefined, items)
+    const out = await lane.result
+    assert.equal(out.answer, '')
+    assert.equal(out.activity.finalMessageCompletedAt, undefined)
+  }
+})
+
+test('Codex checks both phases on ID-less message completions', async (t) => {
+  const { a } = fixture(t)
+  for (const [phase, itemPhase] of [['partial_answer', undefined], ['', 'final_answer'], ['final_answer', '']]) {
+    const [lane] = await lanes(t, [a])
+    lane.emit('item/completed', { phase, item: { type: 'agentMessage', phase: itemPhase, text: 'draft' } })
+    lane.end('completed')
     const out = await lane.result
     assert.equal(out.answer, '')
     assert.equal(out.activity.finalMessageCompletedAt, undefined)
@@ -1493,9 +1545,28 @@ test('pre-binding usage distinguishes lost turn updates from replayed resume his
   assert.equal((await y.result).usageReliable, true)
 })
 
+test('older Codex history cannot seed or replace a resume baseline', async (t) => {
+  const { a, b } = fixture(t)
+  const turns = [{ id: 'first' }, { id: 'latest' }]
+  const older = { turnId: 'first', tokenUsage: { total: { inputTokens: 100, outputTokens: 20 } } }
+  const previousUsage = { inputTokens: 200, outputTokens: 40 }
+  const [x, y] = await lanes(t, [{ ...a, session: 'x' }, { ...b, session: 'y', previousUsage }],
+    { x: older, y: older }, { x: turns, y: turns })
+  const last = { inputTokens: 10, outputTokens: 2 }
+  x.emit('thread/tokenUsage/updated', { tokenUsage: { total: { inputTokens: 210, outputTokens: 42 }, last } })
+  y.usage(210, 42)
+  for (const lane of [x, y]) {
+    lane.end('completed')
+    const out = await lane.result
+    assert.equal(out.possiblyExternal, false)
+    assert.equal(out.usageReliable, true)
+    assert.deepEqual(out.usage, last)
+  }
+})
+
 test('Codex resume history sets the baseline without claiming the new turn or its draft', async (t) => {
   const { a, b, db, cfg } = fixture(t)
-  const turns = [{ id: 'old' }]
+  const turns = [{ id: 'first' }, { id: 'old' }, { id: ' ' }]
   const history = { turnId: 'old', tokenUsage: { total: { inputTokens: 100, outputTokens: 20, totalTokens: 120 } } }
   const [x, y] = await lanes(t, [{ ...a, session: 's0' }, { ...b, session: 's1' }],
     { s0: history, s1: history }, { s0: turns, s1: turns })
@@ -1720,6 +1791,15 @@ test('Codex derives omitted totals for resume, confirmed resets and generation b
   const next = { inputTokens: 110, outputTokens: 22 }
   for (const bad of [{ totalTokens: 50 }, { ...last, totalTokens: 11 }])
     assert.equal(await reliable(t, a, { total: previousUsage }, { total: next, last: bad }), false)
+})
+
+test('ID-less cumulative replays may add consistent derived totals', async (t) => {
+  const { a } = fixture(t)
+  const total = { inputTokens: 110, outputTokens: 22 }, last = { inputTokens: 10, outputTokens: 2 }
+  const first = { total, last }
+  const replay = { total: { ...total, totalTokens: 132 }, last }
+  assert.equal(await reliable(t, a, first, replay, { total, last: { ...last, totalTokens: 12 } }), true)
+  assert.equal(await reliable(t, a, first, { total: { ...total, totalTokens: 133 }, last }), false)
 })
 
 test('fresh input and output replace a stale optional totalTokens count', async (t) => {
