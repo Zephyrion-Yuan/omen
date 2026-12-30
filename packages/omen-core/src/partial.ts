@@ -117,6 +117,8 @@ export async function readPartial(opts: Options) {
     activeTurn ??= tid
     const key = delta ? p.itemId : item?.id
     if (turn) {
+      if (method === 'turn/completed' && typeof p?.phase === 'string' && p.phase !== 'final_answer')
+        flags.identityAmbiguous = true
       const terminal = p.turn?.items
       if (method === 'turn/completed' && Array.isArray(terminal)) {
         for (const v of terminal) {

@@ -70,6 +70,8 @@ class AttemptUsage {
   private segmentUnresolved = false
   private minRequired: Counts = {}
   private lastAccepted?: { total: Counts; last: Counts }
+  private lastRawTotal?: Counts
+  private lastWasFirst = false
   private cacheExpected = false
   private baselineKeys = new Set<string>()
   private baselines: Counts[] = []
@@ -102,6 +104,7 @@ class AttemptUsage {
     const consistent = total && !inconsistentTotal(total) && !inconsistentTotal(last)
     return {
       ...normalized,
+      rawTotal: total,
       key: JSON.stringify(consistent ? normalized : { total, last }),
       hasReportedTotal: (total ?? last)?.totalTokens !== undefined,
     }
@@ -132,7 +135,7 @@ class AttemptUsage {
   // Only accepted cumulative output growth can cover generation since the last report.
   update(snapshot: Frame, eventId?: string | number): boolean {
     if (this.duplicate(eventId)) return false
-    const { key, total, last, hasReportedTotal } = this.snapshot(snapshot)
+    const { key, total, rawTotal, last, hasReportedTotal } = this.snapshot(snapshot)
     const prev = this.previous
     if (this.job.session && !prev && !total) this.invalidate()
     const next = total ?? last
@@ -172,11 +175,13 @@ class AttemptUsage {
     this.cacheExpected ||= prev?.cachedInputTokens !== undefined || (last?.cachedInputTokens ?? 0) > 0
     // A correction filling in an omitted counter must satisfy the original floor only once.
     const prior = this.lastAccepted
-    const correction = !reset && prior && total && last &&
+    const correction = !reset && prior && total && rawTotal && last &&
       total.inputTokens !== undefined && total.inputTokens === prior.total.inputTokens &&
       total.outputTokens !== undefined && total.outputTokens === prior.total.outputTokens &&
-      Object.keys(total).some((k) => prior.total[k] === undefined) && isDeepStrictEqual(last, prior.last)
+      Object.keys(rawTotal).some((k) => this.lastRawTotal?.[k] === undefined) && isDeepStrictEqual(last, prior.last)
     this.lastAccepted = total && last ? { total, last } : undefined
+    this.lastRawTotal = rawTotal
+    if (!correction) this.lastWasFirst = first && !reset
     for (const [k, n] of Object.entries(last ?? {})) {
       if (correction || n <= 0) continue
       const floor = Math.max(this.minRequired[k] ?? 0, reset ? 0 : prev?.[k] ?? 0)
@@ -195,7 +200,7 @@ class AttemptUsage {
       let baseline = reset ? 0 : prev?.[k] ?? (this.job.session ? undefined : 0)
       if (baseline === undefined) {
         // Only the first generation can reveal the pre-turn watermark.
-        if (first && last?.[k] !== undefined && last[k] <= n) baseline = n - last[k]
+        if (this.lastWasFirst && last?.[k] !== undefined && last[k] <= n) baseline = n - last[k]
         else {
           this.invalidate()
           baseline = n
@@ -613,6 +618,8 @@ export class CodexMux {
       } else if (needsAttribution(x.method, a)) unattributed(c, x.method)
       return
     }
+    if (!c.turn && x.method !== 'thread/tokenUsage/updated' && needsAttribution(x.method, a))
+      return unattributed(c, x.method)
     if (x.method === 'turn/completed' && Array.isArray(a.turn?.items)) {
       const scoped = a.turn.items.filter((item: Frame) =>
         routingId(c.thread, item?.threadId, item?.thread?.id) !== null &&

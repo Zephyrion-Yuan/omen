@@ -118,7 +118,7 @@ export function classify(error: Event): Pick<Outcome, 'fault' | 'reason' | 'dela
   return { fault, reason, delay: Number.isFinite(delay) && delay > 0 ? delay : undefined }
 }
 
-const disconnect = /\b(?:ECONNRESET|ECONNABORTED|ECONNREFUSED|ENETRESET|EPIPE|ETIMEDOUT|UND_ERR_(?:SOCKET|CLOSED|ABORTED|(?:BODY|HEADERS|CONNECT)_TIMEOUT)|ERR_STREAM_PREMATURE_CLOSE|fetch failed|other side closed|premature close|socket hang up|broken pipe|transport is closing|RST_STREAM|stream (?:closed|reset|terminated|aborted|broken)|upstream connect error|disconnect\/reset|connection (?:reset|closed|aborted|lost|terminat(?:ed|ion)|refused)|(?:response)?stream ?disconnected)\b/i
+const disconnect = /\b(?:ECONNRESET|ECONNABORTED|ECONNREFUSED|ENETRESET|EPIPE|ETIMEDOUT|UND_ERR_(?:SOCKET|CLOSED|ABORTED|(?:BODY|HEADERS|CONNECT)_TIMEOUT)|ERR_STREAM_PREMATURE_CLOSE|ERR_HTTP2_(?:STREAM|SESSION|GOAWAY|PING|FRAME|INCOMPLETE|INVALID|NO_SOCKET)[A-Z_]*|fetch failed|other side closed|premature close|socket hang up|broken pipe|transport is closing|RST_STREAM|HTTP\/2 stream \d+ was not closed cleanly|stream error: stream ID \d+|received GOAWAY|GOAWAY\b.*(?:frame|error|code|closed|reset|http\/?2)|stream (?:closed|reset|terminated|aborted|broken)|upstream connect error|disconnect\/reset|connection (?:reset|closed|aborted|lost|terminat(?:ed|ion)|refused)|(?:response)?stream ?disconnected)\b/i
 const diagnosticFields = [
   'code', 'errorCode', 'cause', 'type', 'name', 'status', 'reason', 'message', 'additionalDetails',
   'details', 'codexErrorInfo', 'error', 'data', 'responseBody', 'body', 'responseText',

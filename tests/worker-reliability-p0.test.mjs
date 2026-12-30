@@ -57,7 +57,7 @@ function fixture(t, writer = false, priced = true) {
 }
 
 // One real mux and SharedBox, connected in memory instead of launching a provider.
-async function lanes(t, jobs, earlyUsage = {}, priorTurns = {}) {
+async function lanes(t, jobs, early = {}, priorTurns = {}) {
   const stdin = new PassThrough(), stdout = new PassThrough()
   const mux = new CodexMux({ stdin, stdout }), interrupts = []
   t.after(() => stdout.end())
@@ -74,8 +74,10 @@ async function lanes(t, jobs, earlyUsage = {}, priorTurns = {}) {
       sandbox: { type: 'workspaceWrite', networkAccess: false, excludeSlashTmp: true,
         excludeTmpdirEnvVar: true, writableRoots: ['/tmp/target', '/tmp/pip-cache', '/tmp/omen-cache'] },
     } })
-    if (method === 'turn/start' && earlyUsage[params.threadId])
-      send({ method: 'thread/tokenUsage/updated', params: { threadId: params.threadId, ...earlyUsage[params.threadId] } })
+    if (method === 'turn/start' && early[params.threadId]) {
+      const { method: event = 'thread/tokenUsage/updated', ...data } = early[params.threadId]
+      send({ method: event, params: { threadId: params.threadId, ...data } })
+    }
     send({ id, result: { turn: { id: 'turn' } } })
   })
   const box = new SharedBox({ process: { stdin: { write(line) {
@@ -269,6 +271,32 @@ test('Codex meters repeated last counters once on a cache correction at the dead
     { total: { ...total, cachedInputTokens: 44 }, last },
     { total: corrected, last: { ...last, outputTokens: 1 } },
   ]) assert.equal(await reliable(t, b, before, { total, last }, invalid), false)
+})
+
+test('Codex meters explicit totals and late resume cache counts once at the deadline', async (t) => {
+  const { a, b, db, cfg } = fixture(t)
+  const previousUsage = { inputTokens: 100, outputTokens: 20 }
+  const [fresh, resumed] = await lanes(t, [a, { ...b, session: 'resume', previousUsage }])
+  fresh.usage(100, 20)
+  const total = { inputTokens: 150, outputTokens: 30 }
+  const delta = { inputTokens: 50, outputTokens: 10 }
+  for (const [lane, job, last, corrected, amount] of [
+    [fresh, a, delta, { ...total, totalTokens: 180 }, 180],
+    [resumed, b, { ...delta, cachedInputTokens: 15 }, { ...total, cachedInputTokens: 45 }, 60],
+  ]) {
+    lane.emit('thread/tokenUsage/updated', { tokenUsage: { total, last } }, 'u1')
+    lane.emit('thread/tokenUsage/updated', { tokenUsage: { total: corrected, last } }, 'u2')
+    lane.ctrl.abort(new DOMException('deadline', 'TimeoutError'))
+    lane.end('interrupted')
+    const out = await lane.result
+    assert.equal(out.usageReliable, true)
+    assert.deepEqual(out.usage, lane === fresh ? corrected : last)
+    assert.deepEqual(out.usageCumulative, corrected)
+    assert.deepEqual(charge(job.endpoint, out), { amount, method: 'metered' })
+    db.finish(job, out, cfg)
+    assert.equal(db.task(job.task).phase, 'failed')
+    assert.equal(db.task(job.task).stopReason, 'deadline_exceeded')
+  }
 })
 
 test('unseen generation in failed or interrupted Codex turns requires reconciliation', async (t) => {
@@ -1185,7 +1213,8 @@ test('disconnect diagnostics are bounded and require transport evidence', () => 
   assert.equal(disconnectSignal({ body: ' '.repeat(8192) + 'EPIPE' }), undefined)
   assert.equal(disconnectSignal({ data: { error: { cause: { details: error } } } }), undefined)
   for (const message of ['RST_STREAM', 'stream reset', 'stream terminated', 'stream aborted', 'stream broken',
-    'broken pipe', 'connection lost', 'UND_ERR_CLOSED', 'UND_ERR_ABORTED', 'HTTP/2 GOAWAY'])
+    'broken pipe', 'connection lost', 'UND_ERR_CLOSED', 'UND_ERR_ABORTED', 'HTTP/2 GOAWAY',
+    'ERR_HTTP2_SESSION_ERROR', 'ERR_HTTP2_GOAWAY_SESSION', 'received GOAWAY', 'GOAWAY frame'])
     assert.ok(disconnectSignal({ message }), message)
   for (const message of ['GOAWAY', 'INTERNAL_ERROR', 'CANCEL', 'ENHANCE_YOUR_CALM'])
     assert.equal(disconnectSignal({ message }), undefined, message)
@@ -1206,6 +1235,34 @@ test('Codex refuses readmission after gRPC or HTTP2 stream termination', async (
     assertNoRetry(db, cfg, job, out)
   }
 })
+
+for (const [kind, error, status] of [
+  ['stream code', { status: 503, message: 'Service unavailable', cause: { code: 'ERR_HTTP2_STREAM_ERROR' } }, 503],
+  ['unclean close', { status: 503, message: 'HTTP/2 stream 1 was not closed cleanly: INTERNAL_ERROR (err 2)' }, 429],
+  ['gRPC stream error', { status: 'UNAVAILABLE',
+    message: 'rpc error: code = Unavailable desc = stream error: stream ID 7; INTERNAL_ERROR; received from peer' }, 503],
+]) {
+  test('Codex refuses readmission after HTTP2 ' + kind + ' but retries bare ' + status, async (t) => {
+    const { a, b, db, cfg } = fixture(t)
+    const [x, y] = await lanes(t, [a, b])
+    x.usage(10, 2)
+    y.usage(10, 2)
+    x.end('failed', error)
+    y.end('failed', { status })
+    const out = await x.result
+    assert.equal(out.usageReliable, true)
+    assert.equal(out.fault, 'transport')
+    assert.equal(out.uncertain, true)
+    db.finish(a, out, cfg)
+    db.finish(b, await y.result, cfg)
+    assert.equal(db.task(a.task).phase, 'reconcile')
+    assert.equal(db.task(b.task).phase, 'queued')
+    const afterCooldown = Date.now() + 60_000
+    t.mock.method(Date, 'now', () => afterCooldown)
+    const jobs = db.admit([a, b].map(j => ({ task: j.task, work: j.workspace })), new Router(cfg))
+    assert.deepEqual(jobs.map(j => j.task), [b.task])
+  })
+}
 
 test('Codex terminal disconnect signals override retryable statuses', async (t) => {
   const { a, b, db, cfg } = fixture(t)
@@ -1623,6 +1680,26 @@ test('resume without a baseline stays unreliable after later totals', async (t) 
   y.emit('thread/tokenUsage/updated', { tokenUsage: { total: { inputTokens: 120, outputTokens: 25 }, last } })
   y.end('completed')
   assert.equal((await y.result).usageReliable, false)
+})
+
+test('Codex rejects a turnless completion before the resumed turn binds', async (t) => {
+  const { a, db, cfg } = fixture(t)
+  const previousUsage = { inputTokens: 100, outputTokens: 20 }
+  const item = { type: 'agentMessage', id: 'f', phase: 'final_answer', text: 'stale answer' }
+  const [lane] = await lanes(t, [{ ...a, session: 's0', previousUsage }], {
+    s0: { method: 'item/completed', turnId: undefined, item },
+  })
+  lane.usage(110, 22)
+  lane.end('completed', undefined, [])
+  const out = await lane.result
+  assert.equal(out.usageReliable, true)
+  assert.equal(out.answer, '')
+  assert.equal(out.activity.finalMessageCompletedAt, undefined)
+  assert.equal(out.possiblyExternal, true)
+  assert.match(out.externalEvidence, /Unattributed/)
+  assert.doesNotMatch(readFileSync(join(dir(a.attempt), 'events'), 'utf8'), /stale answer/)
+  db.finish(a, { ...out, verified: true }, cfg)
+  assert.equal(db.task(a.task).phase, 'reconcile')
 })
 
 test('pre-binding usage distinguishes lost turn updates from replayed resume history', async (t) => {

@@ -99,6 +99,17 @@ test('bound drafts reject contradictory item metadata even on duplicate or late 
   }
 })
 
+test('non-final turn completion phases disqualify a draft even on duplicate or late rows', async () => {
+  const draft = line(start('f'), 1) + line(delta('f', 'work in progress'), 2)
+  for (const phase of ['commentary', 'partial_answer', '']) {
+    for (const seq of [3, 2, 1]) {
+      const r = await fixture(draft + line(event('turn/completed', { phase }), seq))
+      unrecoverable(r, /identity/i)
+      assert.equal(r.identityAmbiguous, true)
+    }
+  }
+})
+
 test('drafts reject conflicting flat and nested scopes on deltas and terminal items', async () => {
   const draft = line(start('f')) + line(delta('f', 'draft'))
   for (const item of [{ turn: { id: 'older' } }, { threadId: 's', thread: { id: 'other' } },
