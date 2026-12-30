@@ -156,7 +156,7 @@ export async function readPartial(opts: Options) {
       return
     }
     if (method === 'item/completed') {
-      if (items.has(key)) items.set(key, undefined)
+      items.set(key, undefined)
       return
     }
     const draft = items.get(key)

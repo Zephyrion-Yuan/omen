@@ -29,6 +29,7 @@ class AttemptUsage {
     if (persisted) this.baselines.push(persisted)
   }
   private cumulative: Counts = {}
+  private reportedTotal = 0
   private estimated?: Counts
   watermark?: Counts
   private get previous() {
@@ -154,13 +155,17 @@ class AttemptUsage {
         }
       }
       const growth = n - baseline
-      this.cumulative[k] = (this.cumulative[k] ?? 0) + growth
+      if (k === 'totalTokens') this.reportedTotal += growth
+      else this.cumulative[k] = (this.cumulative[k] ?? 0) + growth
       if (!reset && this.minRequired[k] !== undefined && n >= this.minRequired[k]) delete this.minRequired[k]
     }
     // Keep omitted watermarks for later deltas, but require fresh billable fields to settle.
+    if (total.totalTokens !== undefined) this.cumulative.totalTokens = this.reportedTotal
+    else if (total.inputTokens !== undefined && total.outputTokens !== undefined) delete this.cumulative.totalTokens
     this.segmentUnresolved = !completeUsage(total) || !completeUsage(this.cumulative) ||
       (this.cacheExpected && total.cachedInputTokens === undefined)
     this.watermark = reset ? total : { ...prev, ...total }
+    return this.reliable
   }
 }
 
@@ -170,7 +175,7 @@ function turnFailure(error: Frame): Partial<Outcome> {
   const failure = classify(error)
   const signal = disconnectSignal(error, codexDisconnect)
   if (!signal && failure.fault !== 'transport') return failure
-  const reason = signal && !disconnectSignal({ message: failure.reason }, codexDisconnect)
+  const reason = signal && disconnectSignal({ message: failure.reason }, codexDisconnect) !== signal
     ? signal + ' - ' + failure.reason : failure.reason
   return { ...failure, fault: 'transport', reason, uncertain: true }
 }
@@ -188,6 +193,7 @@ type Call = {
   fault?: ReturnType<typeof turnFailure>
   disconnectFault?: ReturnType<typeof turnFailure>
   tokens: AttemptUsage
+  uncoveredGeneration?: boolean
   activity: NonNullable<Outcome['activity']>
   activeFinalItemId?: string
   activeFinalOrder: number
@@ -247,7 +253,11 @@ function activity(c: Call, x: Frame, a: Frame) {
   if (delta) {
     recordPhase(c, id, a.phase)
     recordPhase(c, id, item?.phase)
-  } else if (method === 'item/started' || method === 'item/completed') recordPhase(c, item?.id, item?.phase)
+  } else if (method === 'item/started' || method === 'item/completed') {
+    recordPhase(c, item?.id, item?.phase)
+    if (c.turnSubmitted && (item?.type === 'agentMessage' || item?.type === 'reasoning'))
+      c.uncoveredGeneration = true
+  }
   if (item?.type === 'agentMessage' && typeof item.id === 'string') {
     if (method === 'item/started') messageOrder(c, item.id)
     if (method === 'item/completed') {
@@ -259,6 +269,7 @@ function activity(c: Call, x: Frame, a: Frame) {
     state.lastCommandAt = now
     state.stage = method === 'item/completed' ? 'reasoning' : 'tool'
   } else if (item?.type === 'reasoning' || method.includes('reasoning')) {
+    if (c.turnSubmitted && typeof a.delta === 'string' && a.delta) c.uncoveredGeneration = true
     state.stage = 'reasoning'
   } else if (item?.type === 'agentMessage' && !delta) {
     if (method === 'item/started' && item.phase === 'final_answer' && c.messagePhase?.get(item.id) !== 'commentary')
@@ -268,13 +279,15 @@ function activity(c: Call, x: Frame, a: Frame) {
       state.finalMessageCompletedAt = now
     }
   } else if (delta && typeof a.delta === 'string') {
-    if (c.completedMessages?.has(id) || c.messagePhase?.get(id) === 'commentary') return
+    if (c.completedMessages?.has(id)) return
     const eventId = deltaIdentity(x, a)
     if (eventId !== undefined) {
       c.seenDeltaIds ??= new Set()
       if (c.seenDeltaIds.has(eventId)) return
       c.seenDeltaIds.add(eventId)
     }
+    if (c.turnSubmitted && a.delta) c.uncoveredGeneration = true
+    if (c.messagePhase?.get(id) === 'commentary') return
     state.lastTextDeltaAt = now
     const final = a.phase === 'final_answer' || item?.phase === 'final_answer'
     if (final && id) startFinal(c, id)
@@ -318,7 +331,7 @@ export class CodexMux {
     check(!this.calls.has(j.attempt), 'Unavailable Codex channel')
     return new Promise((resolve) => {
       const c: Call = {
-        j, emit, started, resolve, answer: '', tokens: new AttemptUsage(j),
+        j, emit, started, resolve, answer: '', tokens: new AttemptUsage(j), uncoveredGeneration: false,
         messageOrder: new Map(), nextMessageOrder: 0, activeFinalOrder: 0,
         activity: { stage: 'reasoning', finalAnswerChars: 0 },
       }
@@ -437,13 +450,15 @@ export class CodexMux {
     if (c.thread) this.threads.delete(c.thread)
     if (c.turn) this.turns.delete(JSON.stringify([c.thread, c.turn]))
     for (const [id, p] of this.pendingRpc) if (p.call === c) this.pendingRpc.delete(id)
+    const abnormal = extra.fault !== undefined || extra.stopReason === 'engine_interrupted' ||
+      extra.stopReason === 'user_cancelled' || c.cancelled
     c.resolve({
       answer: c.answer,
       session: c.thread,
       model: c.j.endpoint.model,
       usage: c.tokens.usage,
       usageCumulative: c.tokens.watermark,
-      usageReliable: c.tokens.reliable,
+      usageReliable: c.tokens.reliable && !(abnormal && c.uncoveredGeneration),
       activity: c.activity,
       turnCompleted: c.turnCompleted,
       stopReason: extra.fault === 'host_lost' ? 'host_lost' : extra.fault === 'auth' ? 'auth_failed'
@@ -522,7 +537,7 @@ export class CodexMux {
       const id = x.eventId ?? a.eventId ?? a.id ?? x.seq
       const eventId = typeof id === 'number' || (typeof id === 'string' && id.length) ? id : undefined
       if (c.j.session && !c.turn && !turn) c.tokens.recordBaseline(a.tokenUsage, eventId)
-      else c.tokens.update(a.tokenUsage, eventId)
+      else if (c.tokens.update(a.tokenUsage, eventId)) c.uncoveredGeneration = false
     }
     if (x.method === 'error') {
       const errFault = turnFailure(a)

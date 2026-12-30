@@ -40,8 +40,9 @@ function setup(t) {
   return { db, cfg, file }
 }
 
-function fixture(t, writer = false) {
+function fixture(t, writer = false, priced = true) {
   const { db, cfg, file } = setup(t)
+  if (!priced) delete cfg.sources.x.pricing
   const router = new Router(cfg)
   const batch = (writer ? ['a'] : ['a', 'b']).map((key) => ({
     task: db.submit(requests.run.parse({
@@ -105,10 +106,11 @@ test('a streaming deadline interrupts one lane, bills once and wakes both wait f
   for (const method of ['mcpServer/startupStatus/updated', 'mcpServer/listChanged', 'mcp/listTools'])
     x.emit(method, { status: 'ready' })
   x.emit('item/completed', { item: { type: 'commandExecution', command: 'git status' } })
-  x.emit('thread/tokenUsage/updated', { tokenUsage: { total: { inputTokens: 70, outputTokens: 11 } } })
+  x.usage(70, 11)
   x.emit('item/started', { item: { type: 'agentMessage', phase: 'final_answer', id: 'f' } })
   for (let i = 0; i < 13349; i++)
     x.emit('item/agentMessage/delta', { itemId: 'f', delta: i < 34 ? 'ab' : 'abc' })
+  x.usage(130, 211)
   await tick()
   await new Promise((resolve) => setTimeout(() => {
     x.ctrl.abort(new DOMException('deadline', 'TimeoutError'))
@@ -117,6 +119,7 @@ test('a streaming deadline interrupts one lane, bills once and wakes both wait f
   x.end('interrupted')
   const out = await x.result
   assert.deepEqual(x.interrupts, ['s0'])
+  assert.equal(out.usageReliable, true)
   assert.equal(out.possiblyExternal, false)
   assert.ok(!out.uncertain && !out.answer)
   assert.equal(out.activity.stage, 'drafting_final')
@@ -128,7 +131,7 @@ test('a streaming deadline interrupts one lane, bills once and wakes both wait f
   assert.equal(db.finish(a, out, cfg), false)
   assert.equal(db.task(a.task).activity.finalAnswerChars, 40013)
   assert.equal(db.row('SELECT count(*) n FROM attempts WHERE task=?', a.task).n, 1)
-  assert.equal(db.row('SELECT spent FROM funds WHERE k=?', 'usd:task:' + a.task).spent, 81)
+  assert.equal(db.row('SELECT spent FROM funds WHERE k=?', 'usd:task:' + a.task).spent, 341)
   for (const wait of [db.query({ run: a.run, after: 0 }), queryBatch(db, { runs: [a.run] })]) {
     const [row] = wait.ready
     assert.equal(row.state, 'failed')
@@ -149,6 +152,45 @@ test('a streaming deadline interrupts one lane, bills once and wakes both wait f
   assert.equal(reopened.task(a.task).stopReason, 'deadline_exceeded')
   assert.deepEqual(reopened.outstanding(), [])
   reopened.db.close()
+})
+
+for (const priced of [true, false]) {
+  test((priced ? 'priced' : 'unpriced') + ' stream hits a deadline after the last usage report', async (t) => {
+    const { db, cfg, a } = fixture(t, false, priced)
+    const [x] = await lanes(t, [a])
+    x.usage(70, 11)
+    x.emit('item/completed', { item: { type: 'commandExecution', command: 'git status' } })
+    x.emit('item/started', { item: { type: 'agentMessage', phase: 'final_answer', id: 'f' } })
+    x.emit('item/agentMessage/delta', { itemId: 'f', delta: 'x'.repeat(1100) })
+    x.ctrl.abort(new DOMException('deadline', 'TimeoutError'))
+    x.end('interrupted')
+    const out = await x.result
+    assert.equal(out.usageReliable, false)
+    assert.deepEqual(out.usage, { inputTokens: 70, outputTokens: 11 })
+    assert.deepEqual(out.usageCumulative, out.usage)
+    db.finish(a, out, cfg)
+    const task = db.task(a.task)
+    assert.equal(task.stopReason, 'deadline_exceeded')
+    assert.equal(task.phase, priced ? 'reconcile' : 'failed')
+    if (priced) assert.match(task.reason, /Unconfirmed billing/)
+  })
+}
+
+test('replayed totals cannot cover new output on a failed turn', async (t) => {
+  const { a } = fixture(t)
+  for (const [method, params] of [
+    ['item/agentMessage/delta', { itemId: 'f', delta: 'draft' }],
+    ['item/reasoning/textDelta', { itemId: 'r', delta: 'thinking' }],
+    ['item/started', { item: { type: 'reasoning', id: 'r' } }],
+    ['item/completed', { item: { type: 'agentMessage', id: 'f', text: 'done' } }],
+  ]) {
+    const [x] = await lanes(t, [a])
+    x.usage(70, 11)
+    x.emit(method, params)
+    x.usage(70, 11)
+    x.end('failed', { status: 503 })
+    assert.equal((await x.result).usageReliable, false, method)
+  }
 })
 
 for (const risk of ['mcpToolCall', 'log', 'host_lost', 'snapshot', 'billing', 'missing turn']) {
@@ -578,6 +620,25 @@ test('OpenCode prompt rejections preserve prior stream loss and stay retryable w
   }
 })
 
+test('OpenCode and Agy reconcile a scoped fetch failure followed by a 503', async (t) => {
+  const { a, b, db, cfg } = fixture(t)
+  const error = { message: 'fetch failed' }
+  const run = openCodeFixture(t)
+  const mux = agyReader(t, (id, send) => send(
+    { method: 'session/update', params: { sessionId: 's', update: { sessionUpdate: 'error', error } } },
+    { id, error: { status: 503 } },
+  ))
+  for (const [job, out] of [
+    [a, await run({ events: [{ type: 'error', data: { sessionID: 's', error } }], status: 503 })],
+    [b, await mux.run({ ...b, session: 's' }, () => {})],
+  ]) {
+    assert.ok(out.uncertain && out.fault === 'overload')
+    assert.match(out.reason, /fetch failed/)
+    db.finish(job, { ...out, measuredMicroUsd: 12 }, cfg)
+    assert.equal(db.task(job.task).phase, 'reconcile')
+  }
+})
+
 test('OpenCode inspects bounded rejection bodies and preserves Retry-After', async (t) => {
   const run = openCodeFixture(t)
   const { a, b, db, cfg } = fixture(t)
@@ -903,6 +964,21 @@ test('Codex terminal disconnect signals override retryable statuses', async (t) 
     assert.equal(db.task(job.task).phase, 'reconcile')
   }
 })
+
+for (const message of [
+  'fetch failed', 'UND_ERR_BODY_TIMEOUT', 'UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_CONNECT_TIMEOUT', undefined,
+]) {
+  test('Codex 503 with ' + (message ?? 'no transport evidence'), async (t) => {
+    const { a, db, cfg } = fixture(t)
+    const [x] = await lanes(t, [a])
+    x.usage(10, 2)
+    x.end('failed', { status: 503, message })
+    const out = await x.result
+    assert.equal(!!out.uncertain, !!message)
+    db.finish(a, out, cfg)
+    assert.equal(db.task(a.task).phase, message ? 'reconcile' : 'queued')
+  })
+}
 
 test('Codex reconciles provider EOF even with a retryable terminal status', async (t) => {
   const { a, b, db, cfg } = fixture(t)
@@ -1430,6 +1506,27 @@ test('a confirmed reset restarts every counter and inconsistent totals prevent s
   assert.deepEqual((await x.result).usage, { inputTokens: 110, outputTokens: 42, totalTokens: 152 })
   assert.equal((await x.result).usageReliable, true)
   assert.equal((await y.result).usageReliable, false)
+})
+
+test('fresh input and output replace a stale optional totalTokens count', async (t) => {
+  const { a, b, db, cfg } = fixture(t)
+  const first = { total: { inputTokens: 70, outputTokens: 11, totalTokens: 81 } }
+  const total = { inputTokens: 130, outputTokens: 211 }
+  const next = { total, last: { inputTokens: 60, outputTokens: 200 } }
+  const [x] = await lanes(t, [a])
+  x.emit('thread/tokenUsage/updated', { tokenUsage: first })
+  x.emit('item/agentMessage/delta', { itemId: 'f', delta: 'ok', phase: 'final_answer' })
+  x.emit('thread/tokenUsage/updated', { tokenUsage: next })
+  x.emit('item/completed', { item: { type: 'agentMessage', id: 'f', text: 'ok' } })
+  x.end('completed')
+  const out = await x.result
+  assert.equal(out.usageReliable, true)
+  assert.deepEqual(out.usage, total)
+  assert.deepEqual(charge(a.endpoint, out), { amount: 341, method: 'metered' })
+  db.finish(a, { ...out, verified: true }, cfg)
+  assert.equal(db.task(a.task).phase, 'succeeded')
+  assert.equal(await reliable(t, b, first, next, { total: { ...total, totalTokens: 341 } }), true)
+  assert.equal(await reliable(t, b, first, next, { total: { ...total, totalTokens: 342 } }), false)
 })
 
 test('an incomplete terminal total cannot settle with stale billable fields', async (t) => {

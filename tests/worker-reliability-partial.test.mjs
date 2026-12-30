@@ -152,6 +152,17 @@ test('latest unfinished item wins, even with interleaved deltas and no sequence 
   assert.equal(r.content, 'ok    \n\n\n\n|---||---|')
 })
 
+test('a replayed start cannot revive an item first seen at completion', async () => {
+  const events = [
+    event('item/completed', { item: { type: 'agentMessage', id: 'A', phase: 'final_answer', text: 'old' } }),
+    start('B'), delta('B', 'draft in progress'), start('A'), delta('A', 'old'),
+    event('turn/completed', { turn: { id: 't', status: 'interrupted' } }),
+  ]
+  const r = await fixture(events.map(line).join(''))
+  assert.equal(r.itemId, 'B')
+  assert.equal(r.content, 'draft in progress')
+})
+
 test('draft replay prefers event IDs and skips invalid aliases when finding a stable ID', async () => {
   const r = await fixture(
     line(start('f')) +

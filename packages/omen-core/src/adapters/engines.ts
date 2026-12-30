@@ -118,15 +118,15 @@ export function classify(error: Event): Pick<Outcome, 'fault' | 'reason' | 'dela
   return { fault, reason, delay: Number.isFinite(delay) && delay > 0 ? delay : undefined }
 }
 
-const disconnect = /\b(?:ECONNRESET|ECONNABORTED|ECONNREFUSED|EPIPE|ETIMEDOUT|UND_ERR_SOCKET|ERR_STREAM_PREMATURE_CLOSE|other side closed|premature close|socket hang up|stream closed|connection (?:reset|closed|aborted|terminated|refused)|(?:response)?stream ?disconnected)\b/i
+const disconnect = /\b(?:ECONNRESET|ECONNABORTED|ECONNREFUSED|EPIPE|ETIMEDOUT|UND_ERR_SOCKET|UND_ERR_(?:BODY|HEADERS|CONNECT)_TIMEOUT|ERR_STREAM_PREMATURE_CLOSE|fetch failed|other side closed|premature close|socket hang up|stream closed|connection (?:reset|closed|aborted|terminated|refused)|(?:response)?stream ?disconnected)\b/i
 
 export function disconnectSignal(error: Event, extra?: RegExp) {
   for (const e of [error, error?.error, error?.data, error?.error?.data]) {
     if (!e) continue
     const info = e.codexErrorInfo
     const fields = typeof e === 'string' ? [e] : [
-      e.code, e.errorCode, e.type, e.name, e.status, e.reason, e.message, e.additionalDetails,
-      e.cause?.code, e.cause?.message, typeof info === 'object' ? JSON.stringify(info) : info,
+      e.code, e.errorCode, e.cause?.code, e.type, e.name, e.status, e.reason, e.message, e.additionalDetails,
+      e.cause?.message, typeof info === 'object' ? JSON.stringify(info) : info,
     ]
     const detail = fields.join(' ')
     const signal = disconnect.exec(detail) ?? extra?.exec(detail)
@@ -142,7 +142,7 @@ export function promptFailure(error: Event): Outcome {
   const failure = classify(error)
   const signal = disconnectSignal(error)
   if (!signal && failure.fault !== 'transport') return { answer: '', ...failure }
-  const reason = signal && !disconnectSignal({ message: failure.reason })
+  const reason = signal && disconnectSignal({ message: failure.reason }) !== signal
     ? signal + ' - ' + failure.reason : failure.reason
   return { answer: '', ...failure, reason, uncertain: true }
 }
@@ -300,7 +300,7 @@ async function rejectionDetail(resp: Response) {
     const signal = disconnectSignal(data) ?? disconnectSignal({ message: text })
     const detail = [data?.code, data?.message, data?.error?.code, data?.error?.message, data?.error]
       .filter((v) => typeof v === 'string' || typeof v === 'number').join(' ') || text
-    return signal && !disconnectSignal({ message: detail }) ? signal + ' - ' + detail : detail
+    return signal && disconnectSignal({ message: detail }) !== signal ? signal + ' - ' + detail : detail
   } catch {
     return text
   }
