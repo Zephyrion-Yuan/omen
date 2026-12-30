@@ -95,6 +95,7 @@ export function classify(error: Event): Pick<Outcome, 'fault' | 'reason' | 'dela
     status === 504 ||
     (status >= 520 && status <= 524) ||
     /^unexpected EOF$/i.test(reason.trim()) ||
+    match(/\bconnection (?:reset|closed|aborted|terminated|refused)\b/) ||
     match(
       /econnreset|timedout|connectionfailed|\b(?:econnrefused|etimedout|enotfound|ehostunreach|enetunreach|epipe|bad gateway|gateway timeout|socket hang up|fetch failed|local provider bridge unavailable)\b|\bhttp(?: status)? (?:500|502|504|52[0-4])\b|(?:eligibility check|checking eligibility|connect(?:ion)?|transport|network|(?:get|post) ["']?https?:\/\/|request failed|stream closed)[\s\S]*\beof\b/,
     )
@@ -212,9 +213,11 @@ export async function agy(p: ChildProcessWithoutNullStreams, j: Job, emit: Emit)
         rawResponse.replace(/\s+/g, '') === ordered.join('').replace(/\s+/g, '')
       const answer = boundaryVerified ? finalTurn : rawResponse
       const transcript = boundaryVerified ? rawResponse : undefined
+      const f = r.status === 'SUCCESS' ? undefined : classify(r.error || r)
       const out: Outcome = {
         session: r.conversation_id,
         answer,
+        ...(f?.fault === 'transport' ? { uncertain: true } : {}),
         ...(transcript ? { transcript } : {}),
         ...(deniedOps > 0 ? { deniedOps } : {}),
         usage: usageDelta(j.previousUsage || {}, r.usage || {}),
@@ -228,7 +231,7 @@ export async function agy(p: ChildProcessWithoutNullStreams, j: Job, emit: Emit)
         }
       if (j.session && out.session !== j.session)
         return { ...out, fault: 'policy', reason: 'Conversation mismatch' }
-      return r.status === 'SUCCESS' ? out : { ...out, ...classify(r.error || r) }
+      return f ? { ...out, ...f } : out
     }
   }
   throw Error('Agy ended before result')
@@ -310,9 +313,11 @@ export async function openCode(
   }
   const mux = shared ?? new OpenCodeMux(base, headers)
   const cancel = () => mux.cancel(j.attempt)
+  let transportUncertain = false
   const interruption = (): Outcome => ({
     answer: '', fault: 'task', reason: 'OpenCode session interrupted',
     stopReason: signal?.aborted ? undefined : 'engine_interrupted',
+    ...(transportUncertain ? { uncertain: true } : {}),
   })
   let fault: Outcome | undefined,
     deniedOps = 0,
@@ -344,7 +349,10 @@ export async function openCode(
           )
             deniedOps++
           if (x.type === 'session.execution.failed') {
-            if (!fault?.uncertain) fault = promptFailure(d.error || d)
+            if (!transportUncertain) {
+              fault = promptFailure(d.error || d)
+              transportUncertain = fault.fault === 'transport'
+            }
             resolve()
           }
           if (x.type === 'session.execution.interrupted') {
@@ -375,16 +383,24 @@ export async function openCode(
       throw e
     }
     await terminal
-    if (deniedOps > 0) return { answer: '', deniedOps, fault: 'policy' }
-    if (interrupted) return interruption()
-    if (shared && disconnected && !fault)
+    if (shared && disconnected && !fault && !deniedOps && !interrupted)
       return {
         answer: '',
         fault: 'host_lost',
         uncertain: Boolean(j.workspace.writer || j.repo.network),
         reason: 'Lost OpenCode stream',
       }
-    const msgs = await api(path + '/message')
+    // The idle record can confirm transport loss even after a denial or interruption.
+    const msgs = await api(path + '/message').catch((e) => {
+      if (deniedOps || interrupted || transportUncertain) return []
+      throw e
+    })
+    const failed = msgs.find((m: Event) => !prior.has(m.id) && m.type === 'idle' && m.error)
+    const idleFault = failed && promptFailure(failed.error)
+    transportUncertain ||= idleFault?.fault === 'transport'
+    const uncertainty = transportUncertain ? { uncertain: true } : {}
+    if (deniedOps > 0) return { answer: '', deniedOps, fault: 'policy', ...uncertainty }
+    if (interrupted) return interruption()
     const toolDenied = msgs.some(
       (m: Event) =>
         !prior.has(m.id) &&
@@ -392,10 +408,9 @@ export async function openCode(
         m.content?.some((p: Event) => p.type === 'tool' && rejection(p.state?.error ?? p.error)),
     )
     if (toolDenied)
-      return { answer: '', deniedOps: Math.max(deniedOps, 1), fault: 'policy', reason: 'OpenCode tool permission rejected' }
-    const failed = msgs.find((m: Event) => !prior.has(m.id) && m.type === 'idle' && m.error)
+      return { answer: '', deniedOps: 1, fault: 'policy', reason: 'OpenCode tool permission rejected', ...uncertainty }
     if (fault?.uncertain) return fault
-    if (failed) return promptFailure(failed.error)
+    if (idleFault) return idleFault
     if (fault) return fault
     const reply = msgs.find(
       (m: Event) => !prior.has(m.id) && m.type === 'assistant' && m.finish === 'stop',

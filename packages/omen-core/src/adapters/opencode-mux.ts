@@ -1,4 +1,5 @@
 import { check } from '../paths.js'
+import { needsAttribution, routingId } from '../tool-events.js'
 const MAX_EVENT_CHARS = 16e6
 type Frame = Record<string, any>
 type Handler = (x: Frame) => void
@@ -122,8 +123,10 @@ export class OpenCodeMux {
         const v = JSON.parse(line.slice(5)),
           x = v.payload ?? v,
           d = x.data ?? x.properties ?? {}
-        const sid = d.sessionID ?? d.session?.id ?? x.sessionID ?? x.durable?.aggregateID
-        this.sessions.get(sid)?.(x)
+        const sid = routingId(d.sessionID, d.session?.id, d.part?.sessionID, x.sessionID, x.durable?.aggregateID)
+        if (sid) this.sessions.get(sid)?.(x)
+        else if (needsAttribution(x.type, d))
+          for (const notify of this.sessions.values()) notify({ type: 'omen/unattributedEvent' })
       }
     }
   }

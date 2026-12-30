@@ -5,9 +5,9 @@ import { join } from 'node:path'
 import type { Job, Outcome } from '../types.js'
 import { atomicFast, check, err, prepareFailure } from '../paths.js'
 import { agyPolicy } from '../policy.js'
-import { toolEvent } from '../tool-events.js'
+import { needsAttribution, toolEvent } from '../tool-events.js'
 import { VERSION } from '../version.js'
-import { classify, promptFailure, rejection } from './engines.js'
+import { classify, rejection } from './engines.js'
 
 export const AGY_UPGRADE =
   'Agy requires ACP v1 with session management. Run "agy update" and restart Omen.'
@@ -205,15 +205,18 @@ export class AgyMux {
       }
       return
     }
-    if (
-      !lane ||
-      x.method !== 'session/update' ||
-      !lane.promptId ||
-      !this.pending.has(lane.promptId)
-    )
+    if (x.method !== 'session/update') return
+    const u = x.params?.update
+    if (!u) return
+    const toolCall = u.sessionUpdate === 'tool_call' || u.sessionUpdate === 'tool_call_update'
+    if (typeof sid !== 'string' || !sid.trim()) {
+      if (toolCall || needsAttribution(String(u.sessionUpdate ?? ''), u)) {
+        for (const active of this.sessions.values())
+          if (active.promptId) active.emit({ type: 'omen/unattributedEvent' })
+      }
       return
-    const u = x.params.update
-    if (!u || lane.oversized) return
+    }
+    if (!lane?.promptId || !this.pending.has(lane.promptId) || lane.oversized) return
     if (u.sessionUpdate === 'agent_message_chunk' && u.content?.type === 'text') {
       check(typeof u.content.text === 'string', 'Invalid Agy response chunk')
       if (lane.transcript.length + u.content.text.length > MAX_RECORD) {
@@ -234,16 +237,15 @@ export class AgyMux {
       }
       lane.answer += u.content.text
       lane.emit({ type: 'agy.text.delta', sessionID: sid, data: { delta: u.content.text } })
-    } else if (u.sessionUpdate === 'tool_call' || u.sessionUpdate === 'tool_call_update') {
+    } else if (toolCall) {
       lane.segmentBreak = true
       const id = u.toolCallId
       const prior = typeof id === 'string' ? lane.tools.get(id) : undefined
-      const rawName = u._meta?.antigravity?.toolName ?? u.title
-      const kind = u.kind ?? prior?.kind
-      let identity: ToolIdentity = { tool: rawName ?? prior?.tool, kind }
       // A later local label cannot clear evidence of an external or unknown call.
-      if (prior && toolEvent('agy.tool.update', prior)?.external && !toolEvent('agy.tool.update', identity)?.external)
-        identity = prior
+      const identity = prior && toolEvent('agy.tool.update', prior)?.external ? prior : {
+        tool: u._meta?.antigravity?.toolName ?? u.name ?? u.title ?? prior?.tool,
+        kind: u.kind === undefined ? prior?.kind : u.kind,
+      }
       if (typeof id === 'string' && id) lane.tools.set(id, identity)
       const error = u.rawOutput?.error ?? u.error
       if (
@@ -437,21 +439,19 @@ export class AgyMux {
           return { ...prepareFailure(e), fault: 'auth' }
         return prepareFailure(e)
       }
+      const rpcFault = e instanceof RpcError ? classify(e.detail) : undefined
+      const transportUncertain = rpcFault?.fault === 'transport'
+      const out = { answer: '', ...(transportUncertain ? { uncertain: true } : {}) }
       if (lane.denied)
-        return {
-          answer: '',
-          fault: 'policy',
-          deniedOps: lane.denied,
-          reason: 'Agy permission denied',
-        }
+        return { ...out, fault: 'policy', deniedOps: lane.denied, reason: 'Agy permission denied' }
       if (lane.oversized)
         return {
-          answer: '',
+          ...out,
           fault: 'task',
           reason: lane.oversizeError ?? 'Oversized Agy answer',
           ...(lane.sessionId ? { session: lane.sessionId } : {}),
         }
-      if (e instanceof RpcError) return promptFailure(e.detail)
+      if (rpcFault) return { ...out, ...rpcFault }
       return { answer: '', fault: 'host_lost', reason: err(e), uncertain: !!j.repo.network }
     } finally {
       const sid = lane.sessionId

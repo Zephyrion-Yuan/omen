@@ -5,7 +5,7 @@ import { prepareFailure, check } from '../paths.js'
 import { VERSION } from '../version.js'
 import { buildReaderProfile, readerSandboxMatches } from '../policy.js'
 import { quotaFor, units } from '../accounting.js'
-import { needsAttribution, toolEvent } from '../tool-events.js'
+import { needsAttribution, routingId, toolEvent } from '../tool-events.js'
 import { classify, serverRequest } from './engines.js'
 type Frame = Record<string, any>
 type Counts = Record<string, number>
@@ -26,7 +26,7 @@ function completeUsage({ inputTokens, cachedInputTokens, outputTokens, totalToke
 class AttemptUsage {
   constructor(private readonly job: Job) {
     const persisted = this.previous
-    if (persisted) this.baselineTotals.add(JSON.stringify(persisted))
+    if (persisted) this.baselines.push(persisted)
   }
   private cumulative: Counts = {}
   private estimated?: Counts
@@ -44,7 +44,7 @@ class AttemptUsage {
   private minRequired: Counts = {}
   private cacheExpected = false
   private baselineKeys = new Set<string>()
-  private baselineTotals = new Set<string>()
+  private baselines: Counts[] = []
   private seenEventIds = new Set<string | number>()
   private seen = new Set<string>()
   private retiredSeen = new Set<string>()
@@ -69,8 +69,23 @@ class AttemptUsage {
     if (this.duplicate(eventId)) return
     const total = counts(snapshot?.total), last = counts(snapshot?.last)
     this.baselineKeys.add(JSON.stringify({ total, last }))
-    if (total) this.baselineTotals.add(JSON.stringify(total))
-    this.watermark = { ...this.previous, ...total }
+    const prev = this.previous
+    this.watermark = prev
+    if (!total) return
+    this.baselines.push(total)
+    if (prev && Object.keys(total).some((k) => total[k] < prev[k])) {
+      this.broken = true
+      return
+    }
+    this.watermark = { ...prev, ...total }
+  }
+  private matchesHistoricalBaseline(total: Counts) {
+    const keys = Object.keys(total)
+    return this.baselines.some((baseline) => {
+      const shared = keys.filter((k) => baseline[k] !== undefined)
+      const hasTotals = shared.includes('inputTokens') && shared.includes('outputTokens')
+      return (shared.length === keys.length || hasTotals) && shared.every((k) => total[k] === baseline[k])
+    })
   }
   update(snapshot: Frame, eventId?: string | number) {
     if (this.duplicate(eventId)) return
@@ -86,7 +101,7 @@ class AttemptUsage {
     const key = JSON.stringify({ total, last })
     const identified = eventId !== undefined
     // Resume history can mimic a reset, and a retired snapshot can mimic new growth.
-    if (!identified && (this.retiredSeen.has(key) || (reset && this.baselineTotals.has(JSON.stringify(total))))) {
+    if (!identified && (this.retiredSeen.has(key) || (total && this.matchesHistoricalBaseline(total)))) {
       this.unconfirmedReset = true
       return
     }
@@ -148,13 +163,6 @@ function turnFailure(error: Frame): Partial<Outcome> {
   if (!signal && failure.fault !== 'transport') return failure
   const reason = signal && !disconnect.test(failure.reason ?? '') ? signal[0] + ' - ' + failure.reason : failure.reason
   return { ...failure, fault: 'transport', reason, uncertain: true }
-}
-
-// Distinguish an absent scope from a malformed or contradictory one.
-function routingId(...candidates: unknown[]) {
-  const id = candidates.find((v) => v !== undefined)
-  if (id === undefined) return
-  return typeof id === 'string' && id.trim() && candidates.every((v) => v === undefined || v === id) ? id : null
 }
 
 type Call = {

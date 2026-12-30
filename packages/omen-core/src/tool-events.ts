@@ -2,6 +2,7 @@ const discovery = /\/(?:startupStatus\/[^/]+|status\/updated|list[^/]*)$/i
 const invocation = /tool|call|(?:^|[./])action|command|shell|fileChange|webSearch|webFetch|read_url/i
 const remote = /remote|mcp|browser|web|external|plugin|read_url/i
 const local = /^(?:commandExecution|localShell|fileChange|shell|bash|read|write|edit|patch|grep|glob|search|find|list|view|apply_patch|read_file|write_file|edit_file|list_dir|run_command)$/i
+const localAcpKinds = new Set(['read', 'edit', 'delete', 'move', 'search', 'execute', 'think'])
 const envelope = /^(?:item|tool|session|message|part|step_update|outputDelta|terminalInteraction)$/i
 const lifecycle = /^(?:started|completed|called|updated|done|failed|error|active|pending|in_progress|denied|cancelled|update)$/i
 
@@ -22,12 +23,13 @@ export function toolEvent(method: string, data: Record<string, any>) {
     [...descriptors, data].some((v) => v?.remote === true || !!v?.plugin)
   // ACP kinds can contradict a local name, but cannot identify a tool on their own.
   const acp = method.startsWith('agy.tool.') && lifecycle.test(method.slice('agy.tool.'.length))
-  const methods = acp ? [data.kind].filter((v) => v !== undefined)
+  const methods = acp ? []
     : method.split(/[./]/).filter((part) => part && !envelope.test(part) && !lifecycle.test(part))
   if (!invoked && !isRemote && !methods.some((part) => local.test(part)) && !invocation.test(method) &&
       !(data.item && names.length)) return
   const identities = [...types.filter((type) => type !== 'tool'), ...methods, ...names]
-  const confined = (!acp || names.length > 0) && identities.length > 0 &&
+  const acpLocal = names.length > 0 && (data.kind === undefined || localAcpKinds.has(data.kind))
+  const confined = (!acp || acpLocal) && identities.length > 0 &&
     identities.every((v) => typeof v === 'string' && local.test(v))
   const id = item.id ?? item.callID ?? item.tool?.id ?? data.callID ?? data.toolCallID ?? data.toolCallId
   return { kind, id, external: isRemote || !confined }
@@ -35,6 +37,13 @@ export function toolEvent(method: string, data: Record<string, any>) {
 
 export function needsAttribution(method: string, data: Record<string, any>) {
   return typeof method !== 'string' || !method || (/^item\//i.test(method) && !discovery.test(method)) ||
-    method === 'error' || method === 'thread/tokenUsage/updated' ||
+    method === 'error' || method.startsWith('session.execution.') || method === 'thread/tokenUsage/updated' ||
     !!toolEvent(method, data) || (method === 'turn/completed' && !!data.turn?.items?.length)
+}
+
+// Distinguish an absent scope from a malformed or contradictory one.
+export function routingId(...candidates: unknown[]) {
+  const id = candidates.find((v) => v !== undefined)
+  if (id === undefined) return
+  return typeof id === 'string' && id.trim() && candidates.every((v) => v === undefined || v === id) ? id : null
 }

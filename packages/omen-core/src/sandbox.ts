@@ -2157,7 +2157,7 @@ export function isModelTextEvent(event: any): boolean {
 
 export function journal(j: Job, log?: ReturnType<typeof openAppendLogStreamNonBlocking>) {
   let seq = 0, completed = false
-  type Evidence = { seq: number; operation: string; kind: string; id?: string | number }
+  type Evidence = string | { seq: number; operation: string; kind: string; id?: string | number }
   function mark(evidence: Evidence) {
     record.firstExternalEvidence ??= evidence
     record.possiblyExternal = true
@@ -2165,7 +2165,10 @@ export function journal(j: Job, log?: ReturnType<typeof openAppendLogStreamNonBl
   function record(event: any) {
     const d = event?.data ?? event?.properties ?? event?.params ?? event?.step_update ?? event
     const operation = event?.method ?? event?.type ?? event?.step_update?.state ?? event?.event
-    if (operation === 'omen/unattributedEvent') return record.fail('Unattributed Codex event')
+    if (operation === 'omen/unattributedEvent') {
+      record.logFailed = true
+      return mark('Unattributed event')
+    }
     if ((!event?.step_update && (typeof operation !== 'string' || !operation)) ||
         (/^item\/(started|completed)$/.test(operation) && (!d.item?.type || typeof d.item.type !== 'string')))
       return record.fail('Missing or corrupt event')
@@ -2228,10 +2231,11 @@ export function journal(j: Job, log?: ReturnType<typeof openAppendLogStreamNonBl
     if (lost || missing)
       mark({ seq: seq + 1, operation: lost ? 'host_lost' : 'Missing turn completion', kind: 'channel' })
     const possiblyExternal = record.possiblyExternal || !!out.possiblyExternal
+    const evidence = record.firstExternalEvidence
     return {
       ...out,
       possiblyExternal,
-      externalEvidence: JSON.stringify(record.firstExternalEvidence) ?? out.externalEvidence,
+      externalEvidence: typeof evidence === 'string' ? evidence : JSON.stringify(evidence) ?? out.externalEvidence,
       logFailed: record.logFailed || !!out.logFailed,
       ...(lost ? { stopReason: out.stopReason ?? 'host_lost' } : {}),
       ...(j.endpoint.engine === 'codex' ? { turnCompleted: !missing } : {}),

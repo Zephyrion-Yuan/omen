@@ -10,6 +10,10 @@ const root = mkdtempSync(join(tmpdir(), 'omen-p0-'))
 process.env.XDG_STATE_HOME = root
 after(() => rmSync(root, { recursive: true, force: true }))
 const { CodexMux } = await import('../dist/adapters/codex-mux.js')
+const { AgyMux } = await import('../dist/adapters/agy-mux.js')
+const { GeminiMux } = await import('../dist/adapters/gemini-mux.js')
+const { OpenCodeMux } = await import('../dist/adapters/opencode-mux.js')
+const { agy, classify, openCode } = await import('../dist/adapters/engines.js')
 const { Store } = await import('../dist/storage/store.js')
 const { initial, Router } = await import('../dist/registry.js')
 const { endpoint, requests } = await import('../dist/types.js')
@@ -22,7 +26,7 @@ const { readPartial } = await import('../dist/partial.js')
 const { toolEvent } = await import('../dist/tool-events.js')
 const { charge } = await import('../dist/accounting.js')
 
-function fixture(t, writer = false) {
+function setup(t) {
   const file = join(root, t.name + '.db')
   const db = new Store(file), cfg = initial()
   t.after(() => { if (db.db.isOpen) db.db.close() })
@@ -33,6 +37,11 @@ function fixture(t, writer = false) {
     tier: 3, caps: ['read', 'code'], pool: 'sol',
     pricing: { reserve: 500, input: 1000000, output: 1000000, version: 'v1' },
   })
+  return { db, cfg, file }
+}
+
+function fixture(t, writer = false) {
+  const { db, cfg, file } = setup(t)
   const router = new Router(cfg)
   const batch = (writer ? ['a'] : ['a', 'b']).map((key) => ({
     task: db.submit(requests.run.parse({
@@ -242,6 +251,174 @@ test('Agy ACP lifecycle envelopes preserve local tools and explicit external ide
     { remote: true }, { plugin: 'p' }, { kind: 'remote' }, { kind: 'unknown' }])
     assert.equal(toolEvent('agy.tool.completed', { ...data, ...meta }).external, true)
   assert.equal(toolEvent('agy.tool.unknown', data).external, true)
+  const external = (kind, tool) => toolEvent('agy.tool.update', { kind, tool }).external
+  for (const kind of ['read', 'edit', 'delete', 'move', 'search', 'execute', 'think']) {
+    assert.equal(external(kind, 'run_command'), false)
+    assert.equal(external(kind), true)
+  }
+  for (const kind of ['fetch', 'other', 'shell']) assert.equal(external(kind, 'run_command'), true)
+  assert.equal(external('search', 'search_web'), true)
+})
+
+const resetError = { message: 'connection reset by peer' }
+const marker = { type: 'omen/unattributedEvent' }
+
+test('Agy writer transport failures preserve usage and survive a policy denial', async () => {
+  for (const diagnostic of ['reset by peer', 'closed', 'aborted', 'terminated', 'refused'])
+    assert.equal(classify({ message: 'Connection ' + diagnostic }).fault, 'transport')
+  for (const denied of [false, true]) {
+    const stdout = new PassThrough(), stdin = new PassThrough()
+    const result = { status: 'ERROR', error: resetError, conversation_id: 's', response: 'draft',
+      usage: { input: 7 }, denied_actions: denied ? ['write'] : [] }
+    stdout.end(JSON.stringify({ event: 'result', result }) + '\n')
+    const out = await agy({ stdin, stdout }, { goal: 'write', previousUsage: { input: 3 } }, () => {})
+    assert.equal(out.fault, denied ? 'policy' : 'transport')
+    assert.ok(out.uncertain)
+    assert.deepEqual([out.session, out.answer, out.usage, out.usageCumulative], ['s', 'draft', { input: 4 }, result.usage])
+  }
+})
+
+function rpcChild(t, respond) {
+  const stdin = new PassThrough(), stdout = new PassThrough()
+  t.after(() => stdout.end())
+  const send = (frame) => stdout.write(JSON.stringify({ jsonrpc: '2.0', ...frame }) + '\n')
+  stdin.on('data', (line) => {
+    const req = JSON.parse(line)
+    if (req.id !== undefined) respond(req, send)
+  })
+  return { stdin, stdout }
+}
+
+test('Agy routes explicit tool identities and preserves transport loss across denial and overflow', async (t) => {
+  const prompts = [], events = { a: [], b: [] }
+  const mux = new AgyMux(rpcChild(t, ({ id, method, params }, send) => {
+    if (method === 'initialize') return send({ id, result: { protocolVersion: 1,
+      agentCapabilities: { sessionCapabilities: { close: {}, resume: {} } } } })
+    if (method === 'session/resume') return send({ id, result: {
+      sessionId: params.sessionId, models: { availableModels: [{ modelId: 'm' }] },
+    } })
+    if (method !== 'session/prompt') return send({ id, result: {} })
+    prompts.push(id)
+    if (prompts.length < 2) return
+    const update = (sessionId, sessionUpdate, fields) =>
+      send({ method: 'session/update', params: { sessionId, update: { sessionUpdate, ...fields } } })
+    update('a', 'tool_call', { toolCallId: '1', name: 'search_web', title: 'Search', kind: 'search' })
+    update('a', 'tool_call', { toolCallId: '2', name: 'read_file', kind: 'read' })
+    update('a', 'tool_call_update', { toolCallId: '2', name: 'read_url_content', title: 'Read' })
+    update('a', 'tool_call_update', { toolCallId: '2', name: 'read_file', status: 'denied' })
+    update('foreign', 'tool_call', { name: 'private' })
+    update(undefined, 'tool_call', { name: 'private' })
+    update(42, 'tool_call_update', { name: 'private' })
+    update('', 'error', { message: 'private' })
+    mux.sessions.get('b').oversized = true // Exercise the failure path without a large frame.
+    for (const id of prompts) send({ id, error: resetError })
+  }))
+  const run = (session) => mux.run({ session, attempt: session, workspace: {}, endpoint: { model: 'm' } },
+    (event) => events[session].push(event))
+  const [a, b] = await Promise.all([run('a'), run('b')])
+  assert.deepEqual(events.a.slice(1, 5).map((x) => x.data.tool),
+    ['search_web', 'read_file', 'read_url_content', 'read_url_content'])
+  assert.deepEqual(events.a.slice(5), [marker, marker, marker])
+  assert.deepEqual(events.b.slice(1), [marker, marker, marker])
+  assert.deepEqual([a.fault, a.uncertain, b.fault, b.uncertain], ['policy', true, 'task', true])
+})
+
+test('OpenCode routes nested parts and flags conflicting or missing sessions without leaking content', async () => {
+  const mux = new OpenCodeMux('', {}), a = [], b = []
+  mux.sessions.set('a', (x) => a.push(x))
+  mux.sessions.set('b', (x) => b.push(x))
+  const part = { type: 'tool', tool: 'private', sessionID: 'a' }
+  const routed = { type: 'message.part.updated', properties: { part } }
+  const frames = [routed, { type: 'session.tool.called', sessionID: 'foreign' },
+    { type: 'session.tool.called', data: { tool: 'private' } },
+    { ...routed, sessionID: 'b' }, { ...routed, durable: { aggregateID: null } },
+    { type: 'session.execution.failed', data: { sessionID: '' } }, { type: 'error' }]
+  const body = new Response(frames.map((x) => 'data: ' + JSON.stringify(x) + '\n').join('')).body
+  await assert.rejects(mux.read(body), /SSE closed/)
+  assert.deepEqual(a, [routed, ...Array(5).fill(marker)])
+  assert.deepEqual(b, Array(5).fill(marker))
+  for (const event of [marker, { method: marker.type }]) {
+    const record = journal({ endpoint: { engine: 'opencode' }, repo: { network: true } })
+    record(event)
+    const out = record.outcome({ answer: '', fault: 'task' })
+    assert.ok(out.possiblyExternal && out.uncertain)
+    assert.equal(out.externalEvidence, 'Unattributed event')
+  }
+})
+
+test('OpenCode keeps stream and idle transport failures through policy and interruption', async (t) => {
+  const job = { endpoint: { model: 'm', provider: 'p' }, workspace: {} }
+  const denied = { type: 'permission_denied' }
+  const failed = { type: 'session.execution.failed', data: { error: resetError } }
+  const idle = { id: 'i', type: 'idle', error: resetError }
+  const tool = { id: 't', type: 'assistant', content: [{ type: 'tool', error: denied }] }
+  const interrupted = { type: 'session.execution.interrupted' }
+  let session, notify, events, messages, submitted
+  const mux = { subscribe(_attempt, _sid, handler) { notify = handler }, release() {}, cancel() {} }
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    if (url.endsWith('/session')) session = { id: 's', ...JSON.parse(options.body) }
+    if (url.endsWith('/message')) return Response.json(submitted ? messages : [])
+    if (url.endsWith('/prompt')) {
+      submitted = true
+      for (const event of events) notify(event)
+    }
+    return Response.json(session)
+  })
+  const succeeded = { type: 'session.execution.succeeded' }
+  for (const source of ['stream', 'idle']) {
+    for (const terminal of [{ type: 'permission.rejected' }, interrupted, succeeded]) {
+      submitted = false
+      events = source === 'stream' ? [failed, terminal] : [terminal]
+      messages = source === 'stream' ? [] : [idle]
+      if (terminal === succeeded) messages.push(tool)
+      const out = await openCode(job, () => {}, '', '', '/work', mux)
+      assert.ok(out.uncertain)
+      assert.equal(out.fault, terminal === interrupted ? 'task' : 'policy')
+      if (terminal === interrupted) assert.equal(out.stopReason, 'engine_interrupted')
+    }
+  }
+})
+
+test('only confirmed Gemini provider stops signal engine interruption and host abort wins', async (t) => {
+  const job = { endpoint: { engine: 'gemini', model: 'm' }, workspace: {}, repo: { network: true } }
+  const pair = { sessionId: 's', runId: 'r' }
+  let item
+  const mux = new GeminiMux(rpcChild(t, ({ id, params }, send) => {
+    const payload = params.name === 'gemini_wait' ? { items: [item] } : pair
+    send({ id, result: { content: [{ type: 'text', text: JSON.stringify(payload) }] } })
+  }), root, root)
+  for (const status of ['timeout', 'cancelled']) {
+    for (const cloudStopped of [true, false]) {
+      item = { ...pair, status, cloudStopped }
+      const out = await mux.run({ ...job, attempt: status + cloudStopped }, () => {})
+      assert.equal(out.stopReason, cloudStopped ? 'engine_interrupted' : undefined)
+      assert.equal(out.uncertain, !cloudStopped)
+      assert.equal(applyHostAbort(job, out, AbortSignal.abort()).stopReason, 'user_cancelled')
+    }
+  }
+})
+
+test('an interrupted plan writer keeps its checkpoint and blocks coordinator revision', (t) => {
+  const { db, cfg } = setup(t)
+  cfg.sources.x.caps.push('plan')
+  const router = new Router(cfg)
+  const { task, run } = db.submit(requests.run.parse({
+    key: 'plan', repo: 'r', goal: 'write', access: 'rw', model: 'x', workflow: 'plan',
+  }), router)
+  const reader = { path: root, identity: 'a', writer: false, kind: 'reader' }
+  const admit = (task, work = reader) => db.admit([{ task, work }], router)[0]
+  const nodes = [{ id: 'w', goal: 'write', role: 'core_coder', access: 'rw' }]
+  db.finish(admit(task), { answer: JSON.stringify({ nodes }), verified: true, measuredMicroUsd: 1 }, cfg)
+  const node = (id) => db.all(run).find((t) => t.node.id === id)
+  const writer = admit(node('w').id, { path: root, identity: 'a', writer: true, branch: 'b', common: 'c' })
+  const checkpoint = 'a'.repeat(64)
+  db.finish(writer, { answer: '', stopReason: 'engine_interrupted', fault: 'task',
+    checkpoint, turnCompleted: true, measuredMicroUsd: 1 }, cfg)
+  assert.equal(node('w').phase, 'failed')
+  assert.equal(node('w').reason, 'engine_interrupted')
+  assert.equal(node('w').expected, checkpoint)
+  assert.equal(admit(node('coordinator_review').id), undefined)
+  assert.equal(node('coordinator_review').phase, 'blocked')
 })
 
 test('a failed turn cannot replay dynamic calls or calls reported only in turn items', async (t) => {
@@ -543,7 +720,7 @@ test('pre-binding usage distinguishes lost turn updates from replayed resume his
 test('only a distinct event ID can confirm a reset back to the resume baseline', async (t) => {
   const { a, b } = fixture(t)
   const total = { inputTokens: 100, outputTokens: 20 }
-  const baseline = { tokenUsage: { total, last: total } }
+  const baseline = { eventId: 'history', tokenUsage: { total, last: total } }
   const [x, y] = await lanes(t, [{ ...a, session: 'x' }, { ...b, session: 'y' }], { x: baseline, y: baseline })
   for (const lane of [x, y]) {
     lane.emit('thread/tokenUsage/updated', baseline)
@@ -555,6 +732,47 @@ test('only a distinct event ID can confirm a reset back to the resume baseline',
   assert.deepEqual((await x.result).usage, { inputTokens: 10, outputTokens: 2 })
   assert.equal((await y.result).usageReliable, true)
   assert.deepEqual((await y.result).usage, { inputTokens: 110, outputTokens: 22 })
+})
+
+test('stale pre-binding usage cannot lower a persisted watermark or replay as a reset', async (t) => {
+  const { a, b } = fixture(t)
+  const previousUsage = { inputTokens: 100, outputTokens: 20 }
+  const total = { inputTokens: 80, outputTokens: 16 }
+  const [x, y] = await lanes(t, [{ ...a, session: 'x', previousUsage }, { ...b, session: 'y', previousUsage }], {
+    x: { tokenUsage: { total } }, y: { tokenUsage: { total: { ...total, outputTokens: 21 } } },
+  })
+  for (const lane of [x, y]) {
+    lane.usage(110, 22)
+    if (lane === x) lane.emit('thread/tokenUsage/updated', { tokenUsage: { total, last: total } })
+    lane.end('completed')
+    const out = await lane.result
+    assert.equal(out.usageReliable, false)
+    assert.deepEqual(out.usage, { inputTokens: 10, outputTokens: 2 })
+    assert.deepEqual(out.usageCumulative, { inputTokens: 110, outputTokens: 22 })
+  }
+})
+
+test('ID-less history stays ambiguous before growth and across resets with optional counters', async (t) => {
+  const { a, b } = fixture(t)
+  const total = { inputTokens: 100, outputTokens: 20 }
+  const previousUsage = { ...total, reasoningOutputTokens: 7 }
+  const reset = { inputTokens: 5, outputTokens: 1 }
+  const last = { inputTokens: 10, outputTokens: 2 }
+  assert.equal(await reliable(t, { ...a, session: 'z', previousUsage }, { total },
+    { total: { inputTokens: 110, outputTokens: 22 } }), false)
+  const [x, y] = await lanes(t, [{ ...a, session: 'x', previousUsage }, { ...b, session: 'y' }], {
+    y: { tokenUsage: { total } },
+  })
+  for (const lane of [x, y]) {
+    lane.usage(110, 22)
+    lane.emit('thread/tokenUsage/updated', { tokenUsage: { total: reset, last: reset } })
+    lane.emit('thread/tokenUsage/updated', { tokenUsage: { total, last } })
+    lane.end('completed')
+    const out = await lane.result
+    assert.equal(out.usageReliable, false)
+    assert.deepEqual(out.usage, { inputTokens: 15, outputTokens: 3 })
+    assert.deepEqual(out.usageCumulative, reset)
+  }
 })
 
 test('an ID-less reset to persisted resume usage cannot add history to the attempt', async (t) => {

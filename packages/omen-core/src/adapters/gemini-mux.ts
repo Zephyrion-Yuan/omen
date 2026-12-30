@@ -1160,6 +1160,7 @@ export class GeminiMux {
                 answer: '',
                 fault: 'task',
                 uncertain: !stopped,
+                ...(stopped && !c.cancelled ? { stopReason: 'engine_interrupted' } : {}),
                 reason: 'Gemini turn cancelled',
                 ...(itemWebUrl ? { webUrl: itemWebUrl } : {}),
                 ...(bestSession(c) ? { session: bestSession(c) } : {}),
@@ -1174,6 +1175,7 @@ export class GeminiMux {
                 answer: '',
                 fault: confirmedTimeout ? 'task' : 'transport',
                 uncertain: !confirmedTimeout,
+                ...(confirmedTimeout && !c.cancelled ? { stopReason: 'engine_interrupted' } : {}),
                 reason:
                   item.error ||
                   (item.status === 'stale' ? 'Gemini turn became stale' : 'Gemini turn timed out'),

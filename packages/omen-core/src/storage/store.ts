@@ -7511,7 +7511,7 @@ export class Store {
             this.persist(t, 'blocked', 'Verify provider charge before retry')
             return true
           }
-          if (timedOut) {
+          if (timedOut || result.stopReason === 'engine_interrupted') {
             this.persist(t, 'failed', result.stopReason)
             return true
           }
