@@ -1,5 +1,6 @@
 import type { ChildProcessWithoutNullStreams } from 'node:child_process'
 import { createInterface } from 'node:readline'
+import { isDeepStrictEqual } from 'node:util'
 import type { Job, Outcome } from '../types.js'
 import { prepareFailure, check } from '../paths.js'
 import { VERSION } from '../version.js'
@@ -68,6 +69,7 @@ class AttemptUsage {
   private unconfirmedReset = false
   private segmentUnresolved = false
   private minRequired: Counts = {}
+  private lastAccepted?: { total: Counts; last: Counts }
   private cacheExpected = false
   private baselineKeys = new Set<string>()
   private baselines: Counts[] = []
@@ -168,9 +170,15 @@ class AttemptUsage {
     this.latestHasTotal = hasReportedTotal
     if (total) this.segmentTotals.push(total)
     this.cacheExpected ||= prev?.cachedInputTokens !== undefined || (last?.cachedInputTokens ?? 0) > 0
-    // Each generation raises the floor even when its cumulative counter is absent.
+    // A correction filling in an omitted counter must satisfy the original floor only once.
+    const prior = this.lastAccepted
+    const correction = !reset && prior && total && last &&
+      total.inputTokens !== undefined && total.inputTokens === prior.total.inputTokens &&
+      total.outputTokens !== undefined && total.outputTokens === prior.total.outputTokens &&
+      Object.keys(total).some((k) => prior.total[k] === undefined) && isDeepStrictEqual(last, prior.last)
+    this.lastAccepted = total && last ? { total, last } : undefined
     for (const [k, n] of Object.entries(last ?? {})) {
-      if (n <= 0) continue
+      if (correction || n <= 0) continue
       const floor = Math.max(this.minRequired[k] ?? 0, reset ? 0 : prev?.[k] ?? 0)
       if (total?.[k] === undefined || total[k] < floor + n) this.minRequired[k] = floor + n
     }
@@ -263,17 +271,18 @@ function usageEventId(x: Frame, a: Frame) {
 function isNonFinalPhase(phase: unknown) {
   return typeof phase === 'string' && phase !== 'final_answer'
 }
+function clearAnswer(c: Call) {
+  c.answer = ''
+  c.activity.finalMessageCompletedAt = undefined
+  c.activity.finalAnswerChars = 0
+}
 function recordPhase(c: Call, id: unknown, phase: unknown) {
   if (typeof id !== 'string' || !id || typeof phase !== 'string') return
   c.messagePhase ??= new Map()
   if (isNonFinalPhase(c.messagePhase.get(id))) return
   c.messagePhase.set(id, phase)
   // A later phase can disqualify a previously unphased completion.
-  if (isNonFinalPhase(phase) && id === c.activeFinalItemId) {
-    c.answer = ''
-    c.activity.finalMessageCompletedAt = undefined
-    c.activity.finalAnswerChars = 0
-  }
+  if (isNonFinalPhase(phase) && id === c.activeFinalItemId) clearAnswer(c)
 }
 function isAnswer(item: Frame, c: Call, envelopePhase: unknown) {
   return item?.type === 'agentMessage' && typeof item.text === 'string' &&
@@ -291,9 +300,7 @@ function startFinal(c: Call, id?: string) {
   if (order === c.activeFinalOrder) return true
   c.activeFinalOrder = order
   c.activeFinalItemId = id
-  c.answer = ''
-  c.activity.finalAnswerChars = 0
-  c.activity.finalMessageCompletedAt = undefined
+  clearAnswer(c)
   c.activity.stage = 'drafting_final'
   return true
 }
@@ -634,9 +641,13 @@ export class CodexMux {
     }
     if (x.method === 'turn/completed' && c.turn && c.turn === a.turn?.id) {
       c.turnCompleted = ['completed', 'interrupted', 'failed'].includes(a.turn.status)
+      if (isNonFinalPhase(a.phase)) {
+        recordPhase(c, c.activeFinalItemId, a.phase)
+        clearAnswer(c)
+      }
       if (Array.isArray(a.turn.items)) {
         for (const item of a.turn.items) {
-          recordPhase(c, item?.id, item?.phase)
+          recordPhase(c, item?.id, item?.phase ?? a.phase)
           if (genType(item?.type) && !seenGeneration(c, item.id)) markGeneration(c, false)
         }
         const final = a.turn.status === 'completed' && a.turn.items.findLast((item: Frame) => isAnswer(item, c, a.phase))

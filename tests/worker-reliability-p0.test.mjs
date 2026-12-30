@@ -13,7 +13,8 @@ const { CodexMux } = await import('../dist/adapters/codex-mux.js')
 const { AgyMux } = await import('../dist/adapters/agy-mux.js')
 const { GeminiMux } = await import('../dist/adapters/gemini-mux.js')
 const { OpenCodeMux } = await import('../dist/adapters/opencode-mux.js')
-const { agy, classify, openCode } = await import('../dist/adapters/engines.js')
+const { agy, classify, disconnectSignal, openCode } = await import('../dist/adapters/engines.js')
+const { verifyResult } = await import('../dist/supervisor.js')
 const { Store } = await import('../dist/storage/store.js')
 const { initial, Router } = await import('../dist/registry.js')
 const { endpoint, requests } = await import('../dist/types.js')
@@ -241,6 +242,33 @@ test('Codex cache corrections cover earlier output only until the next delta', a
     assert.equal(db.task(job.task).phase, lane === x ? 'failed' : 'reconcile')
   }
   assert.equal(db.row('SELECT spent FROM funds WHERE k=?', 'usd:task:' + a.task).spent, 180)
+})
+
+test('Codex meters repeated last counters once on a cache correction at the deadline', async (t) => {
+  const { a, b, db, cfg } = fixture(t)
+  const [lane] = await lanes(t, [a])
+  const before = { total: { inputTokens: 100, outputTokens: 20, cachedInputTokens: 30 } }
+  const total = { inputTokens: 150, outputTokens: 30 }
+  const last = { inputTokens: 50, outputTokens: 10, cachedInputTokens: 15 }
+  const corrected = { ...total, cachedInputTokens: 45 }
+  lane.emit('thread/tokenUsage/updated', { tokenUsage: before })
+  lane.emit('item/agentMessage/delta', { itemId: 'f', phase: 'final_answer', delta: 'draft' })
+  lane.emit('thread/tokenUsage/updated', { tokenUsage: { total, last } })
+  lane.emit('thread/tokenUsage/updated', { tokenUsage: { total: corrected, last } })
+  lane.ctrl.abort(new DOMException('deadline', 'TimeoutError'))
+  lane.end('interrupted')
+  const out = await lane.result
+  assert.equal(out.usageReliable, true)
+  assert.deepEqual(out.usage, corrected)
+  assert.deepEqual(out.usageCumulative, corrected)
+  assert.deepEqual(charge(a.endpoint, out), { amount: 180, method: 'metered' })
+  db.finish(a, out, cfg)
+  assert.equal(db.task(a.task).phase, 'failed')
+  assert.equal(db.task(a.task).stopReason, 'deadline_exceeded')
+  for (const invalid of [
+    { total: { ...total, cachedInputTokens: 44 }, last },
+    { total: corrected, last: { ...last, outputTokens: 1 } },
+  ]) assert.equal(await reliable(t, b, before, { total, last }, invalid), false)
 })
 
 test('unseen generation in failed or interrupted Codex turns requires reconciliation', async (t) => {
@@ -776,6 +804,13 @@ test('OpenCode inspects bounded rejection bodies and preserves Retry-After', asy
   }
 })
 
+function assertNoRetry(db, cfg, job, out) {
+  assert.equal(out.uncertain, true)
+  assert.equal(db.finish(job, out, cfg), true)
+  assert.equal(db.task(job.task).phase, 'reconcile')
+  assert.deepEqual(db.admit([{ task: job.task, work: job.workspace }], new Router(cfg)), [])
+}
+
 test('Codex and OpenCode refuse readmission after an Envoy disconnect behind a 503', async (t) => {
   const { a, b, db, cfg } = fixture(t)
   const message = 'upstream connect error or disconnect/reset before headers. reset reason: connection termination'
@@ -783,14 +818,28 @@ test('Codex and OpenCode refuse readmission after an Envoy disconnect behind a 5
   lane.usage(10, 2)
   lane.end('failed', { status: 503, message })
   const run = openCodeFixture(t)
-  for (const [job, out] of [[a, await lane.result], [b, await run({ status: 503, body: message })]]) {
-    assert.equal(out.uncertain, true)
-    db.finish(job, { ...out, measuredMicroUsd: 12 }, cfg)
-    assert.equal(db.task(job.task).phase, 'reconcile')
-    assert.deepEqual(db.admit([{ task: job.task, work: job.workspace }], new Router(cfg)), [])
-  }
+  assertNoRetry(db, cfg, a, await lane.result)
+  assertNoRetry(db, cfg, b, { ...(await run({ status: 503, body: message })), measuredMicroUsd: 12 })
   for (const body of ['upstream connect error', 'disconnect/reset', 'connection termination'])
     assert.equal((await run({ status: 503, body })).uncertain, true, body)
+})
+
+test('OpenCode detects an Envoy reset in both execution and durable idle API errors', async (t) => {
+  const { a, b, db, cfg } = fixture(t)
+  const run = openCodeFixture(t)
+  const error = { name: 'APIError', data: {
+    statusCode: 503, message: 'Service unavailable',
+    responseBody: 'upstream connect error or disconnect/reset before headers. reset reason: connection termination',
+  } }
+  for (const [job, scenario] of [
+    [a, { events: [executionFailed(error)] }],
+    [b, { events: [{ type: 'session.execution.succeeded' }], messages: [{ id: 'i', type: 'idle', error }] }],
+  ]) {
+    const out = await run(scenario)
+    assert.equal(out.fault, 'overload')
+    assert.match(out.reason, /upstream connect error/)
+    assertNoRetry(db, cfg, job, { ...out, measuredMicroUsd: 12 })
+  }
 })
 
 test('OpenCode reconciles nested disconnects hidden behind a 503 message', async (t) => {
@@ -1129,6 +1178,35 @@ test('Codex disconnect details and error variants independently signal transport
   }
 })
 
+test('disconnect diagnostics are bounded and require transport evidence', () => {
+  const error = { payload: 'EPIPE', details: [{ body: { responseText: 'ENETRESET' } }] }
+  error.cause = error
+  assert.equal(disconnectSignal(error), 'ENETRESET')
+  assert.equal(disconnectSignal({ body: ' '.repeat(8192) + 'EPIPE' }), undefined)
+  assert.equal(disconnectSignal({ data: { error: { cause: { details: error } } } }), undefined)
+  for (const message of ['RST_STREAM', 'stream reset', 'stream terminated', 'stream aborted', 'stream broken',
+    'broken pipe', 'connection lost', 'UND_ERR_CLOSED', 'UND_ERR_ABORTED', 'HTTP/2 GOAWAY'])
+    assert.ok(disconnectSignal({ message }), message)
+  for (const message of ['GOAWAY', 'INTERNAL_ERROR', 'CANCEL', 'ENHANCE_YOUR_CALM'])
+    assert.equal(disconnectSignal({ message }), undefined, message)
+})
+
+test('Codex refuses readmission after gRPC or HTTP2 stream termination', async (t) => {
+  const { a, b, db, cfg } = fixture(t)
+  for (const [job, error] of [
+    [a, { status: 'UNAVAILABLE', message: 'rpc error: code = Unavailable desc = transport is closing' }],
+    [b, { status: 503, message: 'stream terminated by RST_STREAM with error code: INTERNAL_ERROR' }],
+  ]) {
+    const [lane] = await lanes(t, [job])
+    lane.usage(10, 2)
+    lane.end('failed', error)
+    const out = await lane.result
+    assert.equal(out.usageReliable, true)
+    assert.equal(out.fault, 'transport')
+    assertNoRetry(db, cfg, job, out)
+  }
+})
+
 test('Codex terminal disconnect signals override retryable statuses', async (t) => {
   const { a, b, db, cfg } = fixture(t)
   for (const [job, error] of [
@@ -1146,14 +1224,15 @@ test('Codex terminal disconnect signals override retryable statuses', async (t) 
   }
 })
 
-for (const message of [
-  'fetch failed', 'UND_ERR_BODY_TIMEOUT', 'UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_CONNECT_TIMEOUT', undefined,
+for (const [status, message] of [
+  [503, 'fetch failed'], [503, 'UND_ERR_BODY_TIMEOUT'], [503, 'UND_ERR_HEADERS_TIMEOUT'],
+  [503, 'UND_ERR_CONNECT_TIMEOUT'], [503], [429], ['UNAVAILABLE'],
 ]) {
-  test('Codex 503 with ' + (message ?? 'no transport evidence'), async (t) => {
+  test('Codex ' + status + ' with ' + (message ?? 'no transport evidence'), async (t) => {
     const { a, db, cfg } = fixture(t)
     const [x] = await lanes(t, [a])
     x.usage(10, 2)
-    x.end('failed', { status: 503, message })
+    x.end('failed', { status, message })
     const out = await x.result
     assert.equal(!!out.uncertain, !!message)
     db.finish(a, out, cfg)
@@ -1281,6 +1360,25 @@ test('Codex excludes partial and unknown phases even when a later item claims fi
     const out = await lane.result
     assert.equal(out.answer, '')
     assert.equal(out.activity.finalMessageCompletedAt, undefined)
+  }
+})
+
+test('Codex discards a retained completion when the terminal envelope is non-final', async (t) => {
+  const { a, b, db, cfg } = fixture(t)
+  const item = { type: 'agentMessage', id: 'm', text: 'work in progress' }
+  for (const [job, phase] of [[a, 'partial_answer'], [b, '']]) {
+    const [lane] = await lanes(t, [job])
+    lane.emit('item/completed', { item })
+    lane.usage(10, 2)
+    lane.emit('turn/completed', { phase, turn: { id: 'turn', status: 'completed' } })
+    const out = await lane.result
+    assert.equal(out.usageReliable, true)
+    assert.equal(out.answer, '')
+    assert.equal(out.activity.finalMessageCompletedAt, undefined)
+    const checked = await verifyResult(job, out, lane.ctrl)
+    assert.ok(!checked.verified)
+    db.finish(job, checked, cfg)
+    assert.notEqual(db.task(job.task).phase, 'succeeded')
   }
 })
 

@@ -118,23 +118,54 @@ export function classify(error: Event): Pick<Outcome, 'fault' | 'reason' | 'dela
   return { fault, reason, delay: Number.isFinite(delay) && delay > 0 ? delay : undefined }
 }
 
-const disconnect = /\b(?:ECONNRESET|ECONNABORTED|ECONNREFUSED|EPIPE|ETIMEDOUT|UND_ERR_SOCKET|UND_ERR_(?:BODY|HEADERS|CONNECT)_TIMEOUT|ERR_STREAM_PREMATURE_CLOSE|fetch failed|other side closed|premature close|socket hang up|stream closed|upstream connect error|disconnect\/reset|connection (?:reset|closed|aborted|terminat(?:ed|ion)|refused)|(?:response)?stream ?disconnected)\b/i
+const disconnect = /\b(?:ECONNRESET|ECONNABORTED|ECONNREFUSED|ENETRESET|EPIPE|ETIMEDOUT|UND_ERR_(?:SOCKET|CLOSED|ABORTED|(?:BODY|HEADERS|CONNECT)_TIMEOUT)|ERR_STREAM_PREMATURE_CLOSE|fetch failed|other side closed|premature close|socket hang up|broken pipe|transport is closing|RST_STREAM|stream (?:closed|reset|terminated|aborted|broken)|upstream connect error|disconnect\/reset|connection (?:reset|closed|aborted|lost|terminat(?:ed|ion)|refused)|(?:response)?stream ?disconnected)\b/i
+const diagnosticFields = [
+  'code', 'errorCode', 'cause', 'type', 'name', 'status', 'reason', 'message', 'additionalDetails',
+  'details', 'codexErrorInfo', 'error', 'data', 'responseBody', 'body', 'responseText',
+]
 
 export function disconnectSignal(error: Event, extra?: RegExp) {
-  for (const e of [error, error?.error, error?.data, error?.error?.data]) {
-    if (!e) continue
-    const info = e.codexErrorInfo
-    const fields = typeof e === 'string' ? [e] : [
-      e.code, e.errorCode, e.cause?.code, e.type, e.name, e.status, e.reason, e.message, e.additionalDetails,
-      e.cause?.message, typeof info === 'object' ? JSON.stringify(info) : info,
-    ]
-    const detail = fields.join(' ')
-    const signal = disconnect.exec(detail) ?? extra?.exec(detail)
-    if (signal) return signal[0]
-    if (!/\beof\b/i.test(detail)) continue
-    if (fields.some((v) => typeof v === 'string' && unexpectedEof(v))) return 'unexpected EOF'
-    if (providerEof.test(detail)) return 'transport: EOF'
+  const fields: string[] = [], seen = new WeakSet()
+  let remaining = 8192, visits = 256
+  function collect(value: Event | string, depth: number, variants = false) {
+    if (remaining <= 0 || visits <= 0) return
+    visits--
+    if (typeof value === 'string') {
+      const text = value.slice(0, remaining)
+      fields.push(text)
+      remaining -= text.length + 1
+      return
+    }
+    if (depth === 5 || !value || typeof value !== 'object' || seen.has(value)) return
+    seen.add(value)
+    if (Array.isArray(value)) {
+      for (const entry of value) {
+        if (remaining <= 0 || visits <= 0) break
+        collect(entry, depth + 1, variants)
+      }
+    } else if (variants) {
+      // Codex encodes the error kind as a key, e.g. responseStreamDisconnected.
+      for (const key in value) {
+        if (remaining <= 0 || visits <= 0) break
+        collect(key, depth + 1)
+        collect(value[key], depth + 1)
+      }
+    } else {
+      for (const key of diagnosticFields) {
+        const child = value[key]
+        if (child !== undefined) collect(child, depth + 1, key === 'codexErrorInfo')
+      }
+    }
   }
+  collect(error, 0)
+  const detail = fields.join(' ')
+  const signal = disconnect.exec(detail) ?? extra?.exec(detail)
+  if (signal) return signal[0]
+  if (/\bGOAWAY\b/i.test(detail) && /\b(?:stream|http\/?2|transport|connection|error)\b/i.test(detail))
+    return 'GOAWAY'
+  if (!/\beof\b/i.test(detail)) return
+  if (fields.some(unexpectedEof)) return 'unexpected EOF'
+  if (providerEof.test(detail)) return 'transport: EOF'
 }
 
 // A retryable status and a disconnect can describe the same submitted prompt.
