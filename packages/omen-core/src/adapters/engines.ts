@@ -94,6 +94,7 @@ export function classify(error: Event): Pick<Outcome, 'fault' | 'reason' | 'dela
     status === 502 ||
     status === 504 ||
     (status >= 520 && status <= 524) ||
+    /^unexpected EOF$/i.test(reason.trim()) ||
     match(
       /econnreset|timedout|connectionfailed|\b(?:econnrefused|etimedout|enotfound|ehostunreach|enetunreach|epipe|bad gateway|gateway timeout|socket hang up|fetch failed|local provider bridge unavailable)\b|\bhttp(?: status)? (?:500|502|504|52[0-4])\b|(?:eligibility check|checking eligibility|connect(?:ion)?|transport|network|(?:get|post) ["']?https?:\/\/|request failed|stream closed)[\s\S]*\beof\b/,
     )
@@ -105,6 +106,11 @@ export function classify(error: Event): Pick<Outcome, 'fault' | 'reason' | 'dela
     e.retryAfterMs ?? (isFinite(Number(raw)) ? Number(raw) * 1000 : Date.parse(raw) - Date.now()),
   )
   return { fault, reason, delay: Number.isFinite(delay) && delay > 0 ? delay : undefined }
+}
+// A transport failure after submission cannot rule out provider execution.
+export function promptFailure(error: Event): Outcome {
+  const failure = classify(error)
+  return { answer: '', ...failure, ...(failure.fault === 'transport' ? { uncertain: true } : {}) }
 }
 export function rejection(error: any): boolean {
   if (!error) return false
@@ -261,7 +267,7 @@ export async function openCode(
       signal: reqSignal,
       redirect: 'error',
     })
-    if ((resp.status === 429 || resp.status === 503) && route.endsWith('/prompt')) {
+    if (route.endsWith('/prompt') && [401, 429, 500, 502, 503, 504].includes(resp.status)) {
       await resp.body?.cancel()
       throw new ProviderRejection(resp.status, resp.headers.get('retry-after'))
     }
@@ -304,7 +310,11 @@ export async function openCode(
   }
   const mux = shared ?? new OpenCodeMux(base, headers)
   const cancel = () => mux.cancel(j.attempt)
-  let fault: ReturnType<typeof classify> | undefined,
+  const interruption = (): Outcome => ({
+    answer: '', fault: 'task', reason: 'OpenCode session interrupted',
+    stopReason: signal?.aborted ? undefined : 'engine_interrupted',
+  })
+  let fault: Outcome | undefined,
     deniedOps = 0,
     disconnected = false,
     interrupted = false
@@ -334,7 +344,7 @@ export async function openCode(
           )
             deniedOps++
           if (x.type === 'session.execution.failed') {
-            fault = classify(d.error || d)
+            if (!fault?.uncertain) fault = promptFailure(d.error || d)
             resolve()
           }
           if (x.type === 'session.execution.interrupted') {
@@ -361,12 +371,12 @@ export async function openCode(
     try {
       await api(path + '/prompt', { text: j.goal })
     } catch (e) {
-      if (e instanceof ProviderRejection) return { answer: '', ...classify(e) }
+      if (e instanceof ProviderRejection) return promptFailure(e)
       throw e
     }
     await terminal
     if (deniedOps > 0) return { answer: '', deniedOps, fault: 'policy' }
-    if (interrupted) return { answer: '', fault: 'task', reason: 'OpenCode session interrupted' }
+    if (interrupted) return interruption()
     if (shared && disconnected && !fault)
       return {
         answer: '',
@@ -384,8 +394,9 @@ export async function openCode(
     if (toolDenied)
       return { answer: '', deniedOps: Math.max(deniedOps, 1), fault: 'policy', reason: 'OpenCode tool permission rejected' }
     const failed = msgs.find((m: Event) => !prior.has(m.id) && m.type === 'idle' && m.error)
-    if (failed) return { answer: '', ...classify(failed.error) }
-    if (fault) return { answer: '', ...fault }
+    if (fault?.uncertain) return fault
+    if (failed) return promptFailure(failed.error)
+    if (fault) return fault
     const reply = msgs.find(
       (m: Event) => !prior.has(m.id) && m.type === 'assistant' && m.finish === 'stop',
     )
@@ -407,10 +418,9 @@ export async function openCode(
               x.event?.type?.startsWith('session.execution.'),
           )
           const ev = last?.event ?? last
-          if (!j.session && ev?.type === 'session.execution.interrupted')
-            return { answer: '', fault: 'task', reason: 'OpenCode session interrupted' }
+          if (!j.session && ev?.type === 'session.execution.interrupted') return interruption()
           if (!j.session && ev?.type === 'session.execution.failed')
-            return { answer: '', ...classify(ev.data?.error || ev.data || {}) }
+            return promptFailure(ev.data?.error || ev.data || {})
         }
       } catch {}
       return {

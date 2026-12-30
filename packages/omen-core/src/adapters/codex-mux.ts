@@ -24,7 +24,10 @@ function completeUsage({ inputTokens, cachedInputTokens, outputTokens, totalToke
 }
 
 class AttemptUsage {
-  constructor(private readonly job: Job) {}
+  constructor(private readonly job: Job) {
+    const persisted = this.previous
+    if (persisted) this.baselineTotals.add(JSON.stringify(persisted))
+  }
   private cumulative: Counts = {}
   private estimated?: Counts
   watermark?: Counts
@@ -36,6 +39,7 @@ class AttemptUsage {
   }
   private baselineMissing = false
   private broken = false
+  private unconfirmedReset = false
   private segmentUnresolved = false
   private minRequired: Counts = {}
   private cacheExpected = false
@@ -43,12 +47,13 @@ class AttemptUsage {
   private baselineTotals = new Set<string>()
   private seenEventIds = new Set<string | number>()
   private seen = new Set<string>()
+  private retiredSeen = new Set<string>()
 
   private get unresolved() {
     return this.segmentUnresolved || Object.keys(this.minRequired).length > 0
   }
   get reliable() {
-    return this.seen.size > 0 && !this.baselineMissing && !this.broken && !this.unresolved
+    return this.seen.size > 0 && !this.baselineMissing && !this.broken && !this.unconfirmedReset && !this.unresolved
   }
   invalidate() {
     this.baselineMissing = true
@@ -78,23 +83,31 @@ class AttemptUsage {
       return
     }
     const reset = total && prev && Object.keys(total).some((k) => total[k] < prev[k])
-    // An ID-less replay of resume history can look exactly like a confirmed reset.
-    if (reset && eventId === undefined && this.baselineTotals.has(JSON.stringify(total))) {
-      this.broken = true
+    const key = JSON.stringify({ total, last })
+    const identified = eventId !== undefined
+    // Resume history can mimic a reset, and a retired snapshot can mimic new growth.
+    if (!identified && (this.retiredSeen.has(key) || (reset && this.baselineTotals.has(JSON.stringify(total))))) {
+      this.unconfirmedReset = true
       return
     }
     // Once counters reset, no later snapshot can repair the preceding segment.
-    if (reset && (this.unresolved || !Object.keys(total).every((k) => last?.[k] === total[k])))
-      this.broken = true
-    const key = JSON.stringify({ total, last })
+    if (reset && this.unresolved) this.broken = true
+    if (reset && !Object.keys(total).every((k) => last?.[k] === total[k])) this.unconfirmedReset = true
     const first = !this.seen.size
-    if (eventId === undefined && (this.seen.has(key) || (first && this.baselineKeys.has(key)))) return
+    if (!identified && (this.seen.has(key) || (first && this.baselineKeys.has(key)))) return
     if (reset) {
+      for (const k of this.seen) this.retiredSeen.add(k)
       this.seen.clear()
       this.minRequired = {}
     }
     this.seen.add(key)
     this.cacheExpected ||= prev?.cachedInputTokens !== undefined || (last?.cachedInputTokens ?? 0) > 0
+    // Each generation raises the floor even when its cumulative counter is absent.
+    for (const [k, n] of Object.entries(last ?? {})) {
+      if (n <= 0) continue
+      const floor = Math.max(this.minRequired[k] ?? 0, reset ? 0 : prev?.[k] ?? 0)
+      if (total?.[k] === undefined || total[k] < floor + n) this.minRequired[k] = floor + n
+    }
     if (!total) {
       // Legacy last-only frames are estimates. A later total supersedes them.
       this.segmentUnresolved = true
@@ -115,14 +128,11 @@ class AttemptUsage {
       }
       const growth = n - baseline
       this.cumulative[k] = (this.cumulative[k] ?? 0) + growth
-      if (last?.[k] !== undefined && growth < last[k])
-        this.minRequired[k] = Math.max(this.minRequired[k] ?? 0, baseline + last[k])
-      else if (!reset && this.minRequired[k] !== undefined && n >= this.minRequired[k]) delete this.minRequired[k]
+      if (!reset && this.minRequired[k] !== undefined && n >= this.minRequired[k]) delete this.minRequired[k]
     }
     // Keep omitted watermarks for later deltas, but require fresh billable fields to settle.
     this.segmentUnresolved = !completeUsage(total) || !completeUsage(this.cumulative) ||
-      (this.cacheExpected && total.cachedInputTokens === undefined) ||
-      Object.entries(last ?? {}).some(([k, n]) => n > 0 && total[k] === undefined)
+      (this.cacheExpected && total.cachedInputTokens === undefined)
     this.watermark = reset ? total : { ...prev, ...total }
   }
 }

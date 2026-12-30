@@ -20,6 +20,7 @@ const { queryBatch } = await import('../dist/wait.js')
 const { journal } = await import('../dist/sandbox.js')
 const { readPartial } = await import('../dist/partial.js')
 const { toolEvent } = await import('../dist/tool-events.js')
+const { charge } = await import('../dist/accounting.js')
 
 function fixture(t, writer = false) {
   const file = join(root, t.name + '.db')
@@ -80,8 +81,8 @@ async function lanes(t, jobs, earlyUsage = {}) {
       method, params: { threadId: j.session ?? 's' + i, turnId: 'turn', ...params },
     })
     const end = (status, error, items) => emit('turn/completed', { turn: { id: 'turn', status, error, items } })
-    const usage = (inputTokens, outputTokens) =>
-      emit('thread/tokenUsage/updated', { tokenUsage: { total: { inputTokens, outputTokens } } })
+    const usage = (inputTokens, outputTokens, eventId) =>
+      emit('thread/tokenUsage/updated', { eventId, tokenUsage: { total: { inputTokens, outputTokens } } })
     return { emit, end, usage, result, ctrl, interrupts, stdout }
   })
   await tick()
@@ -214,6 +215,22 @@ test('Codex terminal polling stays local unless tool metadata says otherwise', (
   assert.equal(poll().external, false)
   for (const extra of [{ remote: true }, { plugin: 'p' }, { tool: 'send_email' }])
     assert.equal(poll(extra).external, true)
+})
+
+test('tool lifecycle states preserve local identities and remote evidence', (t) => {
+  const { a } = fixture(t)
+  const record = journal(a)
+  for (const type of ['session.tool.called', 'session.tool.failed'])
+    record({ type, data: { tool: 'shell' } })
+  for (const state of ['ACTIVE', 'ERROR', 'DONE'])
+    record({ event: 'step_update', step_update: { state, tool_info: { name: 'run_command' } } })
+  assert.equal(record.possiblyExternal, false)
+  assert.equal(toolEvent('item/commandExecution/failed', {}).external, false)
+  for (const meta of [{ remote: true }, { plugin: 'p' }, { name: 'read_url_content' }, { name: 'mcp_send' }]) {
+    const tool = { name: 'shell', ...meta }
+    assert.equal(toolEvent('session.tool.failed', { tool }).external, true)
+    assert.equal(toolEvent('step_update', { tool_info: tool }).external, true)
+  }
 })
 
 test('Agy ACP lifecycle envelopes preserve local tools and explicit external identities', () => {
@@ -540,10 +557,22 @@ test('only a distinct event ID can confirm a reset back to the resume baseline',
   assert.deepEqual((await y.result).usage, { inputTokens: 110, outputTokens: 22 })
 })
 
+test('an ID-less reset to persisted resume usage cannot add history to the attempt', async (t) => {
+  const { a } = fixture(t)
+  const total = { inputTokens: 100, outputTokens: 20 }
+  const [x] = await lanes(t, [{ ...a, session: 'resume', previousUsage: { extra: 1, ...total } }])
+  x.usage(110, 22)
+  x.emit('thread/tokenUsage/updated', { tokenUsage: { total, last: total } })
+  x.end('completed')
+  const out = await x.result
+  assert.equal(out.usageReliable, false)
+  assert.deepEqual(out.usage, { inputTokens: 10, outputTokens: 2 })
+})
+
 test('usage dedup restarts at resets and missing fields retain their watermarks', async (t) => {
   const { a, b } = fixture(t)
   const [x, y] = await lanes(t, [a, b])
-  for (const pair of [[10, 2], [20, 4], [5, 1], [10, 2]]) x.usage(...pair)
+  for (const pair of [[10, 2, 'first'], [20, 4], [5, 1], [10, 2, 'new']]) x.usage(...pair)
   for (const pair of [[100, 20], [110], [120, 25]]) y.usage(...pair)
   x.end('completed')
   y.end('completed')
@@ -551,6 +580,26 @@ test('usage dedup restarts at resets and missing fields retain their watermarks'
   assert.equal((await x.result).usageReliable, false)
   assert.deepEqual((await y.result).usage, { inputTokens: 120, outputTokens: 25 })
   assert.equal((await y.result).usageReliable, true)
+})
+
+test('a retired snapshot requires a distinct event ID to count as new growth', async (t) => {
+  const { a, b } = fixture(t)
+  const [x, y] = await lanes(t, [a, b])
+  const growth = { total: { inputTokens: 110, outputTokens: 22 }, last: { inputTokens: 10, outputTokens: 2 } }
+  const reset = { inputTokens: 5, outputTokens: 1 }
+  for (const lane of [x, y]) {
+    lane.usage(100, 20)
+    lane.emit('thread/tokenUsage/updated', { tokenUsage: growth })
+    lane.emit('thread/tokenUsage/updated', { tokenUsage: { total: reset, last: reset } })
+    lane.emit('thread/tokenUsage/updated', { tokenUsage: growth, eventId: lane === y ? 0 : undefined })
+    lane.end('completed')
+  }
+  const replay = await x.result, fresh = await y.result
+  assert.deepEqual(replay.usage, { inputTokens: 115, outputTokens: 23 })
+  assert.equal(replay.usageReliable, false)
+  assert.equal(charge(a.endpoint, replay).method, 'unconfirmed')
+  assert.deepEqual(fresh.usage, { inputTokens: 220, outputTokens: 44 })
+  assert.equal(fresh.usageReliable, true)
 })
 
 test('usage replays never double bill and event IDs survive resets', async (t) => {
@@ -629,6 +678,21 @@ test('an insufficient correction cannot settle a growth shortfall before a reset
   assert.equal(await reliable(t, a, ...frames), false)
   assert.equal(await reliable(t, a, ...frames, { total: reset, last: reset }), false)
   assert.equal(await reliable(t, a, ...frames, { total: { inputTokens: 115, outputTokens: 30 } }), true)
+})
+
+test('missing totals accumulate last-counter bounds until corrected in the same segment', async (t) => {
+  const { a } = fixture(t)
+  const before = { total: { inputTokens: 100, outputTokens: 20 } }
+  const last = { inputTokens: 10, outputTokens: 10 }
+  const short = { total: { inputTokens: 115, outputTokens: 25 } }
+  const corrected = { total: { inputTokens: 115, outputTokens: 30 } }
+  const reset = { inputTokens: 4, outputTokens: 1 }
+  for (const frame of [{ total: { inputTokens: 110 }, last }, { last }]) {
+    assert.equal(await reliable(t, a, before, frame, short), false)
+    assert.equal(await reliable(t, a, before, frame, short, { total: reset, last: reset }), false)
+    assert.equal(await reliable(t, a, before, frame, short, corrected), true)
+    assert.equal(await reliable(t, a, before, frame, { ...corrected, last: { outputTokens: 1 } }), false)
+  }
 })
 
 test('only a consistent total in the same segment can repair contradictory usage', async (t) => {

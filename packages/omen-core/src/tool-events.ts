@@ -2,8 +2,8 @@ const discovery = /\/(?:startupStatus\/[^/]+|status\/updated|list[^/]*)$/i
 const invocation = /tool|call|(?:^|[./])action|command|shell|fileChange|webSearch|webFetch|read_url/i
 const remote = /remote|mcp|browser|web|external|plugin|read_url/i
 const local = /^(?:commandExecution|localShell|fileChange|shell|bash|read|write|edit|patch|grep|glob|search|find|list|view|apply_patch|read_file|write_file|edit_file|list_dir|run_command)$/i
-const envelope = /^(?:item|tool|session|message|part|started|completed|called|updated|done|outputDelta|terminalInteraction)$/i
-const agyTool = /^agy\.tool\.(?:pending|in_progress|completed|failed|denied|cancelled|update|started|updated)$/
+const envelope = /^(?:item|tool|session|message|part|step_update|outputDelta|terminalInteraction)$/i
+const lifecycle = /^(?:started|completed|called|updated|done|failed|error|active|pending|in_progress|denied|cancelled|update)$/i
 
 // Inspect execution identities only. Arguments, message text and discovery lists
 // can mention arbitrary tools without invoking them.
@@ -20,12 +20,15 @@ export function toolEvent(method: string, data: Record<string, any>) {
   const kind = [...types, ...names, item.namespace, item.server].filter(Boolean).join(' ')
   const isRemote = remote.test(method) || remote.test(kind) ||
     [...descriptors, data].some((v) => v?.remote === true || !!v?.plugin)
-  const methods = agyTool.test(method) ? [data.kind].filter((v) => v !== undefined)
-    : method.split(/[./]/).filter((part) => part && !envelope.test(part))
+  // ACP kinds can contradict a local name, but cannot identify a tool on their own.
+  const acp = method.startsWith('agy.tool.') && lifecycle.test(method.slice('agy.tool.'.length))
+  const methods = acp ? [data.kind].filter((v) => v !== undefined)
+    : method.split(/[./]/).filter((part) => part && !envelope.test(part) && !lifecycle.test(part))
   if (!invoked && !isRemote && !methods.some((part) => local.test(part)) && !invocation.test(method) &&
       !(data.item && names.length)) return
   const identities = [...types.filter((type) => type !== 'tool'), ...methods, ...names]
-  const confined = identities.length > 0 && identities.every((v) => typeof v === 'string' && local.test(v))
+  const confined = (!acp || names.length > 0) && identities.length > 0 &&
+    identities.every((v) => typeof v === 'string' && local.test(v))
   const id = item.id ?? item.callID ?? item.tool?.id ?? data.callID ?? data.toolCallID ?? data.toolCallId
   return { kind, id, external: isRemote || !confined }
 }

@@ -21,7 +21,8 @@ const { state, privateDir, dir } = await import('../dist/paths.js')
 const { requests, endpoint, config } = await import('../dist/types.js')
 const { initial, Router } = await import('../dist/registry.js')
 const { Store } = await import('../dist/storage/store.js')
-const { domain } = await import('../dist/pool.js')
+const { applyHostAbort, domain } = await import('../dist/pool.js')
+const { openCode } = await import('../dist/adapters/engines.js')
 const { accountKey, quotaKey } = await import('../dist/quota.js')
 const { children, parseDecision, reviewAnswer } = await import('../dist/workflow.js')
 const fixture = join(tmp, 'cli')
@@ -55,6 +56,81 @@ function setup() {
   }
   return config.parse(c)
 }
+async function runOpenCode(job, { status, event, idle, log, setupError }) {
+  const prior = global.fetch
+  let session, notify, submitted = false
+  const mux = {
+    subscribe(_attempt, _sid, handler) { notify = handler },
+    release() {},
+  }
+  global.fetch = async (url, options) => {
+    if (setupError) throw setupError
+    if (url.endsWith('/session')) session = { ...JSON.parse(options.body), id: 's' }
+    if (url.endsWith('/message'))
+      return Response.json(submitted && idle ? [{ id: 'm', type: 'idle', error: idle }] : [])
+    if (url.endsWith('/prompt')) {
+      submitted = true
+      if (status) return new Response('', { status, headers: { 'Retry-After': '9' } })
+      notify(event ?? { type: 'session.execution.succeeded' })
+      return Response.json({})
+    }
+    if (url.endsWith('/log?follow=false')) return new Response('data: ' + JSON.stringify(log))
+    return Response.json(session)
+  }
+  try {
+    return await openCode(job, () => {}, 'http://localhost', 'secret', '/work', mux)
+  } finally {
+    global.fetch = prior
+  }
+}
+
+test('OpenCode distinguishes prompt transport loss from setup and definitive rejections', async () => {
+  const job = { workspace: { writer: false }, endpoint: { provider: 'demo', model: 'm' } }
+  const early = await runOpenCode(job, { setupError: Error('read ECONNRESET') })
+  assert.ok(early.prepareFailed && !early.uncertain)
+  const event = { type: 'session.execution.failed', data: { error: { message: 'read ECONNRESET' } } }
+  for (const scenario of [{ event }, { idle: { message: 'unexpected EOF' } }, { log: event },
+    { status: 500 }, { status: 502 }, { status: 504 }]) {
+    const out = await runOpenCode(job, scenario)
+    assert.equal(out.fault, 'transport')
+    assert.equal(out.uncertain, true)
+  }
+  for (const [status, fault] of [[401, 'auth'], [429, 'limit'], [503, 'overload']]) {
+    const out = await runOpenCode(job, { status })
+    assert.equal(out.fault, fault)
+    assert.ok(!out.uncertain)
+    if (status === 429) assert.equal(out.delay, 9000)
+  }
+})
+
+test('OpenCode engine interruption blocks coordinator revision of the worker', async (t) => {
+  const cfg = setup(), db = new Store(':memory:')
+  t.after(() => db.db.close())
+  Object.assign(cfg.sources.s, { engine: 'opencode', caps: ['plan', 'read'] })
+  const router = new Router(cfg)
+  const work = { writer: false, path: cfg.repos.a.path, identity: 'a', kind: 'reader' }
+  const admit = (task) => db.admit([{ task, work }], router)[0]
+  const { run, task } = db.submit(requests.run.parse({
+    key: 'plan', repo: 'a', goal: 'inspect', workflow: 'plan',
+  }), router)
+  const nodes = [{ id: 'reader', role: 'scout', goal: 'inspect' }]
+  db.finish(admit(task), { answer: JSON.stringify({ nodes }), verified: true }, cfg)
+  const node = (id) => db.all(run).find((t) => t.node.id === id)
+  const worker = admit(node('reader').id)
+  const event = { type: 'session.execution.interrupted' }
+  const out = await runOpenCode(worker, { event })
+  assert.equal((await runOpenCode(worker, { log: event })).stopReason, 'engine_interrupted')
+  for (const [reason, stop] of [[undefined, 'user_cancelled'], [new DOMException('late', 'TimeoutError'), 'deadline_exceeded']])
+    assert.equal(applyHostAbort(worker, out, AbortSignal.abort(reason)).stopReason, stop)
+  db.finish(worker, out, cfg)
+  const reader = node('reader')
+  assert.equal(reader.stopReason, 'engine_interrupted')
+  assert.ok(reader.recoveryHint)
+  assert.equal(admit(node('coordinator_review').id), undefined)
+  assert.equal(node('coordinator_review').phase, 'blocked')
+  assert.equal(node('reader').phase, 'failed')
+})
+
 test('doctor exits zero without admin socket, also for a missing forwarded socket', () => {
   for (const env of [process.env, { ...process.env, OMEN_SOCKET: join(tmp, 'nothing.sock') }]) {
     const p = spawnSync(process.execPath, ['dist/cli.js', 'doctor'], {

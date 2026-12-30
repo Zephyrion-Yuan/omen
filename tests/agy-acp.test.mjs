@@ -159,6 +159,7 @@ test('cancel only one running session and reject an unapproved permission on a d
   f.reply(b, { stopReason: 'end_turn' })
   const [x, y, z] = await Promise.all(jobs)
   assert.equal(x.fault, 'task')
+  assert.equal(x.stopReason, undefined)
   assert.equal(y.fault, 'policy')
   assert.equal(y.deniedOps, 1)
   assert.equal(f.sent.find((v) => v.id === 100).result.outcome.outcome, 'cancelled')
@@ -229,6 +230,24 @@ test('loss after submission is uncertain and cannot be retried as an unstarted j
   assert.equal(f.drains.length, 1)
 })
 
+test('only post-submission ACP transport errors are uncertain', async (t) => {
+  const disconnect = { message: 'read ECONNRESET' }
+  const setup = fixture(t, { create: ({ id }) => setup.send({ id, error: disconnect }) })
+  const early = await setup.mux.run(job, () => {})
+  assert.ok(early.prepareFailed && !early.uncertain)
+  const f = fixture(t)
+  for (const [error, fault] of [[disconnect, 'transport'], [{ message: 'unexpected EOF' }, 'transport'],
+    [{ status: 502 }, 'transport'], [{ status: 429 }, 'limit'], [{ status: 503 }, 'overload'],
+    [{ status: 401 }, 'auth'], [{ message: 'billing' }, 'billing']]) {
+    const result = f.mux.run(job, () => {})
+    await tick()
+    f.send({ id: f.frames('session/prompt').at(-1).id, error })
+    const out = await result
+    assert.equal(out.fault, fault)
+    assert.equal(!!out.uncertain, fault === 'transport')
+  }
+})
+
 test('a session authentication error is distinguishable from a billable prompt failure', async (t) => {
   const f = fixture(t, {
     create(x) {
@@ -243,7 +262,7 @@ test('a session authentication error is distinguishable from a billable prompt f
 
 test('sparse ACP tool updates inherit identity only within their lane and call', async (t) => {
   const f = fixture(t)
-  const lanes = Array.from({ length: 3 }, () => {
+  const lanes = Array.from({ length: 4 }, () => {
     const j = { ...job, attempt: id() }
     const folder = privateDir(dir(j.attempt))
     t.after(() => rmSync(folder, { recursive: true, force: true }))
@@ -264,13 +283,15 @@ test('sparse ACP tool updates inherit identity only within their lane and call',
   f.update('session2', done)
   f.update('session3', { ...start, title: 'send_email' })
   f.update('session3', { ...done, title: 'read_file' })
+  f.update('session4', { ...done, toolCallId: 'unknown-1', kind: 'search' })
   f.update('session1', done)
   for (const prompt of f.frames('session/prompt')) f.reply(prompt, { stopReason: 'end_turn' })
   const outcomes = await Promise.all(lanes.map(async ({ record, result }) => record.outcome(await result)))
-  assert.deepEqual(outcomes.map((o) => o.possiblyExternal), [false, true, true])
+  assert.deepEqual(outcomes.map((o) => o.possiblyExternal), [false, true, true, true])
   assert.deepEqual(lanes[0].events.at(-1).data,
     { tool: 'read_file', toolCallID: 'read-1', kind: 'read', status: 'completed' })
   assert.equal(lanes[2].events.at(-1).data.tool, 'send_email')
+  assert.equal(lanes[3].events.at(-1).data.tool, undefined)
 })
 
 test('a denied tool stays a policy failure even with a final answer', async (t) => {
@@ -429,8 +450,18 @@ async function checkPricedAgyFailure(t, sendAnswer, stopReason, expectedReason) 
   assert.ok(nextAdmitted, 'next task must still have an eligible Agy candidate')
   assert.equal(nextAdmitted.source, 'agy/m')
   assert.deepEqual(f.drains, [])
-  return { f, outcome }
+  return { f, outcome, task: db.task(admitted.task) }
 }
+
+test('Agy engine interruptions persist a recovery hint and a distinct failure reason', async (t) => {
+  for (const stop of ['cancelled', 'interrupted']) {
+    const { outcome, task } = await checkPricedAgyFailure(t, () => {}, stop, /Agy stopped/)
+    assert.equal(outcome.stopReason, 'engine_interrupted')
+    assert.equal(task.stopReason, 'engine_interrupted')
+    assert.equal(task.reason, 'engine_interrupted')
+    assert.ok(task.recoveryHint)
+  }
+})
 
 test('R4-01: priced Agy ACP preserves usage on max_tokens and avoids cost_review', async (t) => {
   await checkPricedAgyFailure(

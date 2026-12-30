@@ -7,7 +7,7 @@ import { atomicFast, check, err, prepareFailure } from '../paths.js'
 import { agyPolicy } from '../policy.js'
 import { toolEvent } from '../tool-events.js'
 import { VERSION } from '../version.js'
-import { classify, rejection } from './engines.js'
+import { classify, promptFailure, rejection } from './engines.js'
 
 export const AGY_UPGRADE =
   'Agy requires ACP v1 with session management. Run "agy update" and restart Omen.'
@@ -240,7 +240,7 @@ export class AgyMux {
       const prior = typeof id === 'string' ? lane.tools.get(id) : undefined
       const rawName = u._meta?.antigravity?.toolName ?? u.title
       const kind = u.kind ?? prior?.kind
-      let identity: ToolIdentity = { tool: rawName ?? prior?.tool ?? kind, kind }
+      let identity: ToolIdentity = { tool: rawName ?? prior?.tool, kind }
       // A later local label cannot clear evidence of an external or unknown call.
       if (prior && toolEvent('agy.tool.update', prior)?.external && !toolEvent('agy.tool.update', identity)?.external)
         identity = prior
@@ -416,7 +416,11 @@ export class AgyMux {
         }
       if (lane.fault) return { ...out, fault: lane.fault, reason: 'Unsupported ACP client request' }
       if (signal?.aborted || result.stopReason !== 'end_turn') {
-        return { ...out, fault: 'task', reason: 'Agy stopped: ' + String(result.stopReason) }
+        const interrupted = !signal?.aborted && ['cancelled', 'interrupted'].includes(result.stopReason)
+        return {
+          ...out, fault: 'task', reason: 'Agy stopped: ' + String(result.stopReason),
+          stopReason: interrupted ? 'engine_interrupted' : undefined,
+        }
       }
       return out
     } catch (e) {
@@ -447,7 +451,7 @@ export class AgyMux {
           reason: lane.oversizeError ?? 'Oversized Agy answer',
           ...(lane.sessionId ? { session: lane.sessionId } : {}),
         }
-      if (e instanceof RpcError) return { answer: '', ...classify(e.detail) }
+      if (e instanceof RpcError) return promptFailure(e.detail)
       return { answer: '', fault: 'host_lost', reason: err(e), uncertain: !!j.repo.network }
     } finally {
       const sid = lane.sessionId
