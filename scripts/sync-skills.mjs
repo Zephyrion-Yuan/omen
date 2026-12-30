@@ -9,6 +9,7 @@ const version = pkg.version
 const byName = Object.fromEntries(tools.map((t) => [t.name, t]))
 const props = (toolName) => Object.keys(byName[toolName]?.inputSchema?.properties ?? []).join(', ')
 const readParts = byName.omen_read.inputSchema.properties.part.enum.join(', ')
+const draftHint = 'For interrupted attempts, use `part: "partial"` to inspect the unverified final-answer draft. Pass `next` as `cursor` until null. Never treat a draft as verification.'
 const controlOps = byName.omen_control.inputSchema.properties.op.enum.join(', ')
 const rosterOps = byName.omen_roster.inputSchema.properties.op.enum.join(', ')
 const workflows = byName.omen_run.inputSchema.properties.workflow.enum.join(', ')
@@ -32,7 +33,7 @@ Always route multi-model delegation through the five Omen MCP tools (\`omen_run\
 
 ## Waiting, Evidence & Integration
 - Track \`run\`, \`epoch\`, and \`seq\`. Call \`omen_wait\` (${props('omen_wait')}) using the returned \`next\` while running. For multiple runs use one call with \`runs: [id1, id2], mode: "any"\` and handle ready results immediately.
-- Read evidence with \`omen_read\` (${props('omen_read')}) — parts: ${readParts}. Use \`part: "transcript"\` for full multi-turn narration when needed.
+- Read evidence with \`omen_read\` (${props('omen_read')}) — parts: ${readParts}. Use \`part: "transcript"\` for full multi-turn narration when needed. ${draftHint}
 - Control runs with \`omen_control\` (${props('omen_control')}) — ops: ${controlOps}.
 - For multi-Writer Git runs, call \`omen_control(op: "integrate")\` or \`omen integrate <RUN> [--merge]\` to run zero-side-effect \`git merge-tree\` conflict detection, one final repo-level verification, and advance \`omen/run-<id>\` without touching a dirty working tree. Review diff and verify evidence before accepting. Stop on \`reconcile\` state.
 `,
@@ -47,7 +48,7 @@ Split work along independent deliverables and submit every top-level goal throug
 
 - Give each independent goal a distinct stable \`key\`, canonical \`repo\` path, \`goal\`, \`workflow\` (\`plan\` for Coordinator-emitted DAGs, or ${workflows}), and granted \`access\` ceiling (\`ro\` or \`rw\`).
 - Specify \`model\` (pool or exact source ID) at run or per-node (\`nodes[i].model\`) granularity. For read-only cloud engines such as \`gemini\` (never \`access: "rw"\`), pass \`context\` (\`files\`, \`gitDiff\`, \`includeWriterDiff\`) at run or \`nodes[i].context\` level to deliver verified code/diff evidence.
-- Track \`run\`, \`epoch\`, and \`seq\` per goal. Call \`omen_wait\` (${props('omen_wait')}) ONCE for all concurrent runs with \`{"runs":["id1","id2"],"mode":"any"}\`. Omit ms for a long wait. Process ready tasks immediately, pass the entire returned \`next\` object to continue, and inspect evidence via \`omen_read\` (parts: ${readParts}).
+- Track \`run\`, \`epoch\`, and \`seq\` per goal. Call \`omen_wait\` (${props('omen_wait')}) ONCE for all concurrent runs with \`{"runs":["id1","id2"],"mode":"any"}\`. Omit ms for a long wait. Process ready tasks immediately, pass the entire returned \`next\` object to continue, and inspect evidence via \`omen_read\` (parts: ${readParts}). ${draftHint}
 - Use \`omen_control\` (ops: ${controlOps}) with the current \`epoch\`. Integrate succeeded multi-Writer runs sequentially via \`omen_control(op: "integrate")\` or \`omen integrate <RUN> [--merge]\` (which runs \`git merge-tree\` conflict detection + final repo verification into \`omen/run-<id>\`).
 - Reclaim expired worktrees, branches, and artifacts via \`omen gc\`. Never replay an uncertain side effect; escalate \`reconcile\` runs to the local operator.
 `,

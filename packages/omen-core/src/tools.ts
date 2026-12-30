@@ -95,7 +95,7 @@ export const tools = [
   ),
   tool(
     'read',
-    'Read evidence by attempt ref (answer, transcript, diff, verify, events, stderr, operations, result).',
+    'Read evidence by attempt ref (answer, transcript, diff, verify, events, stderr, operations, result). Use partial for an incomplete, unverified final-answer draft.',
     {
       ref: s,
       task: s,
@@ -103,6 +103,7 @@ export const tools = [
       tokens: i,
       part: en(
         'answer',
+        'partial',
         'transcript',
         'events',
         'diff',

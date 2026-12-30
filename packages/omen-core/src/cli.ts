@@ -6,6 +6,7 @@ import { childEnv, environmentFileDirective, proxies, proxyFile, withDarwinSyste
 import { execFileSync, spawnSync } from 'node:child_process'
 import { mkdirSync, readFileSync, realpathSync, existsSync } from 'node:fs'
 import { homedir } from 'node:os'
+import { parseArgs } from 'node:util'
 import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { policyRoot } from './auto.js'
@@ -631,6 +632,23 @@ async function main() {
       check(arg && args[0], 'Expected attempt and task (or --integration INTEGRATION_ID RUN_ID)')
       print(await client.call('reconcile', { attempt: arg, confirm: args[0] }))
     }
+  } else if (op === 'read' && arg === '--help') {
+    console.log('omen read JSON|- or omen read REF --part partial [--task NODE] [--cursor N] [--tokens N]')
+  } else if (op === 'read' && arg && (arg.startsWith('--') || args.length)) {
+    const { values, positionals } = parseArgs({
+      args: [arg, ...args],
+      allowPositionals: true,
+      options: {
+        ref: { type: 'string' }, task: { type: 'string' }, part: { type: 'string' },
+        cursor: { type: 'string' }, tokens: { type: 'string' },
+      },
+    })
+    check(positionals.length === (values.ref ? 0 : 1), 'Expected one attempt or run ref')
+    print(await client.call('read', requests.read.parse({
+      ...values, ref: values.ref ?? positionals[0],
+      cursor: values.cursor === undefined ? undefined : Number(values.cursor),
+      tokens: values.tokens === undefined ? undefined : Number(values.tokens),
+    })))
   } else if (
     op === 'run' ||
     op === 'control' ||

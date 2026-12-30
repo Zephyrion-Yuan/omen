@@ -79,7 +79,8 @@ import { workerData, parentPort, Worker } from 'node:worker_threads'
 import { closeSync, existsSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { execFile } from 'node:child_process'
-import { promisify } from 'node:util'
+import { promisify, transferableAbortController } from 'node:util'
+import { MAX_PARTIAL_BYTES, type PartialRequest } from './partial.js'
 import { setTimeout as sleep } from 'node:timers/promises'
 import {
   atomic,
@@ -144,6 +145,7 @@ let current = loadCached(),
 const memoryMonitor = new MemoryMonitor()
 const manager = new HostManager(db, schedule, () => memoryMonitor.invalidate())
 const waits = new WaitHub(db, reply)
+const partialReads = new Map<string, AbortController>()
 db.onEvent = (run) => waits.notify(run)
 const overrides = new Map<string, Record<string, string[]>>()
 const liveSessions = new Set<string>()
@@ -468,13 +470,23 @@ function workspaceWorker<T>(
         access: 'ro' | 'rw'
       }
     | { mode: 'verify-workspace'; job: Job }
+    | PartialRequest
     | { mode: 'read-artifact-page'; path: string; cursor: number; tokens: number }
     | { mode: 'inspect-existing-checkpoint'; job: Job; expectedDigest?: string },
 ) {
   return new Promise<T>((resolve, reject) => {
+    const signal = 'mode' in payload && payload.mode === 'read-partial' ? payload.signal : undefined
+    signal?.throwIfAborted()
     const worker = new Worker(new URL('./snapshot-worker.js', import.meta.url), {
       workerData: payload,
+      transferList: signal ? [signal] : [],
     })
+    if (signal) {
+      // Also interrupt CPU-bound parsing/tokenization if the worker cannot handle the signal.
+      const cancel = () => { void worker.terminate() }
+      signal.addEventListener('abort', cancel, { once: true })
+      worker.once('exit', () => signal.removeEventListener('abort', cancel))
+    }
     worker.once('message', resolve)
     worker.once('error', reject)
     worker.once('exit', (code) => reject(Error('Missing workspace result ' + code)))
@@ -613,6 +625,7 @@ async function runBoundedVerifyWorker<T>(
         cwd?: string
         access: 'ro' | 'rw'
       }
+    | PartialRequest
     | { mode: 'read-artifact-page'; path: string; cursor: number; tokens: number }
     | { mode: 'inspect-existing-checkpoint'; job: Job; expectedDigest?: string },
 ): Promise<T> {
@@ -3172,6 +3185,7 @@ port.on('message', async ({ id, op, args, session, admin, cwd, caller }) => {
     if (session) liveSessions.add(session)
     if (op === 'abort') {
       waits.abort(id)
+      partialReads.get(id)?.abort()
       return
     }
     if (op === 'reauthorized') {
@@ -3531,6 +3545,32 @@ port.on('message', async ({ id, op, args, session, admin, cwd, caller }) => {
       const ref = a.task ? db.all(a.ref).find((t) => t.node.id === a.task)?.ref : a.ref
       check(ref, 'Unknown task reference')
       const folder = db.artifactDir(ref)
+      if (a.part === 'partial') {
+        const lane = db.row(
+          'SELECT a.task, a.closed, session, turn FROM attempts a LEFT JOIN host_attempts h ON h.attempt=a.id WHERE a.id=?',
+          ref,
+        )
+        check(lane, 'Unknown attempt')
+        const task = db.task(lane.task)
+        const current = task.ref === ref
+        const ctrl = transferableAbortController()
+        partialReads.set(id, ctrl)
+        try {
+          const page = await runBoundedVerifyWorker({
+            mode: 'read-partial', folder, cursor: a.cursor, tokens: a.tokens,
+            threadId: lane.session || (current && lane.closed && task.session) || db.job(ref).session,
+            turnId: lane.turn || undefined,
+            stopReason: current ? task.stopReason : undefined,
+            maxBytes: MAX_PARTIAL_BYTES, signal: ctrl.signal,
+          })
+          if (!ctrl.signal.aborted) reply(id, page)
+        } catch (e) {
+          if (!ctrl.signal.aborted) throw e
+        } finally {
+          if (partialReads.get(id) === ctrl) partialReads.delete(id)
+        }
+        return
+      }
       const p = join(folder, a.part)
       // R46 P1-03 & R49 P2-12: Stream-page arbitrarily large (>64 MiB) artifacts OFF the scheduler
       // thread with nonblocking regular-file validation (`O_NONBLOCK | O_NOFOLLOW` + `fstatSync`)!

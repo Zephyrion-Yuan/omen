@@ -919,6 +919,7 @@ omen usage
 
 可选 `part`：
 - `answer`：提炼后的最终回复（与多轮过程旁白分离，极省主会话上下文）
+- `partial`：用 `omen_wait` 返回的 `ref` 按需恢复中断的 `final_answer` 草稿。也可用 `omen read <ATTEMPT_REF> --part partial --tokens 1200`，将 `next` 作为下一页的 `cursor`，直到返回 `null`。只读本次尝试的事件，超过 64 MiB 时停止恢复。检查 `stopReason`、`recoverableChars` 和缺口、乱序、截断或身份不明标记。若 `recoverable: false`，参见 `reason`。草稿始终为 `incomplete: true`、`verified: false`，不会覆盖 `answer`，不能作为验收依据。
 - `transcript`：完整多轮思考与执行过程
 - `diff` / `changes` / `staged` / `checkpoint`：写手的文件变更预览、清单与 CAS 冻结快照
 - `verify`：自动验证命令的退出码与输出

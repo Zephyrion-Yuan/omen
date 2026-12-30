@@ -534,6 +534,7 @@ export const requests = {
     part: z
       .enum([
         'answer',
+        'partial',
         'transcript',
         'events',
         'diff',

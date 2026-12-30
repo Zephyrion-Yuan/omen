@@ -1,0 +1,250 @@
+import { after, test } from 'node:test'
+import assert from 'node:assert/strict'
+import { execFileSync, spawn } from 'node:child_process'
+import { once } from 'node:events'
+import { Worker } from 'node:worker_threads'
+import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
+import { Client } from '@modelcontextprotocol/sdk/client/index.js'
+import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
+
+const root = mkdtempSync(join(tmpdir(), 'omen-partial-'))
+process.env.XDG_STATE_HOME = process.env.XDG_CONFIG_HOME = root
+process.env.OMEN_SUPERVISION = 'process'
+delete process.env.OMEN_SOCKET
+after(() => rmSync(root, { recursive: true, force: true }))
+const { dir, privateDir, state } = await import('../dist/paths.js')
+const { init, initial, Router, save } = await import('../dist/registry.js')
+const { Admission } = await import('../dist/admission.js')
+const { Store } = await import('../dist/storage/store.js')
+const { requests, endpoint } = await import('../dist/types.js')
+const { encode } = await import('../dist/tokens.js')
+const { readPartial } = await import('../dist/partial.js')
+
+const event = (method, params) => ({ method, params: { threadId: 's', turnId: 't', ...params } })
+const start = (id, phase = 'final_answer', type = 'agentMessage', extra) =>
+  event('item/started', { item: { type, id, phase }, ...extra })
+const delta = (itemId, delta, extra) => event('item/agentMessage/delta', { itemId, delta, ...extra })
+const line = (event, seq) => JSON.stringify({ seq, at: 1, event }) + '\n'
+function unrecoverable(r, reason) {
+  assert.equal(r.incomplete, true)
+  assert.equal(r.verified, false)
+  assert.equal(r.recoverable, false)
+  assert.equal(r.recoverableChars, 0)
+  assert.equal(r.content, '')
+  assert.equal(r.next, null)
+  assert.match(r.reason, reason)
+}
+function fixture(body, opts) {
+  const folder = mkdtempSync(join(root, 'attempt-'))
+  if (body !== undefined) writeFileSync(join(folder, 'events'), body)
+  return readPartial({ folder, cursor: 0, tokens: 1200, ...opts })
+}
+
+test('only monotonic, attributed final deltas survive gaps, duplicates and a hard kill', async () => {
+  const r = await fixture(
+    line(start('f'), 1) + line(delta('f', 'ok'), 2).repeat(2) + line(delta('f', 'ok'), 3) +
+    line(delta('f', 'foreign', { threadId: 'other' }), 4) +
+    line(delta('f', 'foreign', { turnId: 'other' }), 5) +
+    line(delta('missing', 'unknown', { phase: 'final_answer' }), 6) +
+    line(delta('f', 'comment', { phase: 'commentary' }), 7) +
+    line(delta('f', '!'), 9) + line(delta('f', 'late'), 8) +
+    'not json\n' + line(delta('f', '?'), 10) + '{"seq":11,"event":',
+  )
+  assert.equal(r.content, 'okok!?')
+  for (const flag of ['gapsDetected', 'outOfOrderDetected', 'identityAmbiguous', 'truncated'])
+    assert.equal(r[flag], true, flag)
+})
+
+test('latest unfinished item wins, even with interleaved deltas and no sequence numbers', async () => {
+  const events = [
+    start('old'), delta('old', 'discard'), start('f'), start('done'), delta('done', 'discard'),
+    event('item/completed', { item: { id: 'done', type: 'agentMessage', text: 'discard' } }),
+    delta('f', 'ok', { deltaId: 'a' }), delta('f', 'ok', { deltaId: 'a' }),
+    delta('old', 'discard'), ...['  ', '\n\n', '|---|'].flatMap(s => [delta('f', s), delta('f', s)]),
+  ]
+  const r = await fixture(events.map(e => line(e)).join(''))
+  assert.equal(r.itemId, 'f')
+  assert.equal(r.content, 'ok    \n\n\n\n|---||---|')
+})
+
+test('a turn start fences foreign starts and late text; only stable IDs suppress repeats', async () => {
+  const foreign = { threadId: 'x' }
+  const r = await fixture(
+    line(event('turn/started', { turn: { id: 't' } }), 0) +
+    line(start('f', 'final_answer', 'agentMessage', foreign), 1) +
+    line(delta('f', 'foreign', foreign), 2) + line(start('f'), 3) +
+    line({ ...delta('f', 'ok'), eventId: 42 }, 4) +
+    line({ ...delta('f', 'ok'), eventId: 42 }, 5) +
+    line(delta('f', 'ok'), 6) + line(event('turn/completed', { turn: { id: 't' } }), 7) +
+    line(delta('f', 'late'), 8),
+  )
+  assert.equal(r.content, 'okok')
+  assert.equal(r.identityAmbiguous, true)
+  assert.equal(r.outOfOrderDetected, true)
+  assert.equal(r.gapsDetected, undefined)
+})
+
+test('missing, unsafe, ambiguous and non-final logs explain why no draft is available', async () => {
+  unrecoverable(await fixture(), /missing/i)
+  unrecoverable(await fixture('{broken'), /corrupt|truncated/i)
+  unrecoverable(await fixture(line(start('r', null, 'reasoning')) +
+    line(start('c', null, 'commandExecution'))), /final_answer/)
+  for (const body of [
+    line(delta('f', 'unknown')),
+    line(start('f', null)) + line(delta('f', 'unknown')),
+    line(start('f')) + line(delta('f', 'unknown', { turnId: undefined })),
+    line(start('f')) + line(start('f', 'commentary')) + line(delta('f', 'conflict')),
+    line(start('f')) + line(delta('f', 'one')) +
+      line(start('g', 'final_answer', 'agentMessage', { threadId: 'other' })) +
+      line(delta('g', 'two', { threadId: 'other' })),
+  ]) {
+    const r = await fixture(body)
+    unrecoverable(r, /identity/i)
+    assert.equal(r.identityAmbiguous, true)
+  }
+  const folder = mkdtempSync(join(root, 'link-'))
+  symlinkSync('answer', join(folder, 'events'))
+  writeFileSync(join(folder, 'answer'), line(start('f')) + line(delta('f', 'secret')))
+  unrecoverable(await readPartial({ folder, cursor: 0, tokens: 10 }), /unreadable/i)
+})
+
+test('byte cap and cancellation apply before and during replay', { timeout: 5000 }, async () => {
+  const body = line(start('f')) + line(delta('f', '中文🙂'))
+  const capped = await fixture(body, { maxBytes: Buffer.byteLength(body) - 1 })
+  unrecoverable(capped, /limit/i)
+  assert.equal(capped.truncated, true)
+  assert.equal((await fixture(body, { maxBytes: Buffer.byteLength(body) })).content, '中文🙂')
+  await assert.rejects(fixture(body, { signal: AbortSignal.abort() }), { name: 'AbortError' })
+  const ctrl = new AbortController()
+  const pending = fixture(body.repeat(20000), { signal: ctrl.signal })
+  setTimeout(() => ctrl.abort(), 10)
+  await assert.rejects(pending, { name: 'AbortError' })
+})
+
+async function connect(t) {
+  const daemon = spawn(process.execPath, ['dist/daemon.js'])
+  let errors = ''
+  daemon.stderr.on('data', chunk => { errors += chunk })
+  t.after(async () => {
+    if (daemon.kill()) await once(daemon, 'exit')
+  })
+  const ready = await Promise.race([
+    once(daemon.stdout, 'data').then(() => true), once(daemon, 'close').then(() => false),
+  ])
+  if (!ready) {
+    // Socket-restricted runners can still exercise the daemon's actual dispatcher and workers.
+    assert.match(errors, /listen EPERM/)
+    t.diagnostic('Unix sockets unavailable, using the scheduler message port')
+    const worker = new Worker(resolve('dist/scheduler.js'), { workerData: { version: 2 } })
+    t.after(() => worker.terminate())
+    assert.ok((await once(worker, 'message'))[0].ready)
+    return async args => {
+      worker.postMessage({ op: 'read', args, id: 'r' })
+      const [reply] = await once(worker, 'message')
+      assert.ifError(reply.error)
+      return reply.value
+    }
+  }
+  const cli = new Client({ name: 'partial-test', version: '1' })
+  t.after(() => cli.close())
+  await cli.connect(new StdioClientTransport({ command: process.execPath, args: [resolve('dist/mcp.js')], env: process.env }))
+  const { tools } = await cli.listTools()
+  assert.equal(tools.length, 5)
+  assert.ok(tools.find(x => x.name === 'omen_read').inputSchema.properties.part.enum.includes('partial'))
+  return async args => {
+    if (args.task) return JSON.parse(execFileSync(process.execPath, ['dist/cli.js', 'read', args.ref,
+      '--task', args.task, '--part', args.part]))
+    const response = await cli.callTool({ name: 'omen_read', arguments: args })
+    assert.ok(!response.isError, response.content[0].text)
+    return JSON.parse(response.content[0].text)
+  }
+}
+
+test('MCP pages all 40,013 characters and leaves historical and reconcile attempts intact',
+  { timeout: 60000 }, async (t) => {
+    const cfg = initial()
+    cfg.money = { daily: 5000, perRun: 1000, perTask: 1000, maxUpgradeRatio: 2 }
+    cfg.repos.r = { path: root, network: false, write: false, sources: ['x'] }
+    cfg.sources.x = endpoint.parse({
+      engine: 'codex', provider: 'demo', model: 'mock', pool: 'sol', tier: 3,
+      caps: ['read', 'code'], enabled: true, groups: ['test'],
+      pricing: { reserve: 500, input: 1000000, output: 1000000, version: 'v1' },
+    })
+    save(init(), cfg)
+    const db = new Store(join(privateDir(state), 'omen.db'))
+    t.after(() => db.db.close())
+    const router = new Router(cfg)
+    const { task, run } = db.submit(requests.run.parse({ key: 'k', repo: 'r', goal: 'read', model: 'x' }), router)
+    const admit = () => db.admit(
+      [{ task, work: { writer: false, path: root, identity: 'a', kind: 'reader' } }],
+      router, new Admission(cfg.admission, [], 32768),
+    )[0]
+    const old = admit()
+    const folder = privateDir(dir(old.attempt))
+    const frames = [start('c', 'commentary'), start('r', null, 'reasoning'), start('f')]
+    const pieces = Array.from({ length: 13349 }, (_, i) =>
+      i < 21 ? ['\n', 'ok', '|'][i % 3] : i === 21 ? '🙂中x' : 'abc')
+    for (const piece of pieces) {
+      if (frames.length % 100 === 3) frames.push(
+        event('mcpServer/startupStatus/updated', { status: 'ready' }),
+        event('item/reasoning/textDelta', { itemId: 'r', delta: 'private' }),
+        delta('c', 'private'), event('item/commandExecution/outputDelta', { delta: 'private' }),
+      )
+      frames.push(delta('f', piece))
+    }
+    frames.push(event('turn/completed', { turn: { id: 't', status: 'interrupted' } }))
+    const body = frames.map((e, i) => line(e, i + 1)).join('')
+    writeFileSync(join(folder, 'events'), body)
+    writeFileSync(join(folder, 'answer'), 'original')
+    const out = {
+      answer: '', fault: 'task', stopReason: 'deadline_exceeded', turnCompleted: true, measuredMicroUsd: 12,
+    }
+    writeFileSync(join(folder, 'result'), JSON.stringify(out))
+    assert.ok(db.finish(old, out, cfg))
+    assert.equal(db.task(task).phase, 'failed')
+    db.control({ op: 'retry', target: run, epoch: 1, key: 'retry' })
+    const current = admit()
+    const latest = privateDir(dir(current.attempt))
+    const foreign = { turnId: 'foreign' }
+    writeFileSync(join(latest, 'events'),
+      line(start('f', 'final_answer', 'agentMessage', foreign)) + line(delta('f', 'secret', foreign)) +
+      line(start('f')) + line(delta('f', 'current')))
+    const binding = db.exec('UPDATE host_attempts SET session=?,turn=? WHERE attempt=?', 's', 't', current.attempt)
+    assert.equal(binding.changes, 1)
+    assert.ok(db.finish(current, { ...out, stopReason: 'engine_interrupted', uncertain: true }, cfg))
+    assert.equal(db.task(task).phase, 'reconcile')
+
+    const read = await connect(t)
+    const snapshot = () => ['tasks', 'funds', 'attempts', 'charges', 'events'].map(table => db.rows('SELECT * FROM ' + table))
+    assert.equal(db.row('SELECT spent FROM funds WHERE k=?', 'usd:task:' + task).spent, 24)
+    const before = snapshot()
+    let cursor = 0, text = ''
+    do {
+      const r = await read({ ref: old.attempt, part: 'partial', cursor, tokens: 1200 })
+      assert.equal(r.incomplete, true)
+      assert.equal(r.verified, false)
+      assert.equal(r.recoverable, true)
+      assert.equal(r.source, 'events')
+      for (const flag of ['identityAmbiguous', 'truncated', 'gapsDetected', 'outOfOrderDetected'])
+        assert.equal(r[flag], undefined, flag)
+      assert.equal(r.stopReason, 'deadline_exceeded')
+      assert.equal(r.recoverableChars, 40013)
+      assert.ok(r.content.length && encode(r.content).length <= 1200)
+      text += r.content
+      cursor = r.next
+      assert.equal(cursor, text.length === 40013 ? null : text.length)
+    } while (cursor !== null)
+    assert.equal(text, pieces.join(''))
+    const r = await read({ ref: run, task: db.task(task).node.id, part: 'partial' })
+    assert.equal(r.content, 'current')
+    assert.equal(r.stopReason, 'engine_interrupted')
+    assert.equal(r.identityAmbiguous, true)
+    assert.equal((await read({ ref: old.attempt, part: 'answer' })).content, 'original')
+    assert.deepEqual(snapshot(), before)
+    assert.equal(readFileSync(join(folder, 'answer'), 'utf8'), 'original')
+    assert.equal(readFileSync(join(folder, 'events'), 'utf8'), body)
+    assert.ok(!existsSync(join(latest, 'answer')))
+    for (const path of [folder, latest]) assert.ok(!existsSync(join(path, 'native-session')))
+  })

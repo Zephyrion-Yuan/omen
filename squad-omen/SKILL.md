@@ -16,6 +16,6 @@ Always route multi-model delegation through the five Omen MCP tools (`omen_run`,
 
 ## Waiting, Evidence & Integration
 - Track `run`, `epoch`, and `seq`. Call `omen_wait` (run, key, runs, cursors, targets, after, mode, ms) using the returned `next` while running. For multiple runs use one call with `runs: [id1, id2], mode: "any"` and handle ready results immediately.
-- Read evidence with `omen_read` (ref, task, cursor, tokens, part) — parts: answer, transcript, events, diff, staged, verify, checkpoint, changes, stderr, operations, result. Use `part: "transcript"` for full multi-turn narration when needed.
+- Read evidence with `omen_read` (ref, task, cursor, tokens, part) — parts: answer, partial, transcript, events, diff, staged, verify, checkpoint, changes, stderr, operations, result. Use `part: "transcript"` for full multi-turn narration when needed. For interrupted attempts, use `part: "partial"` to inspect the unverified final-answer draft. Pass `next` as `cursor` until null. Never treat a draft as verification.
 - Control runs with `omen_control` (key, target, epoch, op, input, merge) — ops: pause, resume, cancel, retry, adopt, accept, integrate.
 - For multi-Writer Git runs, call `omen_control(op: "integrate")` or `omen integrate <RUN> [--merge]` to run zero-side-effect `git merge-tree` conflict detection, one final repo-level verification, and advance `omen/run-<id>` without touching a dirty working tree. Review diff and verify evidence before accepting. Stop on `reconcile` state.

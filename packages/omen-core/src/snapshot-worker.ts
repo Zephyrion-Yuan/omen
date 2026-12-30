@@ -38,6 +38,7 @@ import {
 } from './copy.js'
 import { resolveProject } from './auto.js'
 import { readArtifactPage } from './tokens.js'
+import { readPartial, type PartialRequest } from './partial.js'
 import { inspectCopyGcManifestSync, readRecordedGcInventory, scanCasChangesSync } from './gc.js'
 import { check, dir, hash, stable, state } from './paths.js'
 import type { Config, Job, Outcome, Repo, WorkspaceLease } from './types.js'
@@ -110,6 +111,7 @@ const data = workerData as
       copyDir: string
       work: Extract<WorkspaceLease, { kind: 'copy' }>
     }
+  | PartialRequest
   | { mode: 'read-artifact-page'; path: string; cursor: number; tokens: number }
   | { mode: 'inspect-existing-checkpoint'; job: Job; expectedDigest?: string }
   | { mode: 'read-recorded-gc-inventory'; attemptRef?: string }
@@ -472,6 +474,8 @@ if (data && typeof data === 'object' && 'mode' in data && data.mode === 'reader-
   data.mode === 'inspect-copy-gc-manifest'
 ) {
   parentPort!.postMessage(inspectCopyGcManifestSync(data.copyDir, data.work))
+} else if (data && typeof data === 'object' && 'mode' in data && data.mode === 'read-partial') {
+  parentPort!.postMessage(await readPartial(data))
 } else if (data && typeof data === 'object' && 'mode' in data && data.mode === 'read-artifact-page') {
   parentPort!.postMessage(readArtifactPage(data.path, data.cursor, data.tokens))
 } else if (
