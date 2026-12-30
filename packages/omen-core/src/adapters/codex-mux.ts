@@ -23,6 +23,11 @@ function completeUsage({ inputTokens, cachedInputTokens, outputTokens, totalToke
     (totalTokens === undefined || totalTokens === inputTokens + outputTokens)
 }
 
+function fillTotal(total: Counts) {
+  if (total.inputTokens !== undefined && total.outputTokens !== undefined)
+    total.totalTokens ??= total.inputTokens + total.outputTokens
+}
+
 class AttemptUsage {
   constructor(private readonly job: Job) {
     const persisted = this.previous
@@ -75,6 +80,7 @@ class AttemptUsage {
     const prev = this.previous
     this.watermark = prev
     if (!total) return
+    if (prev?.totalTokens !== undefined) fillTotal(total)
     this.baselines.push(total)
     if (prev && Object.keys(total).some((k) => total[k] < prev[k])) {
       this.broken = true
@@ -90,15 +96,16 @@ class AttemptUsage {
       return (shared.length === keys.length || hasTotals) && shared.every((k) => total[k] === baseline[k])
     })
   }
-  update(snapshot: Frame, eventId?: string | number) {
-    if (this.duplicate(eventId)) return
+  // Only accepted cumulative output growth can cover generation since the last report.
+  update(snapshot: Frame, eventId?: string | number): boolean {
+    if (this.duplicate(eventId)) return false
     const total = counts(snapshot?.total), last = counts(snapshot?.last)
     const prev = this.previous
     if (this.job.session && !prev && !total) this.invalidate()
     const next = total ?? last
     if (!next) {
       this.segmentUnresolved = true
-      return
+      return false
     }
     const reset = total && prev && Object.keys(total).some((k) => total[k] < prev[k])
     const key = JSON.stringify({ total, last })
@@ -113,13 +120,13 @@ class AttemptUsage {
         (reset && this.matchesProjection(total, this.segmentTotals)))
     ) {
       this.unconfirmedReset = true
-      return
+      return false
     }
     // Once counters reset, no later snapshot can repair the preceding segment.
     if (reset && this.unresolved) this.broken = true
     if (reset && !Object.keys(total).every((k) => last?.[k] === total[k])) this.unconfirmedReset = true
     const first = !this.seen.size
-    if (byValue && (this.seen.has(key) || (first && this.baselineKeys.has(key)))) return
+    if (byValue && (this.seen.has(key) || (first && this.baselineKeys.has(key)))) return false
     if (reset) {
       for (const k of this.seen) this.retiredSeen.add(k)
       for (const snapshot of this.segmentTotals) this.retiredTotals.push(snapshot)
@@ -128,6 +135,10 @@ class AttemptUsage {
       this.minRequired = {}
     }
     this.seen.add(key)
+    // Keep wire identity and reset confirmation independent of derived counters.
+    const hasReportedTotal = total?.totalTokens !== undefined
+    if (total && (prev?.totalTokens ?? last?.totalTokens ?? this.minRequired.totalTokens) !== undefined)
+      fillTotal(total)
     if (total) this.segmentTotals.push(total)
     this.cacheExpected ||= prev?.cachedInputTokens !== undefined || (last?.cachedInputTokens ?? 0) > 0
     // Each generation raises the floor even when its cumulative counter is absent.
@@ -141,9 +152,10 @@ class AttemptUsage {
       this.segmentUnresolved = true
       this.estimated ??= { ...this.cumulative }
       for (const [k, n] of Object.entries(next)) this.estimated[k] = (this.estimated[k] ?? 0) + n
-      return
+      return false
     }
     this.estimated = undefined
+    let outputGrew = false
     for (const [k, n] of Object.entries(total)) {
       let baseline = reset ? 0 : prev?.[k] ?? (this.job.session ? undefined : 0)
       if (baseline === undefined) {
@@ -155,17 +167,18 @@ class AttemptUsage {
         }
       }
       const growth = n - baseline
+      if (k === 'outputTokens') outputGrew = growth > 0
       if (k === 'totalTokens') this.reportedTotal += growth
       else this.cumulative[k] = (this.cumulative[k] ?? 0) + growth
       if (!reset && this.minRequired[k] !== undefined && n >= this.minRequired[k]) delete this.minRequired[k]
     }
     // Keep omitted watermarks for later deltas, but require fresh billable fields to settle.
-    if (total.totalTokens !== undefined) this.cumulative.totalTokens = this.reportedTotal
+    if (hasReportedTotal) this.cumulative.totalTokens = this.reportedTotal
     else if (total.inputTokens !== undefined && total.outputTokens !== undefined) delete this.cumulative.totalTokens
     this.segmentUnresolved = !completeUsage(total) || !completeUsage(this.cumulative) ||
       (this.cacheExpected && total.cachedInputTokens === undefined)
     this.watermark = reset ? total : { ...prev, ...total }
-    return this.reliable
+    return this.reliable && outputGrew
   }
 }
 
@@ -194,12 +207,15 @@ type Call = {
   disconnectFault?: ReturnType<typeof turnFailure>
   tokens: AttemptUsage
   uncoveredGeneration?: boolean
+  uncoveredStream?: boolean
+  startedGenItems: Set<string>
+  completedGenItems: Set<string>
+  seenLifecycle: Set<string | number>
   activity: NonNullable<Outcome['activity']>
   activeFinalItemId?: string
   activeFinalOrder: number
   messageOrder: Map<string, number>
   messagePhase?: Map<string, string>
-  completedMessages?: Set<string>
   seenDeltaIds?: Set<string>
   nextMessageOrder: number
   turnCompleted?: boolean
@@ -246,30 +262,54 @@ function startFinal(c: Call, id?: string) {
   c.activity.stage = 'drafting_final'
   return true
 }
+function genType(type: unknown) {
+  return type === 'agentMessage' || type === 'reasoning' || type === 'plan'
+}
+function seenGeneration(c: Call, id: unknown) {
+  return typeof id === 'string' && (c.startedGenItems.has(id) || c.completedGenItems.has(id))
+}
+function recordGeneration(c: Call, item: Frame, start: boolean, eventId: unknown) {
+  const stable = typeof eventId === 'number' || (typeof eventId === 'string' && eventId.length > 0)
+  // Completion can follow the usage that already covered this item's start and deltas.
+  if (!seenGeneration(c, item.id) && !(stable && c.seenLifecycle.has(eventId))) {
+    c.uncoveredGeneration = true
+    if (start) c.uncoveredStream = true
+  }
+  if (stable) c.seenLifecycle.add(eventId)
+  if (typeof item.id === 'string' && item.id) {
+    const items = start ? c.startedGenItems : c.completedGenItems
+    items.add(item.id)
+  }
+}
 function activity(c: Call, x: Frame, a: Frame) {
   const now = Date.now(), state = c.activity, item = a.item, method = String(x.method)
   const delta = method === 'item/agentMessage/delta', id = a.itemId ?? item?.id
+  const generationDelta = delta || method === 'item/plan/delta' || /^item\/reasoning\/.*Delta$/i.test(method)
   state.lastHeartbeatAt = now
   if (delta) {
     recordPhase(c, id, a.phase)
     recordPhase(c, id, item?.phase)
+    if (c.completedGenItems.has(id)) return
   } else if (method === 'item/started' || method === 'item/completed') {
     recordPhase(c, item?.id, item?.phase)
-    if (c.turnSubmitted && (item?.type === 'agentMessage' || item?.type === 'reasoning'))
-      c.uncoveredGeneration = true
+    if (c.turnSubmitted && genType(item?.type))
+      recordGeneration(c, item, method === 'item/started', x.eventId ?? a.eventId)
+    if (method === 'item/started' && item?.type === 'agentMessage' && typeof item.id === 'string')
+      messageOrder(c, item.id)
   }
-  if (item?.type === 'agentMessage' && typeof item.id === 'string') {
-    if (method === 'item/started') messageOrder(c, item.id)
-    if (method === 'item/completed') {
-      c.completedMessages ??= new Set()
-      c.completedMessages.add(item.id)
+  if (generationDelta && typeof a.delta === 'string' && a.delta) {
+    const eventId = deltaIdentity(x, a)
+    if (eventId !== undefined) {
+      c.seenDeltaIds ??= new Set()
+      if (c.seenDeltaIds.has(eventId)) return
+      c.seenDeltaIds.add(eventId)
     }
+    if (c.turnSubmitted) c.uncoveredStream = c.uncoveredGeneration = true
   }
   if (!delta && toolEvent(method, a)) {
     state.lastCommandAt = now
     state.stage = method === 'item/completed' ? 'reasoning' : 'tool'
   } else if (item?.type === 'reasoning' || method.includes('reasoning')) {
-    if (c.turnSubmitted && typeof a.delta === 'string' && a.delta) c.uncoveredGeneration = true
     state.stage = 'reasoning'
   } else if (item?.type === 'agentMessage' && !delta) {
     if (method === 'item/started' && item.phase === 'final_answer' && c.messagePhase?.get(item.id) !== 'commentary')
@@ -279,14 +319,6 @@ function activity(c: Call, x: Frame, a: Frame) {
       state.finalMessageCompletedAt = now
     }
   } else if (delta && typeof a.delta === 'string') {
-    if (c.completedMessages?.has(id)) return
-    const eventId = deltaIdentity(x, a)
-    if (eventId !== undefined) {
-      c.seenDeltaIds ??= new Set()
-      if (c.seenDeltaIds.has(eventId)) return
-      c.seenDeltaIds.add(eventId)
-    }
-    if (c.turnSubmitted && a.delta) c.uncoveredGeneration = true
     if (c.messagePhase?.get(id) === 'commentary') return
     state.lastTextDeltaAt = now
     const final = a.phase === 'final_answer' || item?.phase === 'final_answer'
@@ -331,7 +363,8 @@ export class CodexMux {
     check(!this.calls.has(j.attempt), 'Unavailable Codex channel')
     return new Promise((resolve) => {
       const c: Call = {
-        j, emit, started, resolve, answer: '', tokens: new AttemptUsage(j), uncoveredGeneration: false,
+        j, emit, started, resolve, answer: '', tokens: new AttemptUsage(j),
+        startedGenItems: new Set(), completedGenItems: new Set(), seenLifecycle: new Set(),
         messageOrder: new Map(), nextMessageOrder: 0, activeFinalOrder: 0,
         activity: { stage: 'reasoning', finalAnswerChars: 0 },
       }
@@ -458,7 +491,7 @@ export class CodexMux {
       model: c.j.endpoint.model,
       usage: c.tokens.usage,
       usageCumulative: c.tokens.watermark,
-      usageReliable: c.tokens.reliable && !(abnormal && c.uncoveredGeneration),
+      usageReliable: c.tokens.reliable && !c.uncoveredStream && !(abnormal && c.uncoveredGeneration),
       activity: c.activity,
       turnCompleted: c.turnCompleted,
       stopReason: extra.fault === 'host_lost' ? 'host_lost' : extra.fault === 'auth' ? 'auth_failed'
@@ -537,7 +570,7 @@ export class CodexMux {
       const id = x.eventId ?? a.eventId ?? a.id ?? x.seq
       const eventId = typeof id === 'number' || (typeof id === 'string' && id.length) ? id : undefined
       if (c.j.session && !c.turn && !turn) c.tokens.recordBaseline(a.tokenUsage, eventId)
-      else if (c.tokens.update(a.tokenUsage, eventId)) c.uncoveredGeneration = false
+      else if (c.tokens.update(a.tokenUsage, eventId)) c.uncoveredStream = c.uncoveredGeneration = false
     }
     if (x.method === 'error') {
       const errFault = turnFailure(a)
@@ -547,7 +580,10 @@ export class CodexMux {
     if (x.method === 'turn/completed' && c.turn && c.turn === a.turn?.id) {
       c.turnCompleted = ['completed', 'interrupted', 'failed'].includes(a.turn.status)
       if (Array.isArray(a.turn.items)) {
-        for (const item of a.turn.items) recordPhase(c, item?.id, item?.phase)
+        for (const item of a.turn.items) {
+          recordPhase(c, item?.id, item?.phase)
+          if (genType(item?.type) && !seenGeneration(c, item.id)) c.uncoveredGeneration = true
+        }
         const final = a.turn.status === 'completed' && a.turn.items.findLast((item: Frame) => isAnswer(item, c))
         if (final) {
           c.answer = final.text

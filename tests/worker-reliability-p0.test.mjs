@@ -181,6 +181,9 @@ test('replayed totals cannot cover new output on a failed turn', async (t) => {
   for (const [method, params] of [
     ['item/agentMessage/delta', { itemId: 'f', delta: 'draft' }],
     ['item/reasoning/textDelta', { itemId: 'r', delta: 'thinking' }],
+    ['item/reasoning/summaryTextDelta', { itemId: 'r', delta: 'summary' }],
+    ['item/plan/delta', { itemId: 'p', delta: 'step' }],
+    ['item/started', { item: { type: 'plan', id: 'p' } }],
     ['item/started', { item: { type: 'reasoning', id: 'r' } }],
     ['item/completed', { item: { type: 'agentMessage', id: 'f', text: 'done' } }],
   ]) {
@@ -191,6 +194,93 @@ test('replayed totals cannot cover new output on a failed turn', async (t) => {
     x.end('failed', { status: 503 })
     assert.equal((await x.result).usageReliable, false, method)
   }
+})
+
+test('Codex metadata changes without output growth cannot cover a new stream', async (t) => {
+  const { db, cfg, a, b } = fixture(t)
+  const [x, y] = await lanes(t, [a, b])
+  for (const [lane, job] of [[x, a], [y, b]]) {
+    lane.usage(70, 11)
+    lane.emit('item/started', { item: { type: 'agentMessage', phase: 'final_answer', id: 'f' } })
+    lane.emit('item/agentMessage/delta', { itemId: 'f', delta: 'draft' })
+    if (lane === x) {
+      lane.emit('thread/tokenUsage/updated', { tokenUsage: {
+        total: { inputTokens: 70, outputTokens: 11, totalTokens: 81 },
+      } })
+      lane.end('failed', { status: 503 })
+    } else {
+      lane.usage(70, 11, 'new')
+      lane.ctrl.abort(new DOMException('deadline', 'TimeoutError'))
+      lane.end('interrupted')
+    }
+    const out = await lane.result
+    assert.equal(out.usageReliable, false)
+    db.finish(job, out, cfg)
+    assert.equal(db.task(job.task).phase, 'reconcile')
+  }
+})
+
+test('unseen generation in failed or interrupted Codex turns requires reconciliation', async (t) => {
+  const { db, cfg, a, b } = fixture(t)
+  const [x, y] = await lanes(t, [a, b])
+  x.usage(70, 11)
+  x.end('failed', { codexErrorInfo: 'serverOverloaded' }, [{ type: 'agentMessage', id: 'f', text: 'draft' }])
+  y.usage(70, 11)
+  y.end('interrupted', undefined, [{ type: 'plan', id: 'p' }])
+  for (const [lane, job] of [[x, a], [y, b]]) {
+    const out = await lane.result
+    assert.equal(out.usageReliable, false)
+    db.finish(job, out, cfg)
+    assert.equal(db.task(job.task).phase, 'reconcile')
+  }
+})
+
+test('Codex lifecycle replays and covered completions settle once at the deadline', async (t) => {
+  const { db, cfg, a, b } = fixture(t)
+  const [x, y] = await lanes(t, [a, b])
+  const item = { type: 'agentMessage', id: 'A', text: 'done' }
+  const replay = () => {
+    x.emit('item/completed', { item }, 'done')
+    y.emit('item/started', { item })
+    y.emit('item/completed', { item: { type: 'reasoning' } }, 'reasoning')
+    y.emit('item/plan/delta', { itemId: 'p', delta: 'step' }, 0)
+  }
+  replay()
+  x.usage(70, 11)
+  y.usage(70, 11)
+  replay()
+  y.emit('item/completed', { item })
+  for (const [lane, job] of [[x, a], [y, b]]) {
+    lane.ctrl.abort(new DOMException('deadline', 'TimeoutError'))
+    lane.end('interrupted', undefined, [item])
+    const out = await lane.result
+    assert.equal(out.usageReliable, true)
+    assert.equal(out.stopReason, 'deadline_exceeded')
+    db.finish(job, out, cfg)
+    assert.equal(db.task(job.task).phase, 'failed')
+    assert.equal(db.row('SELECT spent FROM funds WHERE k=?', 'usd:task:' + job.task).spent, 81)
+  }
+})
+
+test('completed Codex streams retain the answer and need covering usage to succeed', async (t) => {
+  const { db, cfg, a, b } = fixture(t)
+  const [x, y] = await lanes(t, [a, b])
+  const item = { type: 'agentMessage', phase: 'final_answer', id: 'f' }, text = 'x'.repeat(1100)
+  for (const [lane, job, covered] of [[x, a, true], [y, b, false]]) {
+    lane.usage(70, 11)
+    lane.emit('item/started', { item })
+    lane.emit('item/agentMessage/delta', { itemId: item.id, delta: text })
+    if (covered) lane.usage(130, 211)
+    lane.emit('item/completed', { item: { ...item, text } })
+    lane.end('completed')
+    const out = await lane.result
+    assert.equal(out.answer, text)
+    assert.equal(out.usageReliable, covered)
+    db.finish(job, { ...out, verified: true }, cfg)
+    assert.equal(db.task(job.task).phase, covered ? 'succeeded' : 'blocked')
+  }
+  assert.equal(db.row('SELECT spent FROM funds WHERE k=?', 'usd:task:' + a.task).spent, 341)
+  assert.equal(db.health()[0].fault, 'cost_review')
 })
 
 for (const risk of ['mcpToolCall', 'log', 'host_lost', 'snapshot', 'billing', 'missing turn']) {
@@ -837,11 +927,28 @@ test('a failed turn cannot replay dynamic calls or calls reported only in turn i
   }
 })
 
+test('Codex image generation is external even when only the terminal turn reports it', async (t) => {
+  const { a, b, db, cfg } = fixture(t)
+  const [x, y] = await lanes(t, [a, b])
+  const item = { type: 'imageGeneration', status: 'completed', generationId: 'g', fileId: 'f' }
+  assert.equal(toolEvent('item/completed', { item }).external, true)
+  x.emit('item/started', { item })
+  for (const [lane, job] of [[x, a], [y, b]]) {
+    lane.usage(10, 2)
+    lane.end('failed', { status: 503 }, lane === y ? [item] : undefined)
+    const out = await lane.result
+    assert.ok(out.possiblyExternal && out.usageReliable)
+    assert.match(out.externalEvidence, /imageGeneration/)
+    db.finish(job, out, cfg)
+    assert.equal(db.task(job.task).phase, 'reconcile')
+  }
+})
+
 test('status and discovery alone allow retry without tool activity', async (t) => {
   const { a, db, cfg } = fixture(t)
   const [x] = await lanes(t, [a])
   for (const method of ['plugin/status/updated', 'mcpServer/startupStatus/updated', 'plugin/startupStatus/ready',
-    'mcpServer/listChanged', 'mcp/listResources', 'mcp/listPrompts', 'mcp/listTools'])
+    'mcpServer/listChanged', 'mcp/listResources', 'mcp/listPrompts', 'mcp/listTools', 'imageGeneration/list'])
     x.emit(method, { tools: [{ name: 'send_email' }] })
   x.usage(10, 2)
   x.end('failed', { status: 429 })
@@ -1525,6 +1632,19 @@ test('fresh input and output replace a stale optional totalTokens count', async 
   assert.deepEqual(charge(a.endpoint, out), { amount: 341, method: 'metered' })
   db.finish(a, { ...out, verified: true }, cfg)
   assert.equal(db.task(a.task).phase, 'succeeded')
+  const previousUsage = db.task(a.task).usage
+  assert.deepEqual(previousUsage, { ...total, totalTokens: 341 })
+  const [y] = await lanes(t, [{ ...b, session: out.session, previousUsage }])
+  y.emit('thread/tokenUsage/updated', { tokenUsage: {
+    total: { inputTokens: 135, outputTokens: 212, totalTokens: 347 },
+  } })
+  y.end('completed')
+  const resumed = await y.result
+  const reset = { inputTokens: 5, outputTokens: 1, totalTokens: 6 }
+  assert.equal(resumed.usageReliable, true)
+  assert.deepEqual(resumed.usage, reset)
+  assert.equal(await reliable(t, b, first, { total, last: { ...next.last, totalTokens: 260 } }), true)
+  assert.equal(await reliable(t, b, first, { total }, { total: reset, last: reset }), true)
   assert.equal(await reliable(t, b, first, next, { total: { ...total, totalTokens: 341 } }), true)
   assert.equal(await reliable(t, b, first, next, { total: { ...total, totalTokens: 342 } }), false)
 })

@@ -1,6 +1,6 @@
 const discovery = /\/(?:startupStatus\/[^/]+|status\/updated|list[^/]*)$/i
-const invocation = /tool|call|(?:^|[./])action|command|shell|fileChange|webSearch|webFetch|read_url/i
-const remote = /remote|mcp|browser|web|external|plugin|read_url/i
+const invocation = /tool|call|(?:^|[./])action|command|shell|fileChange|imageGeneration|webSearch|webFetch|read_url/i
+const remote = /remote|mcp|browser|web|external|plugin|imageGeneration|read_url/i
 const local = /^(?:commandExecution|localShell|fileChange|shell|bash|read|write|edit|patch|grep|glob|search|find|list|view|apply_patch|read_file|write_file|edit_file|list_dir|run_command)$/i
 const localAcpKinds = new Set(['read', 'edit', 'delete', 'move', 'search', 'execute', 'think'])
 const envelope = /^(?:item|tool|session|message|part|step_update|outputDelta|terminalInteraction)$/i
