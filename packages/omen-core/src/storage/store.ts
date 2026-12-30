@@ -248,7 +248,7 @@ function settlementOutcome(job: Job, out: Outcome): Outcome {
   const reasons = [
     ...integrity,
     snapshotMissing && 'Missing writer snapshot',
-    billingUnconfirmed && (stop || fault || out.uncertain) && 'Unconfirmed billing',
+    billingUnconfirmed && ((stop && stop !== 'completed') || fault || out.uncertain) && 'Unconfirmed billing',
     possiblyExternal && fault && 'Possible external action',
   ].filter(Boolean)
   const uncertain = !!(out.uncertain || reasons.length)

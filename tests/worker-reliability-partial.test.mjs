@@ -65,6 +65,22 @@ test('competing turns or threads cannot export a draft chosen by event order', a
   }
 })
 
+test('late and duplicate rows still expose competing or malformed identities', async () => {
+  const draft = line(start('f'), 1) + line(delta('f', 'draft'), 3)
+  const other = event('turn/started', { turnId: 'other' })
+  for (const seq of [2, 3]) {
+    for (const e of [other, start('g', 'final_answer', 'agentMessage', { threadId: 'other' }),
+      delta('f', 'bad', { turnId: 42 }), { method: 'omen/unattributedEvent' }]) {
+      const r = await fixture(draft + line(e, seq))
+      unrecoverable(r, /identity/i)
+      assert.equal(r.identityAmbiguous, true)
+    }
+    const bound = await fixture(draft + line(other, seq), { threadId: 's', turnId: 't' })
+    assert.equal(bound.content, 'draft')
+    assert.equal(bound.identityAmbiguous, undefined)
+  }
+})
+
 test('latest unfinished item wins, even with interleaved deltas and no sequence numbers', async () => {
   const events = [
     start('old'), delta('old', 'discard'), start('f'), start('done'), delta('done', 'discard'),

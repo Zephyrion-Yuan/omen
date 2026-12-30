@@ -58,19 +58,21 @@ export async function readPartial(opts: Options) {
   let ended = false, seq = -1
   // Map order is start order. Only live final messages get a page window.
   const items = new Map<string, Item>()
+  function advance(n?: number) {
+    if (n === undefined) return true
+    if (!Number.isSafeInteger(n) || n < 0) {
+      flags.gapsDetected = true
+      return false
+    }
+    if (n < seq) flags.outOfOrderDetected = true
+    if (n <= seq) return false
+    if (n > Math.max(seq, 0) + 1) flags.gapsDetected = true
+    seq = n
+    return true
+  }
   function accept(row: any) {
     const e = row?.event ?? row
-    if (row?.seq !== undefined) {
-      const n = row.seq
-      if (!Number.isSafeInteger(n) || n < 0) {
-        flags.gapsDetected = true
-        return
-      }
-      if (n < seq) flags.outOfOrderDetected = true
-      if (n <= seq) return
-      if (n > Math.max(seq, 0) + 1) flags.gapsDetected = true
-      seq = n
-    }
+    const ordered = advance(row?.seq)
     if (e === 'end') return
     const method = e?.method
     if (typeof method !== 'string') {
@@ -82,7 +84,7 @@ export async function readPartial(opts: Options) {
     const delta = method === 'item/agentMessage/delta'
     if (!turn && !delta && method !== 'item/started' && method !== 'item/completed') return
     const p = e.params, item = p?.item
-    const sid = p?.threadId, tid = p?.turnId ?? p?.turn?.id
+    const sid = p?.threadId, tid = p?.turnId === undefined ? p?.turn?.id : p.turnId
     if (!id(sid) || !id(tid) || (p.turn?.id !== undefined && p.turn.id !== tid) ||
         (p.thread?.id !== undefined && p.thread.id !== sid) ||
         (item?.threadId !== undefined && item.threadId !== sid) ||
@@ -97,12 +99,14 @@ export async function readPartial(opts: Options) {
       flags.identityAmbiguous = true
       return
     }
+    // Even a duplicate or late row can contradict the attempt's identity.
+    activeThread ??= sid
+    activeTurn ??= tid
+    if (!ordered) return
     if (ended) {
       flags.outOfOrderDetected = true
       return
     }
-    activeThread ??= sid
-    activeTurn ??= tid
     if (turn) {
       ended = method === 'turn/completed'
       return
