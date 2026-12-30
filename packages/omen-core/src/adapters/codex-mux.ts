@@ -5,7 +5,7 @@ import { prepareFailure, check } from '../paths.js'
 import { VERSION } from '../version.js'
 import { buildReaderProfile, readerSandboxMatches } from '../policy.js'
 import { quotaFor, units } from '../accounting.js'
-import { needsAttribution, routingId, toolEvent } from '../tool-events.js'
+import { deltaIdentity, needsAttribution, routingId, toolEvent } from '../tool-events.js'
 import { classify, disconnectSignal, serverRequest } from './engines.js'
 type Frame = Record<string, any>
 type Counts = Record<string, number>
@@ -194,7 +194,7 @@ type Call = {
   messageOrder: Map<string, number>
   messagePhase?: Map<string, string>
   completedMessages?: Set<string>
-  seenDeltaIds?: Set<string | number>
+  seenDeltaIds?: Set<string>
   nextMessageOrder: number
   turnCompleted?: boolean
   quota?: Outcome['quota']
@@ -206,13 +206,13 @@ function unattributed(c: Call, method: string) {
   if (method === 'thread/tokenUsage/updated') c.tokens.invalidate()
   c.emit({ method: 'omen/unattributedEvent' })
 }
-function recordPhase(c: Call, item: Frame) {
-  if (typeof item?.id !== 'string' || typeof item.phase !== 'string' || !item.phase) return
+function recordPhase(c: Call, id: unknown, phase: unknown) {
+  if (typeof id !== 'string' || !id || typeof phase !== 'string' || !phase) return
   c.messagePhase ??= new Map()
-  if (c.messagePhase.get(item.id) === 'commentary') return
-  c.messagePhase.set(item.id, item.phase)
+  if (c.messagePhase.get(id) === 'commentary') return
+  c.messagePhase.set(id, phase)
   // A later phase can disqualify a previously unphased completion.
-  if (item.phase === 'commentary' && item.id === c.activeFinalItemId) {
+  if (phase === 'commentary' && id === c.activeFinalItemId) {
     c.answer = ''
     c.activity.finalMessageCompletedAt = undefined
     c.activity.finalAnswerChars = 0
@@ -240,10 +240,14 @@ function startFinal(c: Call, id?: string) {
   c.activity.stage = 'drafting_final'
   return true
 }
-function activity(c: Call, method: string, a: Frame, eventId?: string | number) {
-  const now = Date.now(), state = c.activity, item = a.item
+function activity(c: Call, x: Frame, a: Frame) {
+  const now = Date.now(), state = c.activity, item = a.item, method = String(x.method)
+  const delta = method === 'item/agentMessage/delta', id = a.itemId ?? item?.id
   state.lastHeartbeatAt = now
-  if (method === 'item/started' || method === 'item/completed') recordPhase(c, item)
+  if (delta) {
+    recordPhase(c, id, a.phase)
+    recordPhase(c, id, item?.phase)
+  } else if (method === 'item/started' || method === 'item/completed') recordPhase(c, item?.id, item?.phase)
   if (item?.type === 'agentMessage' && typeof item.id === 'string') {
     if (method === 'item/started') messageOrder(c, item.id)
     if (method === 'item/completed') {
@@ -251,26 +255,26 @@ function activity(c: Call, method: string, a: Frame, eventId?: string | number) 
       c.completedMessages.add(item.id)
     }
   }
-  if (method !== 'item/agentMessage/delta' && toolEvent(method, a)) {
+  if (!delta && toolEvent(method, a)) {
     state.lastCommandAt = now
     state.stage = method === 'item/completed' ? 'reasoning' : 'tool'
   } else if (item?.type === 'reasoning' || method.includes('reasoning')) {
     state.stage = 'reasoning'
-  } else if (item?.type === 'agentMessage' && method !== 'item/agentMessage/delta') {
+  } else if (item?.type === 'agentMessage' && !delta) {
     if (method === 'item/started' && item.phase === 'final_answer' && c.messagePhase?.get(item.id) !== 'commentary')
       startFinal(c, item.id)
     if (method === 'item/completed' && isAnswer(item, c) && startFinal(c, item.id)) {
       c.answer = item.text
       state.finalMessageCompletedAt = now
     }
-  } else if (method === 'item/agentMessage/delta' && typeof a.delta === 'string') {
+  } else if (delta && typeof a.delta === 'string') {
+    if (c.completedMessages?.has(id) || c.messagePhase?.get(id) === 'commentary') return
+    const eventId = deltaIdentity(x, a)
     if (eventId !== undefined) {
       c.seenDeltaIds ??= new Set()
       if (c.seenDeltaIds.has(eventId)) return
       c.seenDeltaIds.add(eventId)
     }
-    const id = a.itemId ?? item?.id
-    if (c.completedMessages?.has(id) || c.messagePhase?.get(id) === 'commentary') return
     state.lastTextDeltaAt = now
     const final = a.phase === 'final_answer' || item?.phase === 'final_answer'
     if (final && id) startFinal(c, id)
@@ -513,22 +517,22 @@ export class CodexMux {
       }
     }
     c.emit(x)
-    const id = x.eventId ?? a.eventId ?? a.id ?? (x.method === 'thread/tokenUsage/updated' ? x.seq : undefined)
-    const eventId = typeof id === 'number' || (typeof id === 'string' && id.length) ? id : undefined
-    activity(c, String(x.method), a, eventId)
+    activity(c, x, a)
     if (x.method === 'thread/tokenUsage/updated') {
+      const id = x.eventId ?? a.eventId ?? a.id ?? x.seq
+      const eventId = typeof id === 'number' || (typeof id === 'string' && id.length) ? id : undefined
       if (c.j.session && !c.turn && !turn) c.tokens.recordBaseline(a.tokenUsage, eventId)
       else c.tokens.update(a.tokenUsage, eventId)
     }
     if (x.method === 'error') {
-      const errFault = turnFailure(a.error || a)
+      const errFault = turnFailure(a)
       if (errFault.uncertain) c.disconnectFault ??= errFault
       if (!a.willRetry && !c.fault?.uncertain) c.fault = errFault
     }
     if (x.method === 'turn/completed' && c.turn && c.turn === a.turn?.id) {
       c.turnCompleted = ['completed', 'interrupted', 'failed'].includes(a.turn.status)
       if (Array.isArray(a.turn.items)) {
-        for (const item of a.turn.items) recordPhase(c, item)
+        for (const item of a.turn.items) recordPhase(c, item?.id, item?.phase)
         const final = a.turn.status === 'completed' && a.turn.items.findLast((item: Frame) => isAnswer(item, c))
         if (final) {
           c.answer = final.text

@@ -220,7 +220,7 @@ export class AgyMux {
     }
     if (lane?.promptId === undefined || !this.pending.has(lane.promptId)) return
     if (u.sessionUpdate === 'error') {
-      lane.disconnectReason ??= disconnectSignal(u.error || u)
+      lane.disconnectReason ??= disconnectSignal(u)
       return
     }
     if (lane.oversized) return

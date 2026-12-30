@@ -9,15 +9,16 @@ const lifecycle = /^(?:started|completed|called|updated|done|failed|error|active
 // Inspect execution identities only. Arguments, message text and discovery lists
 // can mention arbitrary tools without invoking them.
 export function toolEvent(method: string, data: Record<string, any>) {
-  const item = data.item ?? data.part ?? data.tool_info ?? data
+  const item = data.item ?? data.part ?? data.tool_info ?? data.step_update ?? data
   const descriptors = [item, item.tool, item.toolCall, item.action, item.function]
   const types = descriptors.map((v) => v?.type).filter((type) => type !== undefined)
   const invoked = types.some((type) => invocation.test(type) || local.test(type)) || data.tool_info ||
-    item.tool != null || item.toolName || item.toolID || item.function || item.action ||
-    item.callID || item.toolCall || data.toolCallID || data.toolCallId || data.toolCall
+    item.tool != null || item.toolName || item.tool_name || data.tool_name || item.toolID ||
+    item.function || item.action || item.callID || item.toolCall || data.toolCallID || data.toolCallId || data.toolCall
   if (!invoked && discovery.test(method)) return
-  const names = [item.name, item.toolName, item.toolID, item.tool, item.tool?.name, item.toolCall?.name,
-    item.function?.name, item.action?.name].filter((v) => typeof v === 'string')
+  const names = [item.name, item.toolName, item.tool_name, item !== data && data.tool_name, item.toolID,
+    item.tool, item.tool?.name, item.toolCall?.name, item.function?.name, item.action?.name]
+    .filter((v) => typeof v === 'string')
   const kind = [...types, ...names, item.namespace, item.server].filter(Boolean).join(' ')
   const isRemote = remote.test(method) || remote.test(kind) ||
     [...descriptors, data].some((v) => v?.remote === true || !!v?.plugin)
@@ -39,6 +40,15 @@ export function needsAttribution(method: string, data: Record<string, any>) {
   return typeof method !== 'string' || !method || (/^item\//i.test(method) && !discovery.test(method)) ||
     method === 'error' || method.startsWith('session.execution.') || method === 'thread/tokenUsage/updated' ||
     !!toolEvent(method, data) || (method === 'turn/completed' && !!data.turn?.items?.length)
+}
+
+// Delta IDs are local to an item. Prefer wire IDs over journal-only fallbacks.
+export function deltaIdentity(envelope: Record<string, any>, params?: Record<string, any>) {
+  const event = envelope.event ?? envelope
+  const p = params ?? event.params
+  const id = [event.eventId, p?.eventId, p?.deltaId, p?.id, event.deltaId, envelope.eventId, envelope.deltaId]
+    .find((v) => typeof v === 'number' || (typeof v === 'string' && v.length > 0))
+  if (id !== undefined) return JSON.stringify([p?.itemId ?? p?.item?.id, id])
 }
 
 // Distinguish an absent scope from a malformed or contradictory one.

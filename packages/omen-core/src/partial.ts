@@ -2,7 +2,7 @@ import { constants } from 'node:fs'
 import { open } from 'node:fs/promises'
 import { join } from 'node:path'
 import { readRegularFileNonBlockingSync } from './fs-errors.js'
-import { routingId } from './tool-events.js'
+import { deltaIdentity, routingId } from './tool-events.js'
 import { clip } from './tokens.js'
 
 export const MAX_PARTIAL_BYTES = 64 * 1024 * 1024
@@ -17,7 +17,7 @@ type Options = {
   signal?: AbortSignal
 }
 export type PartialRequest = Options & { mode: 'read-partial'; signal: AbortSignal }
-type Draft = { chars: number; window: string; seen?: Set<string | number> }
+type Draft = { chars: number; window: string; seen?: Set<string> }
 type Flags = {
   gapsDetected?: true
   outOfOrderDetected?: true
@@ -165,8 +165,8 @@ export async function readPartial(opts: Options) {
       flags.gapsDetected = true
       return
     }
-    const stable = p.deltaId ?? e.deltaId ?? row.deltaId ?? p.eventId ?? e.eventId ?? row.eventId
-    if (id(stable) || Number.isSafeInteger(stable)) {
+    const stable = deltaIdentity(row, p)
+    if (stable !== undefined) {
       if (draft.seen?.has(stable)) return
       draft.seen ??= new Set()
       draft.seen.add(stable)

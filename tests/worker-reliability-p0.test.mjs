@@ -242,6 +242,23 @@ test('tool lifecycle states preserve local identities and remote evidence', (t) 
   }
 })
 
+test('sparse Agy writer steps distinguish local commands from web searches', (t) => {
+  const { a, db, cfg } = fixture(t, true)
+  const job = { ...a, endpoint: { ...a.endpoint, engine: 'agy' } }
+  const record = journal(job)
+  assert.equal(toolEvent('DONE', { tool_info: { name: 'run_command' }, tool_name: 'search_web' }).external, true)
+  for (const [step_index, tool_name, external] of [[1, 'run_command', false], [2, 'search_web', true]]) {
+    const event = { event: 'step_update', step_update: { state: 'DONE', step_index, tool_name } }
+    assert.equal(toolEvent(event.event, event).external, external)
+    record(event)
+    assert.equal(record.possiblyExternal, external)
+  }
+  const out = record.outcome({ answer: '', fault: 'overload', measuredMicroUsd: 12 })
+  assert.match(out.externalEvidence, /search_web/)
+  db.finish(job, out, cfg)
+  assert.equal(db.task(job.task).phase, 'reconcile')
+})
+
 test('Agy ACP lifecycle envelopes preserve local tools and explicit external identities', () => {
   const data = { tool: 'read_file', toolCallID: 'read-1', kind: 'read', status: 'completed' }
   assert.equal(toolEvent('agy.tool.completed', data).external, false)
@@ -262,6 +279,7 @@ test('Agy ACP lifecycle envelopes preserve local tools and explicit external ide
 
 const resetError = { message: 'connection reset by peer' }
 const unavailable = { status: 'UNAVAILABLE', message: 'read ECONNRESET' }
+const socketFailure = { error: 'fetch failed', cause: { code: 'UND_ERR_SOCKET', message: 'other side closed' } }
 const marker = { type: 'omen/unattributedEvent' }
 
 test('Agy writer transport failures preserve usage and survive a policy denial', async () => {
@@ -332,6 +350,16 @@ test('Agy keeps scoped disconnects through unsuccessful prompt replies only', as
     assert.equal(!!out.uncertain, !!fault)
     if (fault) assert.match(out.reason, /premature close/)
   }
+})
+
+test('Agy keeps a socket cause beside a scoped string error', async (t) => {
+  const mux = agyReader(t, (id, send) => send(
+    { method: 'session/update', params: { sessionId: 's', update: { sessionUpdate: 'error', ...socketFailure } } },
+    { id, error: { status: 503 } },
+  ))
+  const out = await mux.run({ session: 's', attempt: 'a', workspace: {}, endpoint: { model: 'm' } }, () => {})
+  assert.ok(out.uncertain && out.fault === 'overload')
+  assert.match(out.reason, /UND_ERR_SOCKET/)
 })
 
 test('Agy preserves ACP channel loss after a permission denial', async (t) => {
@@ -589,6 +617,22 @@ test('OpenCode reconciles nested disconnects hidden behind a 503 message', async
   }
 })
 
+test('OpenCode reconciles code-only premature close and sibling socket causes behind 503', async (t) => {
+  const run = openCodeFixture(t)
+  const { a, b, db, cfg } = fixture(t)
+  const body = JSON.stringify({ message: 'Service unavailable', cause: { code: 'ERR_STREAM_PREMATURE_CLOSE' } })
+  const events = [{ type: 'error', data: { sessionID: 's', ...socketFailure } }]
+  for (const [job, scenario, signal] of [
+    [a, { body }, /ERR_STREAM_PREMATURE_CLOSE/], [b, { events }, /UND_ERR_SOCKET/],
+  ]) {
+    const out = await run({ status: 503, ...scenario })
+    assert.ok(out.uncertain && out.fault === 'overload')
+    assert.match(out.reason, signal)
+    db.finish(job, { ...out, measuredMicroUsd: 12 }, cfg)
+    assert.equal(db.task(job.task).phase, 'reconcile')
+  }
+})
+
 test('OpenCode reconciles socket loss from an HTTP body or an active session error', async (t) => {
   const run = openCodeFixture(t)
   const { a, b, db, cfg } = fixture(t)
@@ -798,15 +842,18 @@ const reconnect = {
   additionalDetails: 'stream disconnected before completion',
 }
 for (const status of ['failed', 'interrupted', 'cancelled', 'completed']) {
-  testRetryableDisconnect(status, { code: 'EPIPE', message: 'write failed' }, /EPIPE/)
-  testRetryableDisconnect(status, reconnect, /disconnected/i)
+  testRetryableDisconnect(status, 'EPIPE', { error: { code: 'EPIPE', message: 'write failed' } }, /EPIPE/)
+  testRetryableDisconnect(status, 'Codex reconnect', { error: reconnect }, /disconnected/i)
 }
-function testRetryableDisconnect(status, error, reason) {
-  test('retryable ' + (error.code ?? 'Codex reconnect') + ' followed by ' + status, async (t) => {
+testRetryableDisconnect('failed', 'sibling cause', socketFailure, /UND_ERR_SOCKET/)
+testRetryableDisconnect('failed', 'sibling details',
+  { error: { status: 503 }, additionalDetails: 'stream disconnected' }, /stream disconnected/)
+function testRetryableDisconnect(status, label, params, reason) {
+  test('retryable ' + label + ' followed by ' + status, async (t) => {
     const { a, db, cfg } = fixture(t)
     const [x] = await lanes(t, [a])
     x.usage(10, 2)
-    x.emit('error', { willRetry: true, error })
+    x.emit('error', { willRetry: true, ...params })
     if (status === 'cancelled') x.ctrl.abort()
     if (status === 'completed') x.emit('item/completed', { item: { type: 'agentMessage', text: 'ok' } })
     x.end(status === 'cancelled' ? 'failed' : status, status === 'failed' ? { status: 429 } : undefined)
@@ -938,15 +985,18 @@ test('late completion of an older final item leaves the latest draft unfinished'
 
 test('Codex never promotes known commentary through live or terminal phase changes', async (t) => {
   const { a } = fixture(t)
-  const legacy = { type: 'agentMessage', id: 'A', text: 'working', phase: null }
+  const unphased = { type: 'agentMessage', id: 'A', text: 'Still working' }
+  const legacy = { ...unphased, phase: null }
   const comment = { ...legacy, phase: 'commentary' }
   const final = { ...legacy, phase: 'final_answer' }
-  for (const [start, completion, items] of [
+  for (const [start, completion, items, delta] of [
     [comment, legacy, undefined], [comment, final, [legacy]], [legacy, comment, [final]],
     [legacy, legacy, [comment]], [legacy, legacy, [legacy, comment]],
+    [unphased, unphased, undefined, { phase: 'commentary' }], [legacy, legacy, [final], { item: comment }],
   ]) {
     const [lane] = await lanes(t, [a])
     lane.emit('item/started', { item: start })
+    if (delta) lane.emit('item/agentMessage/delta', { itemId: start.id, delta: legacy.text, ...delta })
     lane.emit('item/completed', { item: completion })
     lane.end('completed', undefined, items)
     const out = await lane.result
@@ -976,6 +1026,21 @@ test('Codex ignores replayed deltas and late text while allowing a newer draft',
   assert.ok(done.activity.finalMessageCompletedAt && !done.recoveryHint)
   assert.deepEqual([draft.answer, draft.activity.finalAnswerChars, draft.activity.stage], ['', 3, 'drafting_final'])
   assert.equal(draft.activity.finalMessageCompletedAt, undefined)
+})
+
+test('Codex counts and recovers the same per-item deltas across ID aliases', async (t) => {
+  const { a } = fixture(t)
+  const [lane] = await lanes(t, [a])
+  for (const id of ['old', 'new']) {
+    lane.emit('item/started', { item: { type: 'agentMessage', id, phase: 'final_answer' } })
+    for (const extra of [{ deltaId: 0 }, { deltaId: 0 }, { id: 'd' }, { eventId: 'd' }, {}, {}])
+      lane.emit('item/agentMessage/delta', { itemId: id, delta: 'ok', ...extra })
+  }
+  lane.end('interrupted')
+  const out = await lane.result
+  const draft = await readPartial({ folder: dir(a.attempt), cursor: 0, tokens: 100 })
+  assert.equal(draft.content, 'okokokok')
+  assert.equal(out.activity.finalAnswerChars, draft.recoverableChars)
 })
 
 test('a newer legacy answer supersedes a completed legacy message', async (t) => {

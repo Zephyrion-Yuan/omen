@@ -118,7 +118,7 @@ export function classify(error: Event): Pick<Outcome, 'fault' | 'reason' | 'dela
   return { fault, reason, delay: Number.isFinite(delay) && delay > 0 ? delay : undefined }
 }
 
-const disconnect = /\b(?:ECONNRESET|ECONNABORTED|ECONNREFUSED|EPIPE|ETIMEDOUT|UND_ERR_SOCKET|other side closed|premature close|socket hang up|stream closed|connection (?:reset|closed|aborted|terminated|refused)|(?:response)?stream ?disconnected)\b/i
+const disconnect = /\b(?:ECONNRESET|ECONNABORTED|ECONNREFUSED|EPIPE|ETIMEDOUT|UND_ERR_SOCKET|ERR_STREAM_PREMATURE_CLOSE|other side closed|premature close|socket hang up|stream closed|connection (?:reset|closed|aborted|terminated|refused)|(?:response)?stream ?disconnected)\b/i
 
 export function disconnectSignal(error: Event, extra?: RegExp) {
   for (const e of [error, error?.error, error?.data, error?.error?.data]) {
@@ -409,7 +409,7 @@ export async function openCode(
           const d = x.data ?? x.properties ?? {}
           emit(x)
           if (x.type === 'error' && submitted && !settled)
-            transportReason ??= disconnectSignal(d.error || d)
+            transportReason ??= disconnectSignal(d)
           if (x.type === 'permission.rejected' || x.type === 'session.permission.rejected') {
             deniedOps++
             cancel()

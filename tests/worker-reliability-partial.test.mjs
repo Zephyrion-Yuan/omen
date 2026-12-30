@@ -152,6 +152,18 @@ test('latest unfinished item wins, even with interleaved deltas and no sequence 
   assert.equal(r.content, 'ok    \n\n\n\n|---||---|')
 })
 
+test('draft replay prefers event IDs and skips invalid aliases when finding a stable ID', async () => {
+  const r = await fixture(
+    line(start('f')) +
+    line({ ...delta('f', 'a', { deltaId: 'other' }), eventId: 0 }) +
+    line(delta('f', 'a', { id: 0 })) +
+    line(delta('f', 'b', { eventId: '', deltaId: 'other' })) +
+    line({ ...delta('f', 'b'), deltaId: 'other' }) +
+    line(delta('f', 'c', { id: '1' })) + line(delta('f', 'c', { id: 1 })),
+  )
+  assert.equal(r.content, 'abcc')
+})
+
 test('host binding fences foreign starts and late text; only stable IDs suppress repeats', async () => {
   const foreign = { threadId: 'x' }
   const r = await fixture(
