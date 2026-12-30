@@ -1,6 +1,5 @@
 import type { ChildProcessWithoutNullStreams } from 'node:child_process'
 import { createInterface } from 'node:readline'
-import { isDeepStrictEqual } from 'node:util'
 import type { Job, Outcome } from '../types.js'
 import { prepareFailure, check } from '../paths.js'
 import { VERSION } from '../version.js'
@@ -173,17 +172,18 @@ class AttemptUsage {
     this.latestHasTotal = hasReportedTotal
     if (total) this.segmentTotals.push(total)
     this.cacheExpected ||= prev?.cachedInputTokens !== undefined || (last?.cachedInputTokens ?? 0) > 0
-    // A correction filling in an omitted counter must satisfy the original floor only once.
+    // A correction may enrich last, but must preserve every previously reported counter.
     const prior = this.lastAccepted
     const correction = !reset && prior && total && rawTotal && last &&
       total.inputTokens !== undefined && total.inputTokens === prior.total.inputTokens &&
       total.outputTokens !== undefined && total.outputTokens === prior.total.outputTokens &&
-      Object.keys(rawTotal).some((k) => this.lastRawTotal?.[k] === undefined) && isDeepStrictEqual(last, prior.last)
+      Object.keys(rawTotal).some((k) => this.lastRawTotal?.[k] === undefined) &&
+      Object.keys(prior.last).every((k) => last[k] === prior.last[k])
     this.lastAccepted = total && last ? { total, last } : undefined
     this.lastRawTotal = rawTotal
     if (!correction) this.lastWasFirst = first && !reset
     for (const [k, n] of Object.entries(last ?? {})) {
-      if (correction || n <= 0) continue
+      if (n <= 0 || (correction && prior.last[k] !== undefined)) continue
       const floor = Math.max(this.minRequired[k] ?? 0, reset ? 0 : prev?.[k] ?? 0)
       if (total?.[k] === undefined || total[k] < floor + n) this.minRequired[k] = floor + n
     }
@@ -239,6 +239,7 @@ type Call = {
   thread?: string
   turn?: string
   priorTurns?: Set<string>
+  priorItems?: Set<string>
   latestPriorTurn?: string
   answer: string
   denied?: boolean
@@ -485,7 +486,12 @@ export class CodexMux {
         c.thread = sid
         if (j.session && Array.isArray(r.thread?.turns)) {
           c.priorTurns = new Set<string>()
+          c.priorItems = new Set<string>()
           for (const turn of r.thread.turns) {
+            if (Array.isArray(turn?.items)) {
+              for (const item of turn.items)
+                if (typeof item?.id === 'string' && item.id.trim()) c.priorItems.add(item.id)
+            }
             if (typeof turn?.id !== 'string' || !turn.id.trim()) continue
             c.priorTurns.add(turn.id)
             c.latestPriorTurn = turn.id
@@ -609,6 +615,10 @@ export class CodexMux {
       return
     }
     if (!c || turn === null) return
+    // A resumed thread can replay items even after the new turn binds.
+    if (c.j.session && c.turn && /^item\//i.test(x.method) &&
+      (turn === undefined || c.priorItems?.has(a.item?.id) || c.priorItems?.has(a.itemId)))
+      return unattributed(c, x.method)
     if (turn && c.turn && this.turns.get(JSON.stringify([thread, turn])) !== c) return
     if (x.method === 'turn/started') this.bind(c, turn)
     if (turn && !c.turn) {
